@@ -5,6 +5,7 @@ pub mod dequant;
 pub mod gguf;
 pub mod kernels;
 pub mod model;
+pub mod pool;
 pub mod sampler;
 pub mod server;
 pub mod template;

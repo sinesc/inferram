@@ -825,47 +825,70 @@ impl Model {
         }
         vv.copy_from_slice(&conv_out[q_dim + q_dim..q_dim + q_dim + v_dim]);
 
-        // repeat q/k heads 16 -> 32 (mod mapping, as ggml_repeat)
+        // The recurrence runs per value head; heads touch disjoint state and
+        // output slices, so it parallelises cleanly (chunk = 1 head).
+        // SAFETY: parallel_for hands out disjoint head ranges and blocks until
+        // every callback returned; the per-head scratch `d` stays inside each
+        // closure invocation.
+        struct ParGdn<'a> {
+            state: std::cell::UnsafeCell<&'a mut [f32]>,
+            out: std::cell::UnsafeCell<&'a mut [f32]>,
+        }
+        unsafe impl Sync for ParGdn<'_> {}
         let qscale = 1.0 / (st as f32).sqrt();
         let mut o = vec![0.0f32; a.ssm_inner];
-        let mut d = vec![0.0f32; st];
-        for h in 0..vh {
-            let qh = &qn[(h % kh) * st..(h % kh + 1) * st];
-            let kv_ = &kn[(h % kh) * st..(h % kh + 1) * st];
-            let vh_ = &vv[h * st..(h + 1) * st];
-            let s_slice = &mut sl.state[h * st * st..(h + 1) * st * st];
+        let par_g = ParGdn {
+            state: std::cell::UnsafeCell::new(&mut sl.state[..]),
+            out: std::cell::UnsafeCell::new(&mut o[..]),
+        };
+        let pg = &par_g; // force whole-struct capture (edition-2021 disjoint
+                         // field capture would bypass our Sync impl)
+        crate::pool::parallel_for(vh, 1, &|start, end| {
+            for h in start..end {
+                let qh = &qn[(h % kh) * st..(h % kh + 1) * st];
+                let kv_ = &kn[(h % kh) * st..(h % kh + 1) * st];
+                let vh_ = &vv[h * st..(h + 1) * st];
+                // SAFETY: head h owns state/out indices [h*st*st, (h+1)*st*st)
+                // and [h*st, (h+1)*st); ranges are disjoint across heads.
+                let s_all: &mut [f32] = unsafe { &mut *(pg.state.get()) };
+                let s_slice = &mut s_all[h * st * st..(h + 1) * st * st];
 
-            // decay
-            let decay = g[h].exp();
-            for v in s_slice.iter_mut() {
-                *v *= decay;
-            }
-            // sk_j = sum_i S[i,j] * k_i ; d_j = (v_j - sk_j) * beta_h
-            for j in 0..st {
-                let row = &s_slice[j * st..(j + 1) * st];
-                let mut sk = 0.0f32;
-                for i in 0..st {
-                    sk += row[i] * kv_[i];
+                // decay
+                let decay = g[h].exp();
+                for v in s_slice.iter_mut() {
+                    *v *= decay;
                 }
-                d[j] = (vh_[j] - sk) * beta[h];
-            }
-            // rank-1 update: S[i,j] += k_i * d_j
-            for j in 0..st {
-                let row = &mut s_slice[j * st..(j + 1) * st];
-                for i in 0..st {
-                    row[i] += kv_[i] * d[j];
+                // sk_j = sum_i S[i,j] * k_i ; d_j = (v_j - sk_j) * beta_h
+                let mut d = [0.0f32; 128];
+                assert!(st <= 128);
+                for j in 0..st {
+                    let row = &s_slice[j * st..(j + 1) * st];
+                    let mut sk = 0.0f32;
+                    for i in 0..st {
+                        sk += row[i] * kv_[i];
+                    }
+                    d[j] = (vh_[j] - sk) * beta[h];
+                }
+                // rank-1 update: S[i,j] += k_i * d_j
+                for j in 0..st {
+                    let row = &mut s_slice[j * st..(j + 1) * st];
+                    for i in 0..st {
+                        row[i] += kv_[i] * d[j];
+                    }
+                }
+                // o_j = sum_i S[i,j] * q_i (q pre-scaled by 1/sqrt(state))
+                let o_all: &mut [f32] = unsafe { &mut *(pg.out.get()) };
+                let o_row = &mut o_all[h * st..(h + 1) * st];
+                for j in 0..st {
+                    let row = &s_slice[j * st..(j + 1) * st];
+                    let mut o_j = 0.0f32;
+                    for i in 0..st {
+                        o_j += row[i] * qh[i];
+                    }
+                    o_row[j] = o_j * qscale;
                 }
             }
-            // o_j = sum_i S[i,j] * q_i (q pre-scaled by 1/sqrt(state))
-            for j in 0..st {
-                let row = &s_slice[j * st..(j + 1) * st];
-                let mut o_j = 0.0f32;
-                for i in 0..st {
-                    o_j += row[i] * qh[i];
-                }
-                o[h * st + j] = o_j * qscale;
-            }
-        }
+        });
 
         // gated rms norm: rms over the state dim per head, * ssm_norm * sigmoid(z)
         let ssm_norm = self.ef32(&format!("{}ssm_norm.weight", b))?;
@@ -1031,48 +1054,101 @@ impl Model {
             .ok_or_else(|| ModelError("expert dtype".to_string()))?;
         let dn_expert_bytes = gu_elems / dn_elems_blk as usize * dn_bytes as usize;
 
-        let mut act = vec![0.0f32; a.n_ff_exp];
-        let mut down_o = vec![0.0f32; a.n_embd];
-        out.iter_mut().for_each(|v| *v = 0.0);
-
-        for (ei, &e) in sel.iter().enumerate() {
-            let gbytes = &gate_t.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
-            let ubytes = &up_t.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
-            kernels::matvec_q(
-                gate_t.info.dtype,
-                gbytes,
-                mixed,
-                &mut act,
-                a.n_embd,
-                a.n_ff_exp,
-            )
-            .map_err(|e2| ModelError(e2.to_string()))?;
-            let mut upv = vec![0.0f32; a.n_ff_exp];
-            kernels::matvec_q(
-                up_t.info.dtype,
-                ubytes,
-                mixed,
-                &mut upv,
-                a.n_embd,
-                a.n_ff_exp,
-            )
-            .map_err(|e2| ModelError(e2.to_string()))?;
-            for j in 0..a.n_ff_exp {
-                act[j] = kernels::silu(act[j]) * upv[j];
+        // Experts run in parallel across the pool: each expert writes its own
+        // activation scratch and its own weighted contribution slot; the final
+        // sum over slots runs sequentially in top-k order (bit-identical to
+        // the reference's sequential accumulation).
+        let n_sel = a.n_expert_used;
+        let contribs_vec: Vec<Vec<f32>> = (0..n_sel).map(|_| vec![0.0f32; a.n_embd]).collect();
+        // Leak the contributions box for the duration of the parallel region:
+        // SAFETY: parallel_for hands out disjoint (start, end) ranges over
+        // expert indices and blocks until every claimed callback returned,
+        // so per-expert slot writes never alias; the leak is reclaimed right
+        // after the join below.
+        let leaked: *mut [Vec<f32>] = Box::leak(contribs_vec.into_boxed_slice()) as *mut [_];
+        struct ParContribs(std::cell::UnsafeCell<&'static mut [Vec<f32>]>);
+        unsafe impl Sync for ParContribs {}
+        impl ParContribs {
+            #[inline]
+            fn slot(&self, ei: usize) -> &'static mut Vec<f32> {
+                unsafe {
+                    let s: *mut [Vec<f32>] = *self.0.get();
+                    &mut *(*s).as_mut_ptr().add(ei)
+                }
             }
-            let dbytes = &down_t.data[e * dn_expert_bytes..(e + 1) * dn_expert_bytes];
-            kernels::matvec_q(
-                down_t.info.dtype,
-                dbytes,
-                &act,
-                &mut down_o,
-                a.n_ff_exp,
-                a.n_embd,
-            )
-            .map_err(|e2| ModelError(e2.to_string()))?;
-            let w = weights[ei];
+        }
+        // SAFETY: reborrowed per slot() below; disjoint expert indices.
+        let par_c = ParContribs(std::cell::UnsafeCell::new(unsafe { &mut *leaked }));
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        crate::pool::parallel_for(n_sel, 1, &|start, end| {
+            let err = &failed;
+            for ei in start..end {
+                let e = sel[ei];
+                let mut act = vec![0.0f32; a.n_ff_exp];
+                let gbytes = &gate_t.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
+                if kernels::matvec_q(
+                    gate_t.info.dtype,
+                    gbytes,
+                    mixed,
+                    &mut act,
+                    a.n_embd,
+                    a.n_ff_exp,
+                )
+                .is_err()
+                {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                let mut upv = vec![0.0f32; a.n_ff_exp];
+                let ubytes = &up_t.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
+                if kernels::matvec_q(
+                    up_t.info.dtype,
+                    ubytes,
+                    mixed,
+                    &mut upv,
+                    a.n_embd,
+                    a.n_ff_exp,
+                )
+                .is_err()
+                {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                for j in 0..a.n_ff_exp {
+                    act[j] = kernels::silu(act[j]) * upv[j];
+                }
+                let mut down_o = vec![0.0f32; a.n_embd];
+                let dbytes = &down_t.data[e * dn_expert_bytes..(e + 1) * dn_expert_bytes];
+                if kernels::matvec_q(
+                    down_t.info.dtype,
+                    dbytes,
+                    &act,
+                    &mut down_o,
+                    a.n_ff_exp,
+                    a.n_embd,
+                )
+                .is_err()
+                {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                let w = weights[ei];
+                let slot = par_c.slot(ei);
+                for (j, &d) in down_o.iter().enumerate() {
+                    (*slot)[j] = d * w;
+                }
+            }
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ModelError("expert matvec failed".into()));
+        }
+        out.iter_mut().for_each(|v| *v = 0.0);
+        // SAFETY: reclaim the leaked slice now that all workers finished
+        // (parallel_for waited for every callback).
+        let contribs: &[Vec<f32>] = unsafe { &*leaked };
+        for slot in contribs {
             for j in 0..a.n_embd {
-                out[j] += down_o[j] * w;
+                out[j] += slot[j];
             }
         }
 

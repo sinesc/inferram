@@ -10,3 +10,4 @@ serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 codegen-units = 1
+

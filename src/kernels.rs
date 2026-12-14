@@ -138,6 +138,66 @@ pub fn rope_text(x: &mut [f32], pos: usize, theta_scale: f32, n_rot: usize) {
 
 // ---- weight matvecs -------------------------------------------------------------
 
+/// Output-buffer wrapper letting the pool's workers write disjoint index
+/// ranges through one shared slice.
+///
+/// SAFETY invariant required of users: `crate::pool::parallel_for` hands each
+/// claiming thread a half-open `(start, end)` range, claims are disjoint,
+/// and parallel_for does not return until every claimed callback has
+/// returned - so concurrent indexed writes never alias.
+struct ParOut<'a>(std::cell::UnsafeCell<&'a mut [f32]>);
+unsafe impl Sync for ParOut<'_> {}
+
+impl<'a> ParOut<'a> {
+    #[inline]
+    fn set(&self, i: usize, v: f32) {
+        // SAFETY: parallel_for hands out disjoint (start, end) ranges and the
+        // caller blocks until every claimed callback returned, so indexed
+        // writes never alias; no two threads write the same index.
+        unsafe {
+            let slice: &mut [f32] = &mut *(self.0.get());
+            *slice.get_unchecked_mut(i) = v;
+        }
+    }
+}
+
+/// Minimum weight bytes before spinning up threads pays off (sync latency is
+/// microseconds; below this the sequential path wins).
+const PARALLEL_MIN_BYTES: usize = 512 * 1024;
+/// Target weight bytes per work unit: keeps chunk counts high enough for
+/// load balancing without churning the atomic claim counter.
+const PARALLEL_CHUNK_BYTES: usize = 256 * 1024;
+
+#[inline]
+fn parallel_enough(total_bytes: usize) -> bool {
+    total_bytes >= PARALLEL_MIN_BYTES && crate::pool::thread_count() > 1
+}
+
+/// Pick the chunk size (in OUTPUT COLUMNS) for a parallel matvec.
+#[inline]
+fn chunk_cols(bytes_per_col: usize) -> usize {
+    (PARALLEL_CHUNK_BYTES / bytes_per_col.max(1)).max(1)
+}
+
+/// One output column for elementwise dtypes.
+#[inline]
+fn elem_col(dtype: u32, col: &[u8], x: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    for i in 0..x.len() {
+        let v = match dtype {
+            0 => f32::from_le_bytes(col[i * 4..i * 4 + 4].try_into().unwrap()),
+            1 => fp16_to_fp32(u16::from_le_bytes(
+                col[i * 2..i * 2 + 2].try_into().unwrap(),
+            )),
+            _ => bf16_to_fp32(u16::from_le_bytes(
+                col[i * 2..i * 2 + 2].try_into().unwrap(),
+            )),
+        };
+        acc += x[i] * v;
+    }
+    acc
+}
+
 /// One row of a `[row_elems, n_rows]` weight tensor, dequantised to f32. Rows
 /// are contiguous and block-aligned for every dtype this model uses.
 pub fn dequant_row(dtype: u32, w: &[u8], row: usize, out: &mut [f32]) -> Result<(), String> {
@@ -196,29 +256,25 @@ pub fn matvec_elem(
         1 | 30 => 2,
         _ => return Err(format!("matvec_elem: dtype {} is a block type", dtype)),
     };
-    let need = n_in
-        .checked_mul(n_out)
-        .and_then(|n| n.checked_mul(esize))
-        .ok_or_else(|| "weight size overflow".to_string())?;
+    let col_bytes = n_in * esize;
+    let need = n_out.checked_mul(col_bytes).ok_or("weight size overflow")?;
     if w.len() < need {
         return Err("weight data shorter than n_in*n_out".into());
     }
-    for o in 0..n_out {
-        let col = &w[o * n_in * esize..(o + 1) * n_in * esize];
-        let mut acc = 0.0f32;
-        for i in 0..n_in {
-            let v = match dtype {
-                0 => f32::from_le_bytes(col[i * 4..i * 4 + 4].try_into().unwrap()),
-                1 => fp16_to_fp32(u16::from_le_bytes(
-                    col[i * 2..i * 2 + 2].try_into().unwrap(),
-                )),
-                _ => bf16_to_fp32(u16::from_le_bytes(
-                    col[i * 2..i * 2 + 2].try_into().unwrap(),
-                )),
-            };
-            acc += x[i] * v;
+    if parallel_enough(need) {
+        let out = ParOut(std::cell::UnsafeCell::new(y));
+        let cc = chunk_cols(col_bytes);
+        crate::pool::parallel_for(n_out, cc, &|start, end| {
+            for o in start..end {
+                let col = &w[o * col_bytes..(o + 1) * col_bytes];
+                out.set(o, elem_col(dtype, col, x));
+            }
+        });
+    } else {
+        for o in 0..n_out {
+            let col = &w[o * col_bytes..(o + 1) * col_bytes];
+            y[o] = elem_col(dtype, col, x);
         }
-        y[o] = acc;
     }
     Ok(())
 }
@@ -254,18 +310,55 @@ pub fn matvec_q(
     if w.len() < need {
         return Err("weight data shorter than n_in*n_out".into());
     }
-    let mut scr = vec![0f32; elems];
-    for o in 0..n_out {
-        let col = &w[o * col_bytes..(o + 1) * col_bytes];
-        let mut acc = 0.0f32;
-        for b in 0..nb {
-            let src = &col[b * bytes..(b + 1) * bytes];
-            dequant_block(dtype, src, &mut scr).map_err(|e| e.to_string())?;
-            for j in 0..elems {
-                acc += scr[j] * x[b * elems + j];
+    // Split output columns across the thread pool when there is enough work:
+    // each column's accumulation order is untouched, so results stay
+    // bit-identical to the sequential loop. dequant_block cannot fail here
+    // (geometry validated above, every block full-size); workers record a
+    // failure flag anyway and the post-join check honours the error contract.
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    if parallel_enough(n_out * col_bytes) {
+        let out = ParOut(std::cell::UnsafeCell::new(y));
+        let cc = chunk_cols(col_bytes);
+        let err = &failed;
+        crate::pool::parallel_for(n_out, cc, &|start, end| {
+            let mut scr = vec![0f32; elems];
+            for o in start..end {
+                let col = &w[o * col_bytes..(o + 1) * col_bytes];
+                let mut acc = 0.0f32;
+                let mut ok = true;
+                for b in 0..nb {
+                    let src = &col[b * bytes..(b + 1) * bytes];
+                    if dequant_block(dtype, src, &mut scr).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    for j in 0..elems {
+                        acc += scr[j] * x[b * elems + j];
+                    }
+                }
+                out.set(o, acc);
+                if !ok {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
+        });
+    } else {
+        let mut scr = vec![0f32; elems];
+        for o in 0..n_out {
+            let col = &w[o * col_bytes..(o + 1) * col_bytes];
+            let mut acc = 0.0f32;
+            for b in 0..nb {
+                let src = &col[b * bytes..(b + 1) * bytes];
+                dequant_block(dtype, src, &mut scr).map_err(|e| e.to_string())?;
+                for j in 0..elems {
+                    acc += scr[j] * x[b * elems + j];
+                }
+            }
+            y[o] = acc;
         }
-        y[o] = acc;
+    }
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("dequant failed during parallel matvec".into());
     }
     Ok(())
 }
