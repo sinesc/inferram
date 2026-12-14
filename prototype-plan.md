@@ -364,8 +364,10 @@ Caches (per session, reset per request):
 > `Connection: close`) - simpler and enough for the UI; (b) `tools` returns 501
 > (segment encoder supports it, request path not tested yet); (c) no `--threads`
 > flag - threading is a perf-phase concern, the worker is single by design;
-> (d) web UI verified via curl only (no browser in the container); the page is
-> static and its API calls were each exercised directly.
+> (d) web UI verified in a real browser (Playwright Chromium from the imagagen
+> venv): initial render, model name from /v1/models, streaming reply, multi-turn
+> history ("And of Germany?" answered correctly), perf readout, controls -
+> screenshot-checked, see below.
 - Hand-rolled HTTP/1.1 over `std::net::TcpListener` + thread per connection; keep-alive;
   `Transfer-Encoding: chunked` for SSE streams; JSON errors in OpenAI envelope shape.
 - Endpoints:
