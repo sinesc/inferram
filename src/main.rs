@@ -17,6 +17,7 @@ fn main() -> ExitCode {
         Some("tokenize") => cmd_tokenize(&args[1..]),
         Some("forward") => cmd_forward(&args[1..]),
         Some("generate") => cmd_generate(&args[1..]),
+        Some("serve") => cmd_serve(&args[1..]),
         _ => {
             eprintln!("inferram - Qwen4-35B-A3B inference engine (prototype)");
             eprintln!();
@@ -27,6 +28,7 @@ fn main() -> ExitCode {
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
             eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N]");
             eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--quiet]");
+            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--host H] [--port P] [--ctx N] [--model NAME]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -52,6 +54,8 @@ fn main() -> ExitCode {
                 "              --prompt encodes plain text, --messages takes conversation JSON"
             );
             eprintln!("              with optional --tools, same options as tokenize");
+            eprintln!("  serve       OpenAI-compatible HTTP server + embedded web UI at /");
+            eprintln!("              (/v1/models, /v1/chat/completions, /v1/completions, /health)");
             ExitCode::FAILURE
         }
     }
@@ -706,6 +710,95 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         generated.len() as f64 / dt.max(1e-9),
         vocab
     );
+    ExitCode::SUCCESS
+}
+
+/// serve --weights W [--engram E] [--host H] [--port P] [--ctx N] [--model NAME]
+fn cmd_serve(args: &[String]) -> ExitCode {
+    let mut weights: Option<String> = None;
+    let mut engram: Option<String> = None;
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut ctx: usize = 2048;
+    let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            args.get(*i).cloned()
+        };
+        match a {
+            "--weights" => weights = next(&mut i),
+            "--engram" => engram = next(&mut i),
+            "--host" => host = next(&mut i).unwrap_or_else(|| host.clone()),
+            "--port" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(p) => port = p,
+                None => {
+                    eprintln!("ERROR: --port expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--ctx" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => ctx = n,
+                None => {
+                    eprintln!("ERROR: --ctx expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--model" => model_name = next(&mut i).unwrap_or_else(|| model_name.clone()),
+            _ => {
+                eprintln!("serve: unknown argument {}", a);
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let weights = match weights {
+        Some(w) => w,
+        None => {
+            eprintln!("serve: --weights is required");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let model =
+        match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+
+    let g = match GgufFile::open(Path::new(&weights)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ERROR: tokenizer: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cfg = inferram::server::ServerConfig {
+        host,
+        port,
+        model_name,
+        ctx,
+        max_tokens_default: 256,
+    };
+    if let Err(e) = inferram::server::run(cfg, model, tok) {
+        eprintln!("ERROR: server: {}", e);
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 

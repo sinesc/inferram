@@ -6,6 +6,7 @@ pub mod gguf;
 pub mod kernels;
 pub mod model;
 pub mod sampler;
+pub mod server;
 pub mod template;
 pub mod tokenizer;
 pub mod unicode_tables;

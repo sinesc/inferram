@@ -38,7 +38,7 @@ impl std::fmt::Display for TokenizerError {
 /// Literals matched instead of being BPE-split. Bucketed by first byte,
 /// longest-first within a bucket (longest match wins, like a regex alternation
 /// sorted by descending length).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SpecialMatcher {
     buckets: HashMap<u8, Vec<(String, u32)>>,
 }
@@ -76,6 +76,7 @@ impl SpecialMatcher {
     }
 }
 
+#[derive(Clone)]
 pub struct Tokenizer {
     /// id -> token string in byte-mapped (BPE alphabet) form
     tokens: Vec<String>,

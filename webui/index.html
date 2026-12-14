@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inferram - Qwen4-35B-A3B</title>
+<style>
+  :root {
+    --bg: #101014; --panel: #1a1a22; --fg: #e8e8ec; --dim: #9a9aa8;
+    --accent: #7aa2f7; --border: #2a2a36; --user: #24304a; --assistant: #1c1c26;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    padding: 10px 16px; border-bottom: 1px solid var(--border);
+    display: flex; gap: 16px; align-items: center; flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header .stat { color: var(--dim); font-size: 13px; }
+  #transcript { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 85%; padding: 8px 12px; border-radius: 10px; white-space: pre-wrap; word-wrap: break-word; }
+  .msg.user { align-self: flex-end; background: var(--user); }
+  .msg.assistant { align-self: flex-start; background: var(--assistant); border: 1px solid var(--border); }
+  .msg .role { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
+  .msg .think { color: var(--dim); font-style: italic; border-left: 2px solid var(--border); padding-left: 8px; margin: 4px 0; }
+  #controls { border-top: 1px solid var(--border); padding: 10px 16px; display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  #controls label { font-size: 12px; color: var(--dim); display: flex; flex-direction: column; gap: 2px; }
+  #controls input, #controls select {
+    background: var(--panel); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 6px; font-size: 13px; width: 72px;
+  }
+  #system { width: 100%; }
+  #system input { width: 100%; }
+  #prompt-wrap { display: flex; gap: 8px; width: 100%; }
+  #prompt {
+    flex: 1; background: var(--panel); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font: inherit; resize: vertical; min-height: 44px;
+  }
+  button {
+    background: var(--accent); color: #101014; border: 0; border-radius: 8px;
+    padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button.stop { background: #f7768e; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Inferram</h1>
+  <span class="stat" id="model-stat">qwen4-35b-a3b-ud-q4_k_m</span>
+  <span class="stat" id="perf"></span>
+</header>
+
+<div id="transcript"></div>
+
+<div id="controls">
+  <label id="system">system (optional)<input id="system-input" type="text" placeholder="system prompt"></label>
+  <label>temp<input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
+  <label>top-p<input id="top-p" type="number" step="0.05" min="0" max="1" value="0.9"></label>
+  <label>top-k<input id="top-k" type="number" step="1" min="0" value="20"></label>
+  <label>max tokens<input id="max-tokens" type="number" step="8" min="1" max="2048" value="256"></label>
+  <label>thinking<input id="thinking" type="checkbox" checked></label>
+  <div id="prompt-wrap">
+    <textarea id="prompt" placeholder="Type a message... (Enter to send, Shift+Enter for newline)"></textarea>
+    <button id="send">Send</button>
+    <button id="stop" class="stop" style="display:none">Stop</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+const transcript = document.getElementById("transcript");
+const promptEl = document.getElementById("prompt");
+const sendBtn = document.getElementById("send");
+const stopBtn = document.getElementById("stop");
+const perfEl = document.getElementById("perf");
+const systemEl = document.getElementById("system-input");
+const thinkingEl = document.getElementById("thinking");
+
+let history = [];          // [{role, content}] excluding system
+let controller = null;     // AbortController for the active stream
+let generating = false;
+
+function addMsg(role, text) {
+  const div = document.createElement("div");
+  div.className = "msg " + role;
+  const roleDiv = document.createElement("div");
+  roleDiv.className = "role";
+  roleDiv.textContent = role;
+  const body = document.createElement("div");
+  body.textContent = text;
+  div.appendChild(roleDiv);
+  div.appendChild(body);
+  transcript.appendChild(div);
+  transcript.scrollTop = transcript.scrollHeight;
+  return body;
+}
+
+// Render assistant text, splitting <think>...</think> into a dimmed block.
+// The literal tags are built from character codes so this file never
+// contains them as text.
+const THINK_OPEN = String.fromCharCode(60) + "think" + String.fromCharCode(62);
+const THINK_CLOSE = String.fromCharCode(60) + "/think" + String.fromCharCode(62);
+
+function renderAssistant(bodyEl, text) {
+  bodyEl.textContent = "";
+  let rest = text;
+  // open reasoning block(s)
+  while (true) {
+    const open = rest.indexOf(THINK_OPEN);
+    if (open === -1) break;
+    if (open > 0) bodyEl.appendChild(document.createTextNode(rest.slice(0, open)));
+    rest = rest.slice(open + THINK_OPEN.length);
+    const close = rest.indexOf(THINK_CLOSE);
+    const thinkDiv = document.createElement("div");
+    thinkDiv.className = "think";
+    if (close === -1) {
+      thinkDiv.textContent = rest; // still streaming
+      rest = "";
+    } else {
+      thinkDiv.textContent = rest.slice(0, close);
+      rest = rest.slice(close + THINK_CLOSE.length);
+    }
+    bodyEl.appendChild(thinkDiv);
+  }
+  if (rest) bodyEl.appendChild(document.createTextNode(rest));
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+function setBusy(busy) {
+  generating = busy;
+  sendBtn.disabled = busy;
+  stopBtn.style.display = busy ? "" : "none";
+  promptEl.disabled = busy;
+}
+
+async function send() {
+  const text = promptEl.value.trim();
+  if (!text || generating) return;
+  promptEl.value = "";
+  addMsg("user", text);
+  history.push({ role: "user", content: text });
+
+  const messages = [];
+  if (systemEl.value.trim()) messages.push({ role: "system", content: systemEl.value.trim() });
+  for (const m of history) messages.push(m);
+
+  const reqBody = {
+    messages,
+    stream: true,
+    temperature: parseFloat(document.getElementById("temp").value) || 0,
+    top_p: parseFloat(document.getElementById("top-p").value),
+    top_k: parseInt(document.getElementById("top-k").value, 10) || 0,
+    max_tokens: parseInt(document.getElementById("max-tokens").value, 10) || 256,
+    chat_template_kwargs: { enable_thinking: thinkingEl.checked },
+  };
+
+  const bodyEl = addMsg("assistant", "");
+  setBusy(true);
+  controller = new AbortController();
+  const t0 = performance.now();
+  let tokens = 0;
+  let full = "";
+
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reqBody),
+      signal: controller.signal,
+    });
+    if (!res.ok || !res.body) {
+      const err = await res.text();
+      bodyEl.textContent = "ERROR: " + err;
+      setBusy(false);
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 2);
+        if (!line.startsWith("data: ")) continue;
+        const data = line.slice(6);
+        if (data === "[DONE]") continue;
+        try {
+          const chunk = JSON.parse(data);
+          const delta = chunk.choices?.[0]?.delta?.content;
+          if (delta) {
+            full += delta;
+            tokens++;
+            renderAssistant(bodyEl, full);
+            const dt = (performance.now() - t0) / 1000;
+            perfEl.textContent = tokens + " tokens, " + (tokens / dt).toFixed(2) + " tok/s";
+          }
+        } catch (e) { /* partial line, ignore */ }
+      }
+    }
+    if (full) history.push({ role: "assistant", content: full });
+    const dt = (performance.now() - t0) / 1000;
+    perfEl.textContent = tokens + " tokens in " + dt.toFixed(1) + "s (" + (tokens / dt).toFixed(2) + " tok/s)";
+  } catch (e) {
+    if (e.name !== "AbortError") bodyEl.textContent += "\nERROR: " + e.message;
+  } finally {
+    setBusy(false);
+    controller = null;
+  }
+}
+
+sendBtn.addEventListener("click", send);
+promptEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    send();
+  }
+});
+stopBtn.addEventListener("click", () => {
+  if (controller) controller.abort();
+});
+
+// model name from the server, if reachable
+fetch("/v1/models").then(r => r.json()).then(j => {
+  const id = j?.data?.[0]?.id;
+  if (id) document.getElementById("model-stat").textContent = id;
+}).catch(() => {});
+</script>
+</body>
+</html>

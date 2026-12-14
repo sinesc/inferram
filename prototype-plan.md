@@ -351,6 +351,21 @@ Caches (per session, reset per request):
 - `inferram serve --weights W --engram E [--host H] [--port P] [--threads N] [--ctx N]`.
 
 ### M6 - Server + web UI (`server.rs`, `webui/index.html`)
+
+> Status: DONE. Live-verified end to end on the real model: `/health`, `/v1/models`,
+> `GET /` (embedded UI, 9 KB), 404/405/400/501 error paths; non-streaming
+> `/v1/chat/completions` (content + usage); SSE streaming with per-token flush,
+> role chunk, final usage chunk and `data: [DONE]`; `/v1/completions` with string
+> prompt and stop strings (truncation applies to the final text; already-streamed
+> deltas are not retracted - documented prototype limitation). Design: one worker
+> thread owns the model + session; connection threads submit jobs over a channel
+> and write deltas as they arrive, so generation serialises in arrival order.
+> Deviations from the sketch: (a) keep-alive dropped (one request per connection,
+> `Connection: close`) - simpler and enough for the UI; (b) `tools` returns 501
+> (segment encoder supports it, request path not tested yet); (c) no `--threads`
+> flag - threading is a perf-phase concern, the worker is single by design;
+> (d) web UI verified via curl only (no browser in the container); the page is
+> static and its API calls were each exercised directly.
 - Hand-rolled HTTP/1.1 over `std::net::TcpListener` + thread per connection; keep-alive;
   `Transfer-Encoding: chunked` for SSE streams; JSON errors in OpenAI envelope shape.
 - Endpoints:
