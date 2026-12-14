@@ -16,6 +16,7 @@ fn main() -> ExitCode {
         Some("dq-blocks") => cmd_dq_blocks(&args[1..]),
         Some("tokenize") => cmd_tokenize(&args[1..]),
         Some("forward") => cmd_forward(&args[1..]),
+        Some("generate") => cmd_generate(&args[1..]),
         _ => {
             eprintln!("inferram - Qwen4-35B-A3B inference engine (prototype)");
             eprintln!();
@@ -25,6 +26,7 @@ fn main() -> ExitCode {
             eprintln!("  inferram dq-blocks <file.gguf> <tensor> <first_elem> <n_elems> <raw.bin> <f32.bin>");
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
             eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N]");
+            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--quiet]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -42,6 +44,14 @@ fn main() -> ExitCode {
             );
             eprintln!("              logits of the last token (parity/debug aid; --tokens is a");
             eprintln!("              comma-separated id list, --prompt encodes plain text)");
+            eprintln!("  generate    greedy/temperature/top-k/top-p generation loop; prints ids");
+            eprintln!(
+                "              (comma list) and the decoded completion (--quiet for text only);"
+            );
+            eprintln!(
+                "              --prompt encodes plain text, --messages takes conversation JSON"
+            );
+            eprintln!("              with optional --tools, same options as tokenize");
             ExitCode::FAILURE
         }
     }
@@ -359,6 +369,343 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     for &id in &idx {
         println!("  {:>7}  {:.6}", id, logits[id]);
     }
+    ExitCode::SUCCESS
+}
+
+/// generate --weights W [--engram E] (--prompt P | --messages JSON [--tools J]) [sampling opts]
+fn cmd_generate(args: &[String]) -> ExitCode {
+    let mut weights: Option<String> = None;
+    let mut engram: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut messages_json: Option<String> = None;
+    let mut tools_json: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut enable_thinking: Option<bool> = None;
+    let mut no_gen_prompt = false;
+    let mut preserve_thinking: Option<bool> = None;
+    let mut parse_special = false;
+    let mut max_tokens: usize = 64;
+    let mut temp: f32 = 0.0;
+    let mut top_k: usize = 0;
+    let mut top_p: f32 = 1.0;
+    let mut seed: u64 = 0;
+    let mut ctx: usize = 2048;
+    let mut quiet = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            args.get(*i).cloned()
+        };
+        match a {
+            "--weights" => weights = next(&mut i),
+            "--engram" => engram = next(&mut i),
+            "--prompt" => prompt = next(&mut i),
+            "--messages" => messages_json = next(&mut i),
+            "--tools" => tools_json = next(&mut i),
+            "--effort" => effort = next(&mut i),
+            "--enable-thinking" => {
+                enable_thinking = Some(match next(&mut i).as_deref() {
+                    Some("true") | Some("1") => true,
+                    Some("false") | Some("0") => false,
+                    _ => {
+                        eprintln!("ERROR: --enable-thinking expects true/false");
+                        return ExitCode::FAILURE;
+                    }
+                })
+            }
+            "--no-gen-prompt" => no_gen_prompt = true,
+            "--preserve-thinking" => {
+                preserve_thinking = Some(match next(&mut i).as_deref() {
+                    Some("true") | Some("1") => true,
+                    Some("false") | Some("0") => false,
+                    _ => {
+                        eprintln!("ERROR: --preserve-thinking expects true/false");
+                        return ExitCode::FAILURE;
+                    }
+                })
+            }
+            "--parse-special" => parse_special = true,
+            "--max-tokens" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => max_tokens = n,
+                None => {
+                    eprintln!("ERROR: --max-tokens expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--temp" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(t) => temp = t,
+                None => {
+                    eprintln!("ERROR: --temp expects a float");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--top-k" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(k) => top_k = k,
+                None => {
+                    eprintln!("ERROR: --top-k expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--top-p" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(p) => top_p = p,
+                None => {
+                    eprintln!("ERROR: --top-p expects a float");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--seed" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(s) => seed = s,
+                None => {
+                    eprintln!("ERROR: --seed expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--ctx" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => ctx = n,
+                None => {
+                    eprintln!("ERROR: --ctx expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--quiet" => quiet = true,
+            _ => {
+                eprintln!("generate: unknown argument {}", a);
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let weights = match weights {
+        Some(w) => w,
+        None => {
+            eprintln!("generate: --weights is required");
+            return ExitCode::FAILURE;
+        }
+    };
+    if prompt.is_none() && messages_json.is_none() {
+        eprintln!("generate: --prompt or --messages is required");
+        return ExitCode::FAILURE;
+    }
+    if prompt.is_some() && messages_json.is_some() {
+        eprintln!("generate: --prompt and --messages are mutually exclusive");
+        return ExitCode::FAILURE;
+    }
+    if parse_special && (prompt.is_some() || messages_json.is_some()) {
+        eprintln!("generate: --parse-special applies to --messages content; it has no effect with --prompt");
+    }
+
+    let model =
+        match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+    let arch = model.arch.clone();
+    let vocab = arch.vocab;
+
+    // tokenize the input
+    let ids: Vec<u32> = if let Some(mj) = messages_json {
+        let g = match GgufFile::open(Path::new(&weights)) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let tok = match Tokenizer::from_gguf(&g) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("ERROR: tokenizer: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let msgs_v: serde_json::Value = match serde_json::from_str(&mj) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ERROR: --messages is not valid JSON: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let msgs: Vec<template::Message> = match msgs_v.as_array() {
+            Some(arr) => match arr
+                .iter()
+                .map(template::Message::from_value)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("ERROR: --messages: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => {
+                eprintln!("ERROR: --messages must be a JSON array");
+                return ExitCode::FAILURE;
+            }
+        };
+        let tools: Option<Vec<serde_json::Value>> = match &tools_json {
+            Some(tj) => match serde_json::from_str::<serde_json::Value>(tj) {
+                Ok(v) => Some(v.as_array().cloned().unwrap_or_default()),
+                Err(e) => {
+                    eprintln!("ERROR: --tools is not valid JSON: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+        let opts = template::ChatOpts {
+            add_generation_prompt: !no_gen_prompt,
+            enable_thinking,
+            reasoning_effort: effort,
+            preserve_thinking,
+        };
+        let segs = match template::build_segments(&msgs, tools.as_deref(), &opts) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ERROR: template: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        match template::to_tokens(&segs, &tok) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("ERROR: encode: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let g = match GgufFile::open(Path::new(&weights)) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let tok = match Tokenizer::from_gguf(&g) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("ERROR: tokenizer: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        match tok.encode(&prompt.clone().unwrap(), true) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("ERROR: encode: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    if ids.is_empty() {
+        eprintln!("ERROR: no input tokens");
+        return ExitCode::FAILURE;
+    }
+    if ids.len() + 1 > ctx {
+        eprintln!(
+            "ERROR: prompt of {} tokens leaves no room in --ctx {} (need prompt + >=1 new token)",
+            ids.len(),
+            ctx
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // generation loop
+    let mut sess = match inferram::model::Session::new(&arch, ctx) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut rng = inferram::sampler::SplitMix64::new(seed);
+    // stop tokens: im_end (eos) and pad/PLE-EOS, as the artifact defines them
+    let stop_ids: [u32; 2] = [248046, 248044];
+
+    let logits = match model.forward(&mut sess, &ids) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut generated: Vec<u32> = Vec::new();
+    let mut cur_logits = logits;
+    let t0 = std::time::Instant::now();
+    loop {
+        if generated.len() >= max_tokens {
+            break;
+        }
+        // greedy path: stop when the argmax is a stop token (sampling can't
+        // reach them - the sampler masks the control range)
+        if temp <= 0.0 {
+            let argmax = cur_logits
+                .iter()
+                .enumerate()
+                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                .map(|(i, _)| i as u32)
+                .unwrap_or(u32::MAX);
+            if stop_ids.contains(&argmax) {
+                break;
+            }
+        }
+        let next = match inferram::sampler::sample(&cur_logits, temp, top_k, top_p, &mut rng) {
+            Some(t) => t,
+            None => break, // every candidate masked
+        };
+        if stop_ids.contains(&next) {
+            break;
+        }
+        generated.push(next);
+        if generated.len() >= max_tokens {
+            break;
+        }
+        // decode step on a single-token slice
+        match model.forward(&mut sess, &[next]) {
+            Ok(l) => cur_logits = l,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let dt = t0.elapsed().as_secs_f64();
+
+    // decode the completion
+    let g = match GgufFile::open(Path::new(&weights)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ERROR: tokenizer: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let text = tok.decode(&generated);
+
+    if !quiet {
+        let s: Vec<String> = generated.iter().map(|id| id.to_string()).collect();
+        println!("ids: [{}]", s.join(", "));
+    }
+    println!("text: {}", text);
+    eprintln!(
+        "generated {} tokens in {:.2}s ({:.2} tok/s), vocab {}",
+        generated.len(),
+        dt,
+        generated.len() as f64 / dt.max(1e-9),
+        vocab
+    );
     ExitCode::SUCCESS
 }
 

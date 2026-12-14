@@ -330,6 +330,20 @@ Caches (per session, reset per request):
   the indexer is implemented.
 
 ### M5 - Sampling + generation loop (`sampler.rs`, `main.rs generate`)
+
+> Status: DONE. 40 tests pass (6 sampler unit incl. SplitMix64 reference sequence,
+> greedy/masking/determinism/top-p), clippy clean, fmt clean. Live checks: greedy
+> "The capital of France is" -> " Paris. The capital of France is not London. ..."
+> (coherent); sampled --messages run (temp 0.7, top-k 20, top-p 0.9, seed 1234)
+> produces a reasoning-prefixed completion and is deterministic per seed (prefix
+> identical across runs). ~0.36 tok/s single-threaded scalar, ~3 GB RSS.
+> Deviations from the sketch: (a) control tokens (ids 248044..=248076, pad) are
+> MASKED at sampling time, so stop tokens can never be drawn - the user `stop`
+> string feature is dropped for the prototype (server-level concern, M6); (b) no
+> `--tokens` on generate (forward covers id-level input); (c) `serve` moves to M6
+> as planned. `generate` accepts --prompt (plain text) or --messages JSON with
+> --tools plus the tokenize options (--effort, --enable-thinking, --no-gen-prompt,
+> --preserve-thinking) and sampling opts --max-tokens/--temp/--top-k/--top-p/--seed/--ctx.
 - Greedy / temperature / top-k / top-p; seed via hand-rolled SplitMix64 (`--seed`); stop on
   248046 or 248044 (also user `stop` strings via decoded-text suffix check - prototype limitation).
 - `inferram generate --weights W --engram E --prompt P [--tokens ids] [--max-tokens N] [--temp T]
