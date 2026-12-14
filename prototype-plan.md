@@ -224,7 +224,10 @@ Block geometries (verified against Strata's `block_geometry`, which is checked a
 
 ### M4 - Model forward pass (`arch.rs`, `model.rs`, `kernels.rs`)
 
-> Status: DONE (code complete; runtime verification pending the ~46 GB RAM step below).
+> Status: DONE - code AND runtime verified (`INFERRAM_RUN_FORWARD=1` smoke test passes: prefill of
+> 8 tokens gives finite logits, argmax a normal continuation token, decode step advances state;
+> CLI end-to-end check: "The capital of France is" -> top-1 token ĠParis). Speed: ~0.3 tok/s in a
+> debug-scalar single-thread build (~3 s/token); threading + AVX come with the perf phase.
 > 39 tests pass (28 lib unit incl. real-metadata arch parse, 3 structural integration on the
 > real artifacts - tensor presence/shapes, engram PLE-range coverage, bad-input rejection -
 > plus M1-M3 suites); clippy clean, fmt clean. Every operation was verified line-by-line
