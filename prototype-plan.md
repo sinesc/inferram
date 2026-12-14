@@ -226,7 +226,10 @@ Block geometries (verified against Strata's `block_geometry`, which is checked a
 
 > Status: DONE - code AND runtime verified (`INFERRAM_RUN_FORWARD=1` smoke test passes: prefill of
 > 8 tokens gives finite logits, argmax a normal continuation token, decode step advances state;
-> CLI end-to-end check: "The capital of France is" -> top-1 token ĠParis). Speed: ~0.3 tok/s in a
+> CLI end-to-end check: "The capital of France is" -> top-1 token ĠParis). RAM MEASURED at
+> runtime: ~3.1 GB peak RSS, not the 46 GB this plan originally assumed - fused dequant-on-read
+> keeps weights on the mmap and only touches active slices (~2.6 GB unique bytes per forward) +
+> ~140 MB session state; f32 weights are never materialised. Speed: ~0.3 tok/s in a
 > debug-scalar single-thread build (~3 s/token); threading + AVX come with the perf phase.
 > 39 tests pass (28 lib unit incl. real-metadata arch parse, 3 structural integration on the
 > real artifacts - tensor presence/shapes, engram PLE-range coverage, bad-input rejection -
