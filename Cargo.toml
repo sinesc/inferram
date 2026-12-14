@@ -1,0 +1,11 @@
+[package]
+name = "inferram"
+version = "0.1.0"
+edition = "2021"
+description = "Qwen4-35B-A3B (qwen4exp) inference engine - CPU prototype"
+
+[dependencies]
+memmap2 = "0.9"
+
+[profile.release]
+codegen-units = 1
