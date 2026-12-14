@@ -223,6 +223,31 @@ Block geometries (verified against Strata's `block_geometry`, which is checked a
   (incl. CJK, emoji, contractions, multi-line).
 
 ### M4 - Model forward pass (`arch.rs`, `model.rs`, `kernels.rs`)
+
+> Status: DONE (code complete; runtime verification pending the ~46 GB RAM step below).
+> 39 tests pass (28 lib unit incl. real-metadata arch parse, 3 structural integration on the
+> real artifacts - tensor presence/shapes, engram PLE-range coverage, bad-input rejection -
+> plus M1-M3 suites); clippy clean, fmt clean. Every operation was verified line-by-line
+> against `qwen4exp.cpp`, `delta-net-base.cpp` and the ggml-cpu kernels: HC mix/combine,
+> the GDN delta-rule recurrence, IMROPE's reduction to plain theta for text (all sections
+> share the position), MoE gating (softmax over 256 -> top-8 -> renormalise with the
+> 6.103515625e-5 clamp; `expert_weights_scale` defaults to 0 -> no scaling), the PLE n-gram
+> hash with EOS cut and dilated causal conv, and the merged-tensor splits
+> (`attn_qkv|gate`, `ssm_beta|alpha`, `hc_*_down|inject`) matching `qwen4_split_gguf.py`.
+> Corrections/deviations vs the sketch below: (a) the recurrence line `sk_j = k_j * sum_i S[i,j]`
+> was WRONG - the reference computes `sk_j = sum_i S[i,j] * k_i` with no outer `k_j` factor
+> (verified in `build_delta_net_autoregressive` and the fused op kernel; fixed below);
+> (b) tensor names: `blk.N.ssm_a` has no `.weight` suffix, and the final head uses
+> `output_hc_down.weight` [8192, 256] (not merged with inject); (c) fused reference ops
+> (gated_delta_net, dsv4_hc_pre/post) are expanded into the plain-op forms they implement;
+> (d) recurrence dots accumulate in f32 where the fused kernel uses f64 sums - sub-ULP,
+> absorbed by the M7 parity tolerance; (e) single-threaded (threads deferred to the perf
+> phase); (f) KV cache is a flat array, no ring wrap - beyond the cap we reject with a
+> clear error. New CLI: `forward --weights T [--engram E] (--tokens IDS | --prompt TEXT)
+> [--ctx N] [--topk N]` prints top-k logits of the last token. Runtime smoke test is gated
+> behind `INFERRAM_RUN_FORWARD=1` (`tests/forward_real.rs`, needs ~46 GB free); Strata
+> logit parity stays an M7 step.
+
 Load trunk tensors blk.0..39 (split merged tensors per section 1), `token_embd`, `output`,
 `output_hc_{norm,up,down}`, blk.1 PLE tensors, and mmap the engram table lazily (gather rows on demand).
 
@@ -264,7 +289,7 @@ q/k/v per head h with q,k broadcast from 16 to 32 heads, scale = 1/sqrt(128) app
 
 ```
 S      *= exp(g_h)                      // g_h = gate[h], per-head scalar
-sk_j    = k_j * sum_i S[i, j]           // contract state over first index
+sk_j    = sum_i S[i, j] * k_i           // contract state over first index (NO outer k_j)
 d_j     = (v_j - sk_j) * beta_h
 S[i, j] += k_i * d_j                    // rank-1 delta update
 o_j     = sum_i S[i, j] * q_i           // output; permute to [S_v, H_v]

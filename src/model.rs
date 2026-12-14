@@ -1,0 +1,1368 @@
+//! Model weights, session caches, and the per-token forward pass.
+//!
+//! Semantics mirror Strata's vendored llama.cpp (`src/models/qwen4exp.cpp`
+//! and `delta-net-base.cpp`) operation for operation; see the module docs of
+//! `kernels.rs` for the numerical conventions. Merged tensors are split along
+//! the output axis exactly like `terminal/tools/qwen4_split_gguf.py`:
+//!
+//! - `attn_qkv_gate` [n_embd, 12288] -> qkv = columns [0, 8192), gate = [8192, 12288)
+//! - `ssm_beta_alpha` [n_embd, 64]  -> beta = columns [0, 32), alpha = [32, 64)
+//! - `hc_*_down_inject` [8192, 260] -> down = columns [0, 256), inject = [256, 260)
+//!
+//! Single sequence, batch size 1. Prefill runs the same per-token loop; the
+//! output projection is only computed for the final token.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::arch::Arch;
+use crate::dequant::dequant_tensor;
+use crate::gguf::{GgufFile, TensorInfo};
+use crate::kernels::{self, rms_scale};
+
+#[derive(Debug)]
+pub struct ModelError(pub String);
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+type R<T> = Result<T, ModelError>;
+
+fn err<T>(msg: impl Into<String>) -> R<T> {
+    Err(ModelError(msg.into()))
+}
+
+// ---- weight access -------------------------------------------------------------
+
+/// A resolved tensor: info + full payload bytes.
+struct Resolved<'a> {
+    #[allow(dead_code)]
+    info: &'a TensorInfo,
+    data: &'a [u8],
+}
+
+pub struct Model {
+    pub arch: Arch,
+    trunk: GgufFile,
+    engram: Option<GgufFile>,
+    /// tensor name -> index into trunk.tensors()
+    wmap: HashMap<String, usize>,
+    /// elementwise small tensors pre-dequantised to f32 at load (norms, biases)
+    ef32: HashMap<String, Vec<f32>>,
+    /// ssm_conv1d transposed to [kernel][channels] (file is [kernel, channels]
+    /// with the kernel axis contiguous; transpose makes the tap loop dense)
+    ssm_conv_w: Vec<Vec<f32>>,
+    /// ple_conv1d transposed likewise (only when a PLE layer exists)
+    ple_conv_w: Vec<f32>,
+    theta_scale: f32,
+}
+
+impl Model {
+    pub fn open(trunk_path: &Path, engram_path: Option<&Path>) -> R<Self> {
+        let trunk = GgufFile::open(trunk_path).map_err(|e| ModelError(e.to_string()))?;
+        let arch = Arch::from_gguf(&trunk).map_err(|e| ModelError(e.0))?;
+
+        let engram = match engram_path {
+            Some(p) => Some(GgufFile::open(p).map_err(|e| ModelError(e.to_string()))?),
+            None => {
+                if !arch.ple_layers.is_empty() {
+                    return err(format!(
+                        "architecture has PLE layers {:?} but no engram file was given",
+                        arch.ple_layers
+                    ));
+                }
+                None
+            }
+        };
+
+        let wmap: HashMap<String, usize> = trunk
+            .tensors()
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect();
+
+        let mut m = Model {
+            arch,
+            trunk,
+            engram,
+            wmap,
+            ef32: HashMap::new(),
+            ssm_conv_w: Vec::new(),
+            ple_conv_w: Vec::new(),
+            theta_scale: 0.0,
+        };
+        m.theta_scale =
+            kernels::rope_theta_scale(m.arch.rope_freq_base as f64, m.arch.rope_dim_count);
+        m.validate_and_prepare()?;
+        Ok(m)
+    }
+
+    fn tensor(&self, name: &str) -> R<Resolved<'_>> {
+        let &idx = self
+            .wmap
+            .get(name)
+            .ok_or_else(|| ModelError(format!("tensor {} not found", name)))?;
+        let t = &self.trunk.tensors()[idx];
+        let n = t
+            .byte_size()
+            .ok_or_else(|| ModelError(format!("tensor {}: unknown dtype geometry", name)))?;
+        let data = self
+            .trunk
+            .tensor_data_range(t, 0, n)
+            .map_err(|e| ModelError(e.to_string()))?;
+        Ok(Resolved { info: t, data })
+    }
+
+    /// Pre-dequantise a small elementwise tensor to f32 (cached).
+    fn f32w(&mut self, name: &str, n_elems: usize) -> R<()> {
+        if self.ef32.contains_key(name) {
+            return Ok(());
+        }
+        let r = self.tensor(name)?;
+        let mut v = vec![0.0f32; n_elems];
+        dequant_tensor(r.info.dtype, r.data, &mut v).map_err(|e| ModelError(e.to_string()))?;
+        self.ef32.insert(name.to_string(), v);
+        Ok(())
+    }
+
+    /// Check every tensor the forward pass needs, with the shape the arch
+    /// implies, and pre-dequantise the small elementwise ones. Runs on mmap
+    /// only - no weight data is touched.
+    fn validate_and_prepare(&mut self) -> R<()> {
+        let a = self.arch.clone();
+        let need = |m: &Self, name: &str, dims: &[u64]| -> R<()> {
+            let t = m
+                .wmap
+                .get(name)
+                .ok_or_else(|| ModelError(format!("missing tensor {}", name)))?;
+            let info = &m.trunk.tensors()[*t];
+            if info.dims.as_slice() != dims {
+                return err(format!(
+                    "tensor {} has dims {:?}, expected {:?}",
+                    name, info.dims, dims
+                ));
+            }
+            Ok(())
+        };
+
+        need(
+            self,
+            "token_embd.weight",
+            &[a.n_embd as u64, a.vocab as u64],
+        )?;
+        // output is technically optional (tied embeddings); this artifact has it
+        if self.wmap.contains_key("output.weight") {
+            need(self, "output.weight", &[a.n_embd as u64, a.vocab as u64])?;
+        }
+        need(self, "output_hc_norm.weight", &[(a.hc_dim) as u64])?;
+        need(
+            self,
+            "output_hc_down.weight",
+            &[(a.hc_dim) as u64, (a.hc_low_rank) as u64],
+        )?;
+        need(
+            self,
+            "output_hc_up.weight",
+            &[(a.hc_low_rank) as u64, (a.hc_dim) as u64],
+        )?;
+
+        for il in 0..a.n_layer {
+            let b = format!("blk.{}.", il);
+            // HC modules (both sublayers)
+            for side in ["attn", "ffn"] {
+                need(
+                    self,
+                    &format!("{}hc_{}_norm.weight", b, side),
+                    &[a.hc_dim as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}hc_{}_down_inject.weight", b, side),
+                    &[a.hc_dim as u64, (a.hc_low_rank + a.hc_count) as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}hc_{}_up.weight", b, side),
+                    &[a.hc_low_rank as u64, a.hc_dim as u64],
+                )?;
+            }
+            // MoE
+            need(
+                self,
+                &format!("{}ffn_gate_inp.weight", b),
+                &[a.n_embd as u64, a.n_expert as u64],
+            )?;
+            need(
+                self,
+                &format!("{}ffn_gate_inp_shexp.weight", b),
+                &[a.n_embd as u64],
+            )?;
+            need(
+                self,
+                &format!("{}ffn_gate_shexp.weight", b),
+                &[a.n_embd as u64, a.n_ff_shexp as u64],
+            )?;
+            need(
+                self,
+                &format!("{}ffn_up_shexp.weight", b),
+                &[a.n_embd as u64, a.n_ff_shexp as u64],
+            )?;
+            need(
+                self,
+                &format!("{}ffn_down_shexp.weight", b),
+                &[a.n_ff_shexp as u64, a.n_embd as u64],
+            )?;
+            need(
+                self,
+                &format!("{}ffn_gate_exps.weight", b),
+                &[a.n_embd as u64, a.n_ff_exp as u64, a.n_expert as u64],
+            )?;
+            need(
+                self,
+                &format!("{}ffn_up_exps.weight", b),
+                &[a.n_embd as u64, a.n_ff_exp as u64, a.n_expert as u64],
+            )?;
+            need(
+                self,
+                &format!("{}ffn_down_exps.weight", b),
+                &[a.n_ff_exp as u64, a.n_embd as u64, a.n_expert as u64],
+            )?;
+
+            if a.recurrent[il] {
+                need(
+                    self,
+                    &format!("{}attn_qkv_gate.weight", b),
+                    &[
+                        a.n_embd as u64,
+                        (2 * a.ssm_state * a.ssm_k_heads + 2 * a.ssm_inner) as u64,
+                    ],
+                )?;
+                need(
+                    self,
+                    &format!("{}ssm_beta_alpha.weight", b),
+                    &[a.n_embd as u64, (2 * a.ssm_v_heads) as u64],
+                )?;
+                need(self, &format!("{}ssm_a", b), &[a.ssm_v_heads as u64])?;
+                need(self, &format!("{}ssm_dt.bias", b), &[a.ssm_v_heads as u64])?;
+                need(
+                    self,
+                    &format!("{}ssm_conv1d.weight", b),
+                    &[a.ssm_conv_kernel as u64, a.ssm_conv_channels as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}ssm_norm.weight", b),
+                    &[a.ssm_state as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}ssm_out.weight", b),
+                    &[a.ssm_inner as u64, a.n_embd as u64],
+                )?;
+            } else {
+                need(
+                    self,
+                    &format!("{}attn_q.weight", b),
+                    &[
+                        a.n_embd as u64,
+                        (2 * a.head_dim * a.n_head) as u64, // q|gate interleaved per head
+                    ],
+                )?;
+                need(
+                    self,
+                    &format!("{}attn_k.weight", b),
+                    &[a.n_embd as u64, (a.head_dim * a.n_head_kv) as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}attn_v.weight", b),
+                    &[a.n_embd as u64, (a.head_dim * a.n_head_kv) as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}attn_output.weight", b),
+                    &[(a.head_dim * a.n_head) as u64, a.n_embd as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}attn_q_norm.weight", b),
+                    &[a.head_dim as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}attn_k_norm.weight", b),
+                    &[a.head_dim as u64],
+                )?;
+            }
+
+            if a.ple_layers.contains(&il) {
+                need(
+                    self,
+                    &format!("{}ple_key.weight", b),
+                    &[a.n_embd as u64, a.hc_dim as u64],
+                )?;
+                need(
+                    self,
+                    &format!("{}ple_value.weight", b),
+                    &[a.n_embd as u64, a.n_embd as u64],
+                )?;
+                for n in ["key", "query", "conv"] {
+                    need(
+                        self,
+                        &format!("{}ple_norm_{}.weight", b, n),
+                        &[a.hc_dim as u64],
+                    )?;
+                }
+                need(
+                    self,
+                    &format!("{}ple_conv1d.weight", b),
+                    &[a.ple_conv_kernel as u64, a.hc_dim as u64],
+                )?;
+            }
+
+            // pre-dequantise the small elementwise tensors
+            self.f32w(&format!("{}hc_attn_norm.weight", b), a.hc_dim)?;
+            self.f32w(&format!("{}hc_ffn_norm.weight", b), a.hc_dim)?;
+            self.f32w(&format!("{}ffn_gate_inp_shexp.weight", b), a.n_embd)?;
+            if a.recurrent[il] {
+                self.f32w(&format!("{}ssm_a", b), a.ssm_v_heads)?;
+                self.f32w(&format!("{}ssm_dt.bias", b), a.ssm_v_heads)?;
+                self.f32w(&format!("{}ssm_norm.weight", b), a.ssm_state)?;
+                // conv weights: transpose [kernel][channels] -> [kernel][channels] dense
+                let r = self.tensor(&format!("{}ssm_conv1d.weight", b))?;
+                let mut flat = vec![0.0f32; a.ssm_conv_kernel * a.ssm_conv_channels];
+                dequant_tensor(r.info.dtype, r.data, &mut flat)
+                    .map_err(|e| ModelError(e.to_string()))?;
+                // file layout: element (k, c) at k + c*kernel
+                let mut t = vec![0.0f32; a.ssm_conv_kernel * a.ssm_conv_channels];
+                for c in 0..a.ssm_conv_channels {
+                    for k in 0..a.ssm_conv_kernel {
+                        t[k * a.ssm_conv_channels + c] = flat[k + c * a.ssm_conv_kernel];
+                    }
+                }
+                self.ssm_conv_w.push(t);
+            } else {
+                self.f32w(&format!("{}attn_q_norm.weight", b), a.head_dim)?;
+                self.f32w(&format!("{}attn_k_norm.weight", b), a.head_dim)?;
+            }
+            if a.ple_layers.contains(&il) {
+                for n in ["key", "query", "conv"] {
+                    self.f32w(&format!("{}ple_norm_{}.weight", b, n), a.hc_dim)?;
+                }
+                let r = self.tensor(&format!("{}ple_conv1d.weight", b))?;
+                let mut flat = vec![0.0f32; a.ple_conv_kernel * a.hc_dim];
+                dequant_tensor(r.info.dtype, r.data, &mut flat)
+                    .map_err(|e| ModelError(e.to_string()))?;
+                let mut t = vec![0.0f32; a.ple_conv_kernel * a.hc_dim];
+                for c in 0..a.hc_dim {
+                    for k in 0..a.ple_conv_kernel {
+                        t[k * a.hc_dim + c] = flat[k + c * a.ple_conv_kernel];
+                    }
+                }
+                self.ple_conv_w = t;
+            }
+        }
+
+        // output HC norm
+        self.f32w("output_hc_norm.weight", a.hc_dim)?;
+
+        // engram table presence
+        if !a.ple_layers.is_empty() {
+            let e = self
+                .engram
+                .as_ref()
+                .ok_or_else(|| ModelError("PLE requires the engram file".to_string()))?;
+            let t = e
+                .tensor("per_layer_token_embd.weight")
+                .ok_or_else(|| ModelError("engram: per_layer_token_embd.weight missing".into()))?;
+            if t.dims.len() != 2 || t.dims[0] as usize != a.ple_embd_per_layer {
+                return err(format!(
+                    "engram per_layer_token_embd has dims {:?}, expected [{}, n]",
+                    t.dims, a.ple_embd_per_layer
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn ef32(&self, name: &str) -> R<&[f32]> {
+        self.ef32
+            .get(name)
+            .map(|v| v.as_slice())
+            .ok_or_else(|| ModelError(format!("{} not pre-dequantised", name)))
+    }
+}
+
+// ---- session -------------------------------------------------------------------
+
+pub struct KvLayer {
+    /// [ctx][n_head_kv][head_dim] K and V, f32
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+}
+
+pub struct SsmLayer {
+    /// [ssm_state][ssm_state][ssm_v_heads], flat i + j*state + h*state^2
+    pub state: Vec<f32>,
+    /// conv history [(kernel-1)][ssm_conv_channels]
+    pub conv: Vec<f32>,
+}
+
+pub struct Session {
+    cap: usize,
+    pub kv: Vec<KvLayer>,
+    pub ssm: Vec<SsmLayer>,
+    /// PLE conv history [(ple_conv_kernel-1)*dil][hc_dim]
+    pub ple_hist: Vec<f32>,
+    /// most recent (ple_ngram-1) tokens, oldest first
+    ple_toks: std::collections::VecDeque<u32>,
+    pub pos: usize,
+}
+
+impl Session {
+    pub fn new(arch: &Arch, cap: usize) -> R<Self> {
+        if cap == 0 {
+            return err("context cap must be > 0");
+        }
+        let n_kv_slots = cap * arch.n_head_kv * arch.head_dim;
+        let mut kv = Vec::new();
+        let mut ssm = Vec::new();
+        for il in 0..arch.n_layer {
+            if arch.recurrent[il] {
+                ssm.push(SsmLayer {
+                    state: vec![0.0; arch.ssm_state_elems],
+                    conv: vec![0.0; (arch.ssm_conv_kernel - 1) * arch.ssm_conv_channels],
+                });
+            } else {
+                kv.push(KvLayer {
+                    k: vec![0.0; n_kv_slots],
+                    v: vec![0.0; n_kv_slots],
+                });
+            }
+        }
+        let ple_hist = if arch.ple_layers.is_empty() {
+            Vec::new()
+        } else {
+            let rows = (arch.ple_conv_kernel - 1) * arch.ple_ngram;
+            vec![0.0; rows * arch.hc_dim]
+        };
+        Ok(Session {
+            cap,
+            kv,
+            ssm,
+            ple_hist,
+            ple_toks: std::collections::VecDeque::new(),
+            pos: 0,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        for l in self.kv.iter_mut() {
+            l.k.iter_mut().for_each(|x| *x = 0.0);
+            l.v.iter_mut().for_each(|x| *x = 0.0);
+        }
+        for l in self.ssm.iter_mut() {
+            l.state.iter_mut().for_each(|x| *x = 0.0);
+            l.conv.iter_mut().for_each(|x| *x = 0.0);
+        }
+        self.ple_hist.iter_mut().for_each(|x| *x = 0.0);
+        self.ple_toks.clear();
+        self.pos = 0;
+    }
+}
+
+// ---- forward ---------------------------------------------------------------------
+
+impl Model {
+    /// Run the model over `tokens`, returning the logits for the LAST token.
+    /// State (KV, GDN, PLE) advances across calls; use a fresh `Session` per
+    /// request. `tokens` must be non-empty and fit within the session cap.
+    pub fn forward(&self, sess: &mut Session, tokens: &[u32]) -> R<Vec<f32>> {
+        if tokens.is_empty() {
+            return err("forward: empty token list");
+        }
+        if sess.pos + tokens.len() > sess.cap {
+            return err(format!(
+                "context limit exceeded: pos {} + {} tokens > cap {} (QSA indexer not \
+                 implemented; dense attention is only exact within the cap)",
+                sess.pos,
+                tokens.len(),
+                sess.cap
+            ));
+        }
+        for &tok in tokens {
+            if (tok as usize) >= self.arch.vocab {
+                return err(format!("token {} out of vocabulary range", tok));
+            }
+        }
+
+        // per-token pass; only the final token needs the output projection
+        let mut mixed = vec![0.0f32; self.arch.n_embd];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let pos = sess.pos + i;
+            self.forward_token(sess, tok, pos, &mut mixed)?;
+        }
+
+        // logits = mixed @ output
+        let out_name = if self.wmap.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let o = self.tensor(out_name)?;
+        let mut logits = vec![0.0f32; self.arch.vocab];
+        kernels::matvec_q(
+            o.info.dtype,
+            o.data,
+            &mixed,
+            &mut logits,
+            self.arch.n_embd,
+            self.arch.vocab,
+        )
+        .map_err(|e| ModelError(format!("output projection: {}", e)))?;
+
+        sess.pos += tokens.len();
+        Ok(logits)
+    }
+
+    /// One token through embedding + PLE + all layers + final HC mix.
+    /// Writes the [n_embd] "result_norm" vector into `mixed`.
+    fn forward_token(&self, sess: &mut Session, tok: u32, pos: usize, mixed: &mut [f32]) -> R<()> {
+        let a = &self.arch;
+
+        // token embedding
+        let emb = self.tensor("token_embd.weight")?;
+        let mut x = vec![0.0f32; a.n_embd];
+        kernels::dequant_row(emb.info.dtype, emb.data, tok as usize, &mut x)
+            .map_err(|e| ModelError(format!("token_embd row {}: {}", tok, e)))?;
+
+        // wide residual: hc identical streams
+        let mut res = vec![0.0f32; a.hc_dim];
+        for c in 0..a.hc_count {
+            res[c * a.n_embd..(c + 1) * a.n_embd].copy_from_slice(&x);
+        }
+
+        // PLE runs before the HC mix of its layer (reference: build_forward loop)
+        let mut kv_slot = 0usize;
+        let mut ssm_slot = 0usize;
+        let mut xn = vec![0.0f32; a.hc_dim];
+        let mut mixed_l = vec![0.0f32; a.n_embd];
+        let mut inject = vec![0.0f32; a.hc_count];
+        let mut block_out = vec![0.0f32; a.n_embd];
+
+        for il in 0..a.n_layer {
+            if a.ple_layers.contains(&il) {
+                self.ple_step(sess, tok, &mut res)?;
+            }
+
+            let b = format!("blk.{}.", il);
+
+            // ---- HC mix (token mixer side)
+            self.hc_mix(&res, &b, "attn", &mut xn, &mut mixed_l, &mut inject)?;
+
+            // ---- token mixer
+            if a.recurrent[il] {
+                self.ssm_step(sess, ssm_slot, il, &mixed_l, &mut block_out, pos)?;
+                ssm_slot += 1;
+            } else {
+                self.attn_step(sess, kv_slot, il, &mixed_l, &mut block_out, pos)?;
+                kv_slot += 1;
+            }
+
+            // ---- HC combine
+            self.hc_combine(&mut res, &block_out, &inject);
+
+            // ---- HC mix (FFN side)
+            self.hc_mix(&res, &b, "ffn", &mut xn, &mut mixed_l, &mut inject)?;
+
+            // ---- MoE
+            self.moe_step(il, &mixed_l, &mut block_out)?;
+
+            // ---- HC combine
+            self.hc_combine(&mut res, &block_out, &inject);
+        }
+
+        // ---- final HC mix (no inject): this IS the output norm
+        self.hc_mix_final(&res, &mut xn, mixed)?;
+        Ok(())
+    }
+
+    /// HC mix: xn = grouped_rms(res) * gamma; lo = silu((xn @ down)/hc);
+    /// gate = lo @ up; mixed = mean_c(xn * sigmoid(gate)); inject = xn @ w_inject.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix(
+        &self,
+        res: &[f32],
+        blk: &str,
+        side: &str,
+        xn: &mut [f32],
+        mixed: &mut [f32],
+        inject: &mut [f32],
+    ) -> R<()> {
+        let a = &self.arch;
+        let eps = a.rms_eps;
+
+        // grouped rms + gamma
+        let gamma = self.ef32(&format!("{}hc_{}_norm.weight", blk, side))?;
+        for c in 0..a.hc_count {
+            let s = rms_scale(&res[c * a.n_embd..(c + 1) * a.n_embd], eps);
+            for e in 0..a.n_embd {
+                xn[c * a.n_embd + e] = res[c * a.n_embd + e] * s * gamma[c * a.n_embd + e];
+            }
+        }
+
+        // down (first hc_low_rank columns of down_inject)
+        let dn = self.tensor(&format!("{}hc_{}_down_inject.weight", blk, side))?;
+        let col_bytes = Self::col_bytes(dn.info.dtype, a.hc_dim)?;
+        let down = &dn.data[..a.hc_low_rank * col_bytes];
+        let mut lo = vec![0.0f32; a.hc_low_rank];
+        kernels::matvec_q(dn.info.dtype, down, xn, &mut lo, a.hc_dim, a.hc_low_rank)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let inv_hc = 1.0 / a.hc_count as f32;
+        for v in lo.iter_mut() {
+            *v = kernels::silu(*v * inv_hc);
+        }
+
+        // up
+        let up = self.tensor(&format!("{}hc_{}_up.weight", blk, side))?;
+        let mut gate = vec![0.0f32; a.hc_dim];
+        kernels::matvec_q(
+            up.info.dtype,
+            up.data,
+            &lo,
+            &mut gate,
+            a.hc_low_rank,
+            a.hc_dim,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        // mixed = mean over streams of xn * sigmoid(gate)
+        for e in 0..a.n_embd {
+            let mut s = 0.0f32;
+            for c in 0..a.hc_count {
+                s += xn[c * a.n_embd + e] * kernels::sigmoid(gate[c * a.n_embd + e]);
+            }
+            mixed[e] = s * inv_hc;
+        }
+
+        // inject (last hc_count columns of down_inject)
+        let inj = &dn.data[a.hc_low_rank * col_bytes..(a.hc_low_rank + a.hc_count) * col_bytes];
+        kernels::matvec_q(dn.info.dtype, inj, xn, inject, a.hc_dim, a.hc_count)
+            .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Final HC mix over output_hc_* (no inject).
+    fn hc_mix_final(&self, res: &[f32], xn: &mut [f32], mixed: &mut [f32]) -> R<()> {
+        let a = &self.arch;
+        let eps = a.rms_eps;
+        let gamma = self.ef32("output_hc_norm.weight")?;
+        for c in 0..a.hc_count {
+            let s = rms_scale(&res[c * a.n_embd..(c + 1) * a.n_embd], eps);
+            for e in 0..a.n_embd {
+                xn[c * a.n_embd + e] = res[c * a.n_embd + e] * s * gamma[c * a.n_embd + e];
+            }
+        }
+        let dn = self.tensor("output_hc_down.weight")?;
+        let mut lo = vec![0.0f32; a.hc_low_rank];
+        kernels::matvec_q(dn.info.dtype, dn.data, xn, &mut lo, a.hc_dim, a.hc_low_rank)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let inv_hc = 1.0 / a.hc_count as f32;
+        for v in lo.iter_mut() {
+            *v = kernels::silu(*v * inv_hc);
+        }
+        let up = self.tensor("output_hc_up.weight")?;
+        let mut gate = vec![0.0f32; a.hc_dim];
+        kernels::matvec_q(
+            up.info.dtype,
+            up.data,
+            &lo,
+            &mut gate,
+            a.hc_low_rank,
+            a.hc_dim,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        for e in 0..a.n_embd {
+            let mut s = 0.0f32;
+            for c in 0..a.hc_count {
+                s += xn[c * a.n_embd + e] * kernels::sigmoid(gate[c * a.n_embd + e]);
+            }
+            mixed[e] = s * inv_hc;
+        }
+        Ok(())
+    }
+
+    /// res_c += block_out * 2*sigmoid(inject_c / hc)
+    fn hc_combine(&self, res: &mut [f32], block_out: &[f32], inject: &[f32]) {
+        let a = &self.arch;
+        let inv_hc = 1.0 / a.hc_count as f32;
+        for c in 0..a.hc_count {
+            let w = 2.0 * kernels::sigmoid(inject[c] * inv_hc);
+            for e in 0..a.n_embd {
+                res[c * a.n_embd + e] += block_out[e] * w;
+            }
+        }
+    }
+
+    /// Q8_0-style column byte size for an n_in-wide matrix of the given dtype.
+    fn col_bytes(dtype: u32, n_in: usize) -> R<usize> {
+        if matches!(dtype, 0 | 1 | 30) {
+            let esize = if dtype == 0 { 4 } else { 2 };
+            return Ok(n_in * esize);
+        }
+        let (elems, bytes) = crate::gguf::block_geometry(dtype)
+            .ok_or_else(|| ModelError(format!("unknown dtype {}", dtype)))?;
+        if !n_in.is_multiple_of(elems as usize) {
+            return err(format!(
+                "n_in {} not block-aligned for dtype {}",
+                n_in, dtype
+            ));
+        }
+        Ok(n_in / elems as usize * bytes as usize)
+    }
+
+    // ---- GDN / SSM token mixer ---------------------------------------------------
+
+    fn ssm_step(
+        &self,
+        sess: &mut Session,
+        slot: usize,
+        il: usize,
+        mixed: &[f32],
+        out: &mut [f32],
+        _pos: usize,
+    ) -> R<()> {
+        let a = &self.arch;
+        let b = format!("blk.{}.", il);
+        let st = a.ssm_state;
+        let kh = a.ssm_k_heads;
+        let vh = a.ssm_v_heads;
+
+        // qkv + z from the merged attn_qkv_gate
+        let qkvg = self.tensor(&format!("{}attn_qkv_gate.weight", b))?;
+        let qkv_cols = 2 * st * kh + a.ssm_inner; // 8192
+        let col_bytes = Self::col_bytes(qkvg.info.dtype, a.n_embd)?;
+        let qkv_w = &qkvg.data[..qkv_cols * col_bytes];
+        let gate_w = &qkvg.data[qkv_cols * col_bytes..(qkv_cols + a.ssm_inner) * col_bytes];
+
+        let mut qkv = vec![0.0f32; a.ssm_conv_channels];
+        kernels::matvec_q(qkvg.info.dtype, qkv_w, mixed, &mut qkv, a.n_embd, qkv_cols)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let mut z = vec![0.0f32; a.ssm_inner];
+        kernels::matvec_q(
+            qkvg.info.dtype,
+            gate_w,
+            mixed,
+            &mut z,
+            a.n_embd,
+            a.ssm_inner,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        // beta / alpha from the merged ssm_beta_alpha
+        let ba = self.tensor(&format!("{}ssm_beta_alpha.weight", b))?;
+        let ba_cols = 2 * vh;
+        let ba_bytes = Self::col_bytes(ba.info.dtype, a.n_embd)?;
+        let beta_w = &ba.data[..vh * ba_bytes];
+        let alpha_w = &ba.data[vh * ba_bytes..ba_cols * ba_bytes];
+        let mut beta_raw = vec![0.0f32; vh];
+        let mut alpha_raw = vec![0.0f32; vh];
+        kernels::matvec_q(ba.info.dtype, beta_w, mixed, &mut beta_raw, a.n_embd, vh)
+            .map_err(|e| ModelError(e.to_string()))?;
+        kernels::matvec_q(ba.info.dtype, alpha_w, mixed, &mut alpha_raw, a.n_embd, vh)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let ssm_a = self.ef32(&format!("{}ssm_a", b))?;
+        let dt_bias = self.ef32(&format!("{}ssm_dt.bias", b))?;
+        let beta: Vec<f32> = beta_raw.iter().map(|&v| kernels::sigmoid(v)).collect();
+        let g: Vec<f32> = (0..vh)
+            .map(|h| kernels::softplus(alpha_raw[h] + dt_bias[h]) * ssm_a[h])
+            .collect();
+
+        // causal depthwise conv over [hist(3) | qkv], then silu
+        let sl = &mut sess.ssm[slot];
+        let kern = a.ssm_conv_kernel;
+        let ch = a.ssm_conv_channels;
+        let w = &self.ssm_conv_w[slot];
+        let mut conv_out = vec![0.0f32; ch];
+        for c in 0..ch {
+            let mut acc = 0.0f32;
+            for k in 0..kern {
+                let v = if k + 1 < kern {
+                    sl.conv[k * ch + c]
+                } else {
+                    qkv[c]
+                };
+                acc += w[k * ch + c] * v;
+            }
+            conv_out[c] = kernels::silu(acc);
+        }
+        // shift history, append current
+        let hist_elems = (kern - 1) * ch;
+        sl.conv.copy_within(ch..hist_elems, 0);
+        sl.conv[hist_elems - ch..hist_elems].copy_from_slice(&qkv);
+
+        // split q | k | v
+        let q_dim = st * kh; // 2048
+        let v_dim = st * vh; // 4096
+        let mut qn = vec![0.0f32; q_dim];
+        let mut kn = vec![0.0f32; q_dim];
+        let mut vv = vec![0.0f32; v_dim];
+        for h in 0..kh {
+            kernels::gdn_l2_norm(
+                &conv_out[h * st..(h + 1) * st],
+                a.rms_eps,
+                &mut qn[h * st..(h + 1) * st],
+            );
+            kernels::gdn_l2_norm(
+                &conv_out[q_dim + h * st..q_dim + (h + 1) * st],
+                a.rms_eps,
+                &mut kn[h * st..(h + 1) * st],
+            );
+        }
+        vv.copy_from_slice(&conv_out[q_dim + q_dim..q_dim + q_dim + v_dim]);
+
+        // repeat q/k heads 16 -> 32 (mod mapping, as ggml_repeat)
+        let qscale = 1.0 / (st as f32).sqrt();
+        let mut o = vec![0.0f32; a.ssm_inner];
+        let mut d = vec![0.0f32; st];
+        for h in 0..vh {
+            let qh = &qn[(h % kh) * st..(h % kh + 1) * st];
+            let kv_ = &kn[(h % kh) * st..(h % kh + 1) * st];
+            let vh_ = &vv[h * st..(h + 1) * st];
+            let s_slice = &mut sl.state[h * st * st..(h + 1) * st * st];
+
+            // decay
+            let decay = g[h].exp();
+            for v in s_slice.iter_mut() {
+                *v *= decay;
+            }
+            // sk_j = sum_i S[i,j] * k_i ; d_j = (v_j - sk_j) * beta_h
+            for j in 0..st {
+                let row = &s_slice[j * st..(j + 1) * st];
+                let mut sk = 0.0f32;
+                for i in 0..st {
+                    sk += row[i] * kv_[i];
+                }
+                d[j] = (vh_[j] - sk) * beta[h];
+            }
+            // rank-1 update: S[i,j] += k_i * d_j
+            for j in 0..st {
+                let row = &mut s_slice[j * st..(j + 1) * st];
+                for i in 0..st {
+                    row[i] += kv_[i] * d[j];
+                }
+            }
+            // o_j = sum_i S[i,j] * q_i (q pre-scaled by 1/sqrt(state))
+            for j in 0..st {
+                let row = &s_slice[j * st..(j + 1) * st];
+                let mut o_j = 0.0f32;
+                for i in 0..st {
+                    o_j += row[i] * qh[i];
+                }
+                o[h * st + j] = o_j * qscale;
+            }
+        }
+
+        // gated rms norm: rms over the state dim per head, * ssm_norm * sigmoid(z)
+        let ssm_norm = self.ef32(&format!("{}ssm_norm.weight", b))?;
+        let eps = a.rms_eps;
+        for h in 0..vh {
+            let s = rms_scale(&o[h * st..(h + 1) * st], eps);
+            for dd in 0..st {
+                o[h * st + dd] =
+                    o[h * st + dd] * s * ssm_norm[dd] * kernels::sigmoid(z[h * st + dd]);
+            }
+        }
+
+        // project out
+        let so = self.tensor(&format!("{}ssm_out.weight", b))?;
+        kernels::matvec_q(so.info.dtype, so.data, &o, out, a.ssm_inner, a.n_embd)
+            .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- full attention token mixer ------------------------------------------------
+
+    fn attn_step(
+        &self,
+        sess: &mut Session,
+        slot: usize,
+        il: usize,
+        mixed: &[f32],
+        out: &mut [f32],
+        pos: usize,
+    ) -> R<()> {
+        let a = &self.arch;
+        let b = format!("blk.{}.", il);
+        let hd = a.head_dim;
+        let nh = a.n_head;
+        let nkv = a.n_head_kv;
+
+        // q|gate interleaved per head
+        let wq = self.tensor(&format!("{}attn_q.weight", b))?;
+        let mut qg = vec![0.0f32; 2 * hd * nh];
+        kernels::matvec_q(
+            wq.info.dtype,
+            wq.data,
+            mixed,
+            &mut qg,
+            a.n_embd,
+            2 * hd * nh,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let wk = self.tensor(&format!("{}attn_k.weight", b))?;
+        let mut kk = vec![0.0f32; hd * nkv];
+        kernels::matvec_q(wk.info.dtype, wk.data, mixed, &mut kk, a.n_embd, hd * nkv)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let wv = self.tensor(&format!("{}attn_v.weight", b))?;
+        let mut vv = vec![0.0f32; hd * nkv];
+        kernels::matvec_q(wv.info.dtype, wv.data, mixed, &mut vv, a.n_embd, hd * nkv)
+            .map_err(|e| ModelError(e.to_string()))?;
+
+        let q_norm = self.ef32(&format!("{}attn_q_norm.weight", b))?;
+        let k_norm = self.ef32(&format!("{}attn_k_norm.weight", b))?;
+        let eps = a.rms_eps;
+        let ts = self.theta_scale;
+        let n_rot = a.rope_dim_count;
+
+        // per-head q norm + rope
+        let mut qt = vec![0.0f32; hd];
+        let mut qh = vec![0.0f32; hd];
+        for h in 0..nh {
+            qt.copy_from_slice(&qg[h * 2 * hd..h * 2 * hd + hd]);
+            kernels::rms_norm_gamma(&qt, q_norm, eps, &mut qh);
+            kernels::rope_text(&mut qh, pos, ts, n_rot);
+            qg[h * 2 * hd..h * 2 * hd + hd].copy_from_slice(&qh);
+        }
+        // per-head k norm + rope
+        let mut kt = vec![0.0f32; hd];
+        for h in 0..nkv {
+            kernels::rms_norm_gamma(&kk[h * hd..(h + 1) * hd], k_norm, eps, &mut kt);
+            kernels::rope_text(&mut kt, pos, ts, n_rot);
+            kk[h * hd..(h + 1) * hd].copy_from_slice(&kt);
+        }
+
+        // KV cache append
+        let kv = &mut sess.kv[slot];
+        let base = pos * nkv * hd;
+        for h in 0..nkv {
+            kv.k[base + h * hd..base + (h + 1) * hd].copy_from_slice(&kk[h * hd..(h + 1) * hd]);
+            kv.v[base + h * hd..base + (h + 1) * hd].copy_from_slice(&vv[h * hd..(h + 1) * hd]);
+        }
+
+        // causal GQA attention; scale 1/sqrt(head_dim)
+        let kq_scale = 1.0 / (hd as f32).sqrt();
+        let n_cached = pos + 1;
+        let mut scores = Vec::with_capacity(n_cached);
+        let mut attn_out = vec![0.0f32; hd * nh];
+        for h in 0..nh {
+            let q = &qg[h * 2 * hd..h * 2 * hd + hd];
+            let kvh = h / a.gqa_group;
+            scores.clear();
+            for s in 0..n_cached {
+                let k = &kv.k[s * nkv * hd + kvh * hd..s * nkv * hd + (kvh + 1) * hd];
+                let mut dot = 0.0f32;
+                for i in 0..hd {
+                    dot += q[i] * k[i];
+                }
+                scores.push(dot * kq_scale);
+            }
+            kernels::softmax(&mut scores);
+            for (s, &p) in scores.iter().enumerate() {
+                let v = &kv.v[s * nkv * hd + kvh * hd..s * nkv * hd + (kvh + 1) * hd];
+                for i in 0..hd {
+                    attn_out[h * hd + i] += p * v[i];
+                }
+            }
+            // gate: second half of the q projection
+            let gate = &qg[h * 2 * hd + hd..h * 2 * hd + 2 * hd];
+            for i in 0..hd {
+                attn_out[h * hd + i] *= kernels::sigmoid(gate[i]);
+            }
+        }
+
+        let wo = self.tensor(&format!("{}attn_output.weight", b))?;
+        kernels::matvec_q(wo.info.dtype, wo.data, &attn_out, out, hd * nh, a.n_embd)
+            .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- MoE -------------------------------------------------------------------------
+
+    fn moe_step(&self, il: usize, mixed: &[f32], out: &mut [f32]) -> R<()> {
+        let a = &self.arch;
+        let b = format!("blk.{}.", il);
+
+        // router logits (F32 [n_embd, n_expert])
+        let gi = self.tensor(&format!("{}ffn_gate_inp.weight", b))?;
+        let mut logits = vec![0.0f32; a.n_expert];
+        kernels::matvec_elem(
+            gi.info.dtype,
+            gi.data,
+            mixed,
+            &mut logits,
+            a.n_embd,
+            a.n_expert,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        kernels::softmax(&mut logits);
+
+        // top-k + renormalise
+        let sel = kernels::topk_desc(&logits, a.n_expert_used);
+        let wsum: f32 = sel.iter().map(|&i| logits[i]).sum();
+        // clamp to the smallest representable f16 value, as the reference does
+        #[allow(clippy::excessive_precision)]
+        let denom = wsum.max(6.103515625e-5);
+        let weights: Vec<f32> = sel.iter().map(|&i| logits[i] / denom).collect();
+
+        // expert tensors: [n_embd, n_ff_exp, n_expert] and [n_ff_exp, n_embd, n_expert]
+        let gate_t = self.tensor(&format!("{}ffn_gate_exps.weight", b))?;
+        let up_t = self.tensor(&format!("{}ffn_up_exps.weight", b))?;
+        let down_t = self.tensor(&format!("{}ffn_down_exps.weight", b))?;
+        let gu_elems = a.n_embd * a.n_ff_exp;
+        let (gu_elems_blk, gu_bytes) = crate::gguf::block_geometry(gate_t.info.dtype)
+            .ok_or_else(|| ModelError("expert dtype".to_string()))?;
+        let gu_expert_bytes = gu_elems / gu_elems_blk as usize * gu_bytes as usize;
+        let (dn_elems_blk, dn_bytes) = crate::gguf::block_geometry(down_t.info.dtype)
+            .ok_or_else(|| ModelError("expert dtype".to_string()))?;
+        let dn_expert_bytes = gu_elems / dn_elems_blk as usize * dn_bytes as usize;
+
+        let mut act = vec![0.0f32; a.n_ff_exp];
+        let mut down_o = vec![0.0f32; a.n_embd];
+        out.iter_mut().for_each(|v| *v = 0.0);
+
+        for (ei, &e) in sel.iter().enumerate() {
+            let gbytes = &gate_t.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
+            let ubytes = &up_t.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
+            kernels::matvec_q(
+                gate_t.info.dtype,
+                gbytes,
+                mixed,
+                &mut act,
+                a.n_embd,
+                a.n_ff_exp,
+            )
+            .map_err(|e2| ModelError(e2.to_string()))?;
+            let mut upv = vec![0.0f32; a.n_ff_exp];
+            kernels::matvec_q(
+                up_t.info.dtype,
+                ubytes,
+                mixed,
+                &mut upv,
+                a.n_embd,
+                a.n_ff_exp,
+            )
+            .map_err(|e2| ModelError(e2.to_string()))?;
+            for j in 0..a.n_ff_exp {
+                act[j] = kernels::silu(act[j]) * upv[j];
+            }
+            let dbytes = &down_t.data[e * dn_expert_bytes..(e + 1) * dn_expert_bytes];
+            kernels::matvec_q(
+                down_t.info.dtype,
+                dbytes,
+                &act,
+                &mut down_o,
+                a.n_ff_exp,
+                a.n_embd,
+            )
+            .map_err(|e2| ModelError(e2.to_string()))?;
+            let w = weights[ei];
+            for j in 0..a.n_embd {
+                out[j] += down_o[j] * w;
+            }
+        }
+
+        // shared expert: silu(gate)*up -> down, times its own sigmoid gate
+        let shg = self.tensor(&format!("{}ffn_gate_shexp.weight", b))?;
+        let shu = self.tensor(&format!("{}ffn_up_shexp.weight", b))?;
+        let shd = self.tensor(&format!("{}ffn_down_shexp.weight", b))?;
+        let mut g = vec![0.0f32; a.n_ff_shexp];
+        let mut u = vec![0.0f32; a.n_ff_shexp];
+        kernels::matvec_q(
+            shg.info.dtype,
+            shg.data,
+            mixed,
+            &mut g,
+            a.n_embd,
+            a.n_ff_shexp,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        kernels::matvec_q(
+            shu.info.dtype,
+            shu.data,
+            mixed,
+            &mut u,
+            a.n_embd,
+            a.n_ff_shexp,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        for j in 0..a.n_ff_shexp {
+            g[j] = kernels::silu(g[j]) * u[j];
+        }
+        let mut sh = vec![0.0f32; a.n_embd];
+        kernels::matvec_q(
+            shd.info.dtype,
+            shd.data,
+            &g,
+            &mut sh,
+            a.n_ff_shexp,
+            a.n_embd,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let shgate_raw = self.ef32(&format!("{}ffn_gate_inp_shexp.weight", b))?;
+        let mut s = 0.0f32;
+        for i in 0..a.n_embd {
+            s += mixed[i] * shgate_raw[i];
+        }
+        let shgate = kernels::sigmoid(s);
+        for j in 0..a.n_embd {
+            out[j] += sh[j] * shgate;
+        }
+        Ok(())
+    }
+
+    // ---- PLE --------------------------------------------------------------------------
+
+    /// Gather the 16 n-gram rows for `tok`, run the PLE module, and add the
+    /// gated value + conv contribution into the wide residual. Also advances
+    /// the token ring.
+    #[allow(clippy::needless_range_loop)] // ctx/ngram indexing needs the index
+    fn ple_step(&self, sess: &mut Session, tok: u32, res: &mut [f32]) -> R<()> {
+        let a = &self.arch;
+        let il = a.ple_layers[0];
+        let b = format!("blk.{}.", il);
+
+        // ---- row hash with EOS cut
+        let n_prev = a.ple_ngram - 1;
+        let mut ctx = [0u32; 3];
+        ctx[0] = tok; // the token's own EOS does not cut its own context
+        let mut cut = false;
+        for s in 1..=n_prev {
+            // ring holds predecessors oldest-first; missing reads as EOS
+            let idx = sess.ple_toks.len().checked_sub(s);
+            let t = idx.map(|i| sess.ple_toks[i]).unwrap_or(u32::MAX);
+            cut = cut || t == u32::MAX || t == a.ple_eos;
+            ctx[s] = if cut { a.ple_eos } else { t };
+        }
+
+        let mut rows = [0u32; 16];
+        for n in 2..=a.ple_ngram {
+            let mut mixed: u64 = (ctx[0] as u64).wrapping_mul(a.ple_multipliers[0]);
+            for j in 1..n {
+                mixed ^= (ctx[j] as u64).wrapping_mul(a.ple_multipliers[j]);
+            }
+            let base = (n - 2) * a.ple_heads_per_ngram;
+            for g in 0..a.ple_heads_per_ngram {
+                let h = base + g;
+                rows[h] = (mixed % a.ple_vocab_sizes[h] as u64) as u32 + a.ple_offsets[h];
+            }
+        }
+
+        // ---- gather embeddings (heads slowest): emb[h*128 + d]
+        let e = self
+            .engram
+            .as_ref()
+            .ok_or_else(|| ModelError("PLE without engram".to_string()))?;
+        let t = e
+            .tensor("per_layer_token_embd.weight")
+            .ok_or_else(|| ModelError("per_layer_token_embd.weight".to_string()))?;
+        let data = e
+            .tensor_data_range(t, 0, t.byte_size().unwrap_or(0))
+            .map_err(|ev| ModelError(ev.to_string()))?;
+        let mut emb = vec![0.0f32; a.ple_embd];
+        for h in 0..a.ple_n_heads {
+            kernels::dequant_row(
+                t.dtype,
+                data,
+                rows[h] as usize,
+                &mut emb[h * a.ple_embd_per_layer..(h + 1) * a.ple_embd_per_layer],
+            )
+            .map_err(|ev| ModelError(format!("ple row {}: {}", rows[h], ev)))?;
+        }
+
+        // ---- key / value projections (BF16)
+        let key_w = self.tensor(&format!("{}ple_key.weight", b))?;
+        let mut key = vec![0.0f32; a.hc_dim];
+        kernels::matvec_elem(
+            key_w.info.dtype,
+            key_w.data,
+            &emb,
+            &mut key,
+            a.n_embd,
+            a.hc_dim,
+        )
+        .map_err(|ev| ModelError(ev.to_string()))?;
+        let val_w = self.tensor(&format!("{}ple_value.weight", b))?;
+        let mut value = vec![0.0f32; a.n_embd];
+        kernels::matvec_elem(
+            val_w.info.dtype,
+            val_w.data,
+            &emb,
+            &mut value,
+            a.n_embd,
+            a.n_embd,
+        )
+        .map_err(|ev| ModelError(ev.to_string()))?;
+
+        // ---- grouped norms
+        let eps = a.rms_eps;
+        let mut query = vec![0.0f32; a.hc_dim];
+        let nq = self.ef32(&format!("{}ple_norm_query.weight", b))?;
+        for c in 0..a.hc_count {
+            let s = rms_scale(&res[c * a.n_embd..(c + 1) * a.n_embd], eps);
+            for i in 0..a.n_embd {
+                query[c * a.n_embd + i] = res[c * a.n_embd + i] * s * nq[c * a.n_embd + i];
+            }
+        }
+        let nk = self.ef32(&format!("{}ple_norm_key.weight", b))?;
+        for c in 0..a.hc_count {
+            let s = rms_scale(&key[c * a.n_embd..(c + 1) * a.n_embd], eps);
+            for i in 0..a.n_embd {
+                key[c * a.n_embd + i] = key[c * a.n_embd + i] * s * nk[c * a.n_embd + i];
+            }
+        }
+
+        // ---- per-stream dot -> signed sqrt -> sigmoid gate
+        let inv_sqrt = 1.0 / (a.n_embd as f32).sqrt();
+        let mut gated = vec![0.0f32; a.hc_dim];
+        for c in 0..a.hc_count {
+            let mut s = 0.0f32;
+            for i in 0..a.n_embd {
+                s += key[c * a.n_embd + i] * query[c * a.n_embd + i];
+            }
+            s *= inv_sqrt;
+            let mag = s.abs().max(1e-6).sqrt();
+            let sgn = if s > 0.0 {
+                1.0
+            } else if s < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            let gate = kernels::sigmoid(sgn * mag);
+            for i in 0..a.n_embd {
+                gated[c * a.n_embd + i] = value[i] * gate;
+            }
+        }
+
+        // ---- grouped norm of the gated value
+        let mut gn = vec![0.0f32; a.hc_dim];
+        let nc = self.ef32(&format!("{}ple_norm_conv.weight", b))?;
+        for c in 0..a.hc_count {
+            let s = rms_scale(&gated[c * a.n_embd..(c + 1) * a.n_embd], eps);
+            for i in 0..a.n_embd {
+                gn[c * a.n_embd + i] = gated[c * a.n_embd + i] * s * nc[c * a.n_embd + i];
+            }
+        }
+
+        // ---- dilated causal depthwise conv over the last (kern-1)*dil rows
+        let kern = a.ple_conv_kernel;
+        let dil = a.ple_ngram;
+        let hist_rows = (kern - 1) * dil;
+        let ch = a.hc_dim;
+        let mut conv_out = vec![0.0f32; ch];
+        for c in 0..ch {
+            let mut acc = 0.0f32;
+            for k in 0..kern {
+                // tap k reads (kern-1-k)*dil positions back; row 0 of the
+                // history is the oldest kept value
+                let back = (kern - 1 - k) * dil;
+                let v = if back == 0 {
+                    gn[c]
+                } else {
+                    let row = hist_rows - back; // index into ple_hist
+                    sess.ple_hist[row * ch + c]
+                };
+                acc += self.ple_conv_w[k * ch + c] * v;
+            }
+            conv_out[c] = kernels::silu(acc);
+        }
+        // shift history by one row, append the current gn
+        sess.ple_hist.copy_within(ch..hist_rows * ch, 0);
+        sess.ple_hist[(hist_rows - 1) * ch..hist_rows * ch].copy_from_slice(&gn);
+
+        // ---- res += gated + conv_out
+        for i in 0..a.hc_dim {
+            res[i] += gated[i] + conv_out[i];
+        }
+
+        // ---- advance the token ring
+        sess.ple_toks.push_back(tok);
+        while sess.ple_toks.len() > n_prev {
+            sess.ple_toks.pop_front();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn col_bytes_matches_geometry() {
+        assert_eq!(Model::col_bytes(8, 2048).unwrap(), 2048 / 32 * 34);
+        assert_eq!(Model::col_bytes(13, 2048).unwrap(), 2048 / 256 * 176);
+        assert_eq!(Model::col_bytes(0, 2048).unwrap(), 2048 * 4);
+        assert_eq!(Model::col_bytes(30, 512).unwrap(), 512 * 2);
+    }
+
+    #[test]
+    fn session_allocates_expected_state() {
+        // synthetic arch matching the real one's sizes
+        let arch = Arch {
+            n_layer: 4,
+            block_count: 4,
+            n_embd: 2048,
+            vocab: 248320,
+            rms_eps: 1e-6,
+            context_length: 2048,
+            n_head: 16,
+            n_head_kv: 2,
+            head_dim: 256,
+            rope_sections: [11, 11, 10, 0],
+            rope_dim_count: 64,
+            rope_freq_base: 1e7,
+            hc_count: 4,
+            hc_low_rank: 256,
+            n_expert: 256,
+            n_expert_used: 8,
+            n_ff_exp: 512,
+            n_ff_shexp: 512,
+            recurrent: vec![true, true, true, false],
+            ssm_state: 128,
+            ssm_k_heads: 16,
+            ssm_v_heads: 32,
+            ssm_inner: 4096,
+            ssm_conv_kernel: 4,
+            ple_layers: vec![1],
+            ple_ngram: 3,
+            ple_heads_per_ngram: 8,
+            ple_conv_kernel: 4,
+            ple_eos: 248044,
+            ple_image_tok: 248056,
+            ple_embd_per_layer: 128,
+            ple_multipliers: vec![1, 2, 3],
+            ple_offsets: vec![0; 16],
+            ple_vocab_sizes: vec![1000; 16],
+            hc_dim: 8192,
+            ple_n_heads: 16,
+            ple_embd: 2048,
+            ssm_conv_channels: 8192,
+            ssm_state_elems: 128 * 128 * 32,
+            gqa_group: 8,
+        };
+        let s = Session::new(&arch, 16).expect("session");
+        assert_eq!(s.kv.len(), 1);
+        assert_eq!(s.kv[0].k.len(), 16 * 2 * 256);
+        assert_eq!(s.ssm.len(), 3);
+        assert_eq!(s.ssm[0].state.len(), 128 * 128 * 32);
+        assert_eq!(s.ssm[0].conv.len(), 3 * 8192);
+        assert_eq!(s.ple_hist.len(), 9 * 8192);
+        assert_eq!(s.pos, 0);
+    }
+}

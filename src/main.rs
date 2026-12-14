@@ -15,6 +15,7 @@ fn main() -> ExitCode {
         Some("gguf-debug") => cmd_gguf_debug(&args[1..]),
         Some("dq-blocks") => cmd_dq_blocks(&args[1..]),
         Some("tokenize") => cmd_tokenize(&args[1..]),
+        Some("forward") => cmd_forward(&args[1..]),
         _ => {
             eprintln!("inferram - Qwen4-35B-A3B inference engine (prototype)");
             eprintln!();
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
             eprintln!("  inferram gguf-debug <file.gguf> <key> [key ...]");
             eprintln!("  inferram dq-blocks <file.gguf> <tensor> <first_elem> <n_elems> <raw.bin> <f32.bin>");
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
+            eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -35,6 +37,11 @@ fn main() -> ExitCode {
             eprintln!("              (--messages/--tools take JSON; opts: --effort,");
             eprintln!("               --enable-thinking, --no-gen-prompt, --preserve-thinking,");
             eprintln!("               --parse-special, --ids-only, --show-string)");
+            eprintln!(
+                "  forward     run the model forward pass over token ids and print the top-k"
+            );
+            eprintln!("              logits of the last token (parity/debug aid; --tokens is a");
+            eprintln!("              comma-separated id list, --prompt encodes plain text)");
             ExitCode::FAILURE
         }
     }
@@ -197,6 +204,160 @@ fn cmd_tokenize(args: &[String]) -> ExitCode {
         }
         println!("n_ids: {}", ids.len());
         println!("ids: [{}]", ids_s.join(", "));
+    }
+    ExitCode::SUCCESS
+}
+
+/// forward --weights <f.gguf> [--engram <f.gguf>] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N]
+fn cmd_forward(args: &[String]) -> ExitCode {
+    let mut weights: Option<String> = None;
+    let mut engram: Option<String> = None;
+    let mut tokens_arg: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut ctx: usize = 2048;
+    let mut topk: usize = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            args.get(*i).cloned()
+        };
+        match a {
+            "--weights" => weights = next(&mut i),
+            "--engram" => engram = next(&mut i),
+            "--tokens" => tokens_arg = next(&mut i),
+            "--prompt" => prompt = next(&mut i),
+            "--ctx" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => ctx = n,
+                None => {
+                    eprintln!("ERROR: --ctx expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--topk" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => topk = n,
+                None => {
+                    eprintln!("ERROR: --topk expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ => {
+                eprintln!("forward: unknown argument {}", a);
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let weights = match weights {
+        Some(w) => w,
+        None => {
+            eprintln!("forward: --weights is required");
+            return ExitCode::FAILURE;
+        }
+    };
+    if tokens_arg.is_none() && prompt.is_none() {
+        eprintln!("forward: --tokens or --prompt is required");
+        return ExitCode::FAILURE;
+    }
+    if tokens_arg.is_some() && prompt.is_some() {
+        eprintln!("forward: --tokens and --prompt are mutually exclusive");
+        return ExitCode::FAILURE;
+    }
+
+    let model =
+        match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+
+    // token ids
+    let ids: Vec<u32> = if let Some(t) = tokens_arg {
+        let mut v = Vec::new();
+        for part in t.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match part.parse::<u32>() {
+                Ok(id) => v.push(id),
+                Err(_) => {
+                    eprintln!("ERROR: bad token id '{}'", part);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        v
+    } else {
+        // encode plain text with the trunk's tokenizer (specials allowed)
+        let g = match GgufFile::open(Path::new(&weights)) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let tok = match Tokenizer::from_gguf(&g) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("ERROR: tokenizer: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        match tok.encode(&prompt.clone().unwrap(), true) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("ERROR: encode: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    if ids.is_empty() {
+        eprintln!("ERROR: no tokens to run");
+        return ExitCode::FAILURE;
+    }
+
+    let mut sess = match inferram::model::Session::new(&model.arch, ctx) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let t0 = std::time::Instant::now();
+    let logits = match model.forward(&mut sess, &ids) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed = t0.elapsed();
+
+    // top-k logits
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&x, &y| {
+        logits[y]
+            .partial_cmp(&logits[x])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    idx.truncate(topk.min(logits.len()));
+
+    println!(
+        "tokens: {}  time: {:.2}s  ({:.2} tok/s)",
+        ids.len(),
+        elapsed.as_secs_f64(),
+        ids.len() as f64 / elapsed.as_secs_f64().max(1e-9)
+    );
+    println!("top-{} logits:", idx.len());
+    for &id in &idx {
+        println!("  {:>7}  {:.6}", id, logits[id]);
     }
     ExitCode::SUCCESS
 }
