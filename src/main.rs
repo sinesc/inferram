@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use inferram::gguf::{self, GgufFile};
+use inferram::template::{self, ChatOpts, Message};
+use inferram::tokenizer::Tokenizer;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -12,6 +14,7 @@ fn main() -> ExitCode {
         Some("gguf-info") => cmd_gguf_info(&args[1..]),
         Some("gguf-debug") => cmd_gguf_debug(&args[1..]),
         Some("dq-blocks") => cmd_dq_blocks(&args[1..]),
+        Some("tokenize") => cmd_tokenize(&args[1..]),
         _ => {
             eprintln!("inferram - Qwen4-35B-A3B inference engine (prototype)");
             eprintln!();
@@ -19,6 +22,7 @@ fn main() -> ExitCode {
             eprintln!("  inferram gguf-info [--tensors] <file.gguf> [more.gguf ...]");
             eprintln!("  inferram gguf-debug <file.gguf> <key> [key ...]");
             eprintln!("  inferram dq-blocks <file.gguf> <tensor> <first_elem> <n_elems> <raw.bin> <f32.bin>");
+            eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -27,9 +31,174 @@ fn main() -> ExitCode {
             eprintln!("  gguf-debug  print the raw parsed Value of metadata keys");
             eprintln!("  dq-blocks   dump raw bytes + dequantized f32 of an element range");
             eprintln!("              (debug/verification aid, see scripts/)");
+            eprintln!("  tokenize    encode a prompt or a chat conversation to token ids");
+            eprintln!("              (--messages/--tools take JSON; opts: --effort,");
+            eprintln!("               --enable-thinking, --no-gen-prompt, --preserve-thinking,");
+            eprintln!("               --parse-special, --ids-only, --show-string)");
             ExitCode::FAILURE
         }
     }
+}
+
+/// tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]
+fn cmd_tokenize(args: &[String]) -> ExitCode {
+    let mut weights: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut messages_json: Option<String> = None;
+    let mut tools_json: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut enable_thinking: Option<bool> = None;
+    let mut add_gen_prompt = true;
+    let mut preserve_thinking: Option<bool> = None;
+    let mut parse_special = false;
+    let mut ids_only = false;
+    let mut show_string = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            args.get(*i).cloned()
+        };
+        match a {
+            "--weights" => weights = next(&mut i),
+            "--prompt" => prompt = next(&mut i),
+            "--messages" => messages_json = next(&mut i),
+            "--tools" => tools_json = next(&mut i),
+            "--effort" => effort = next(&mut i),
+            "--enable-thinking" => {
+                enable_thinking = Some(match next(&mut i).as_deref() {
+                    Some("true") | Some("1") => true,
+                    Some("false") | Some("0") => false,
+                    _ => {
+                        eprintln!("ERROR: --enable-thinking expects true/false");
+                        return ExitCode::FAILURE;
+                    }
+                })
+            }
+            "--no-gen-prompt" => add_gen_prompt = false,
+            "--preserve-thinking" => {
+                preserve_thinking = Some(match next(&mut i).as_deref() {
+                    Some("true") | Some("1") => true,
+                    Some("false") | Some("0") => false,
+                    _ => {
+                        eprintln!("ERROR: --preserve-thinking expects true/false");
+                        return ExitCode::FAILURE;
+                    }
+                })
+            }
+            "--parse-special" => parse_special = true,
+            "--ids-only" => ids_only = true,
+            "--show-string" => show_string = true,
+            other => {
+                eprintln!("ERROR: unknown option {}", other);
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let weights = match weights {
+        Some(w) => w,
+        None => {
+            eprintln!("ERROR: --weights <file.gguf> is required");
+            return ExitCode::FAILURE;
+        }
+    };
+    if prompt.is_some() == messages_json.is_some() {
+        eprintln!("ERROR: give exactly one of --prompt or --messages");
+        return ExitCode::FAILURE;
+    }
+
+    let g = match GgufFile::open(Path::new(&weights)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ERROR: tokenizer: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (text, ids) = if let Some(prompt) = &prompt {
+        match tok.encode(prompt, parse_special) {
+            Ok(ids) => (prompt.clone(), ids),
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let msgs_v: serde_json::Value = serde_json::from_str(&messages_json.unwrap())
+            .unwrap_or_else(|e| {
+                eprintln!("ERROR: --messages is not valid JSON: {}", e);
+                std::process::exit(2);
+            });
+        let tools_v: Option<serde_json::Value> = tools_json.as_ref().map(|t| {
+            serde_json::from_str(t).unwrap_or_else(|e| {
+                eprintln!("ERROR: --tools is not valid JSON: {}", e);
+                std::process::exit(2);
+            })
+        });
+        let msgs: Vec<Message> = match msgs_v.as_array() {
+            Some(arr) => arr
+                .iter()
+                .map(Message::from_value)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_else(|e| {
+                    eprintln!("ERROR: {}", e);
+                    std::process::exit(2);
+                }),
+            None => {
+                eprintln!("ERROR: --messages must be a JSON array");
+                return ExitCode::FAILURE;
+            }
+        };
+        let tools: Option<Vec<serde_json::Value>> = tools_v
+            .as_ref()
+            .map(|v| v.as_array().cloned().unwrap_or_default());
+        let opts = ChatOpts {
+            add_generation_prompt: add_gen_prompt,
+            enable_thinking,
+            reasoning_effort: effort,
+            preserve_thinking,
+        };
+        let segs = match template::build_segments(&msgs, tools.as_deref(), &opts) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let text = template::render_string(&segs);
+        let ids = match template::to_tokens(&segs, &tok) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("ERROR: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        (text, ids)
+    };
+
+    if ids_only {
+        let s: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        println!("{}", s.join(","));
+    } else {
+        let ids_s: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        if show_string {
+            println!("text: {}", text);
+        }
+        println!("n_ids: {}", ids.len());
+        println!("ids: [{}]", ids_s.join(", "));
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_gguf_debug(args: &[String]) -> ExitCode {

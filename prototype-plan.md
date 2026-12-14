@@ -182,6 +182,31 @@ Block geometries (verified against Strata's `block_geometry`, which is checked a
   end-to-end correctness is covered by M7 parity.
 
 ### M3 - Tokenizer (`tokenizer.rs`, `template.rs`)
+
+> Status: DONE. All 15 `golden.json` cases match byte-exact (rendered string AND token ids,
+> first run), plus a 28-string adversarial corpus round-trip (`decode(encode(s)) == s`, CJK /
+> emoji / combining marks / control bytes / whitespace runs / literal control tags) and an
+> anti-injection check; 24 tests total, clippy clean.
+> `tokenizer.rs`: GPT-2 byte-level BPE; hand-written qwen35 pre-tokenizer scanner ported from
+> Strata's `match_pre_at`; lowest-rank-first merges with leftmost tiebreak (linear scan for
+> <= 64 symbols, min-heap beyond - the reference's HEAP_MIN split, same merge order);
+> special literals are token_type 3 (matched only when `allow_special`) and 4 (always),
+> longest-first. `template.rs`: port of Strata's `encoding_qwen4.py` segment encoder -
+> messages -> `Vec<Segment { text, allow_special }>` -> ids; data segments can never inject
+> control tokens; tool-result reordering, reasoning trim / `preserve_thinking`, and
+> Python-json-compatible serialization (`json.dumps(..., ensure_ascii=False)` byte layout,
+> via serde_json `preserve_order`). `unicode_tables.rs` is generated mechanically from
+> Strata's `pack_bpe_unicode.inc` (verified range-identical).
+> Deviations from the sketch below: (a) no `regex` crate - the pattern's `(?!\S)` lookahead is
+> not expressible in it, so the splitter is hand-written (semantics checked against the C++
+> reference branch by branch); (b) merges apply LOWEST-rank-first (the sketch's "highest-rank"
+> was wrong - it is the classic BPE bug the reference documents); (c) specials are token_type
+> 3/4, not `!= 1` (the 243 type-5 `[PADnnnnnn]` slots are NOT special); (d) `tools` is
+> supported (rendered into the leading system turn), not an error; (e) the chat target is the
+> segment protocol of the training encoder, not the GGUF's Jinja template - `golden.json`
+> (tiktoken + `encoding_qwen4.py` ids) is the oracle, replacing the one-off pack-comparison
+> script; (f) CLI is `tokenize --weights ... (--prompt | --messages JSON [--tools JSON])`
+> with `--effort/--enable-thinking/--no-gen-prompt/--preserve-thinking/--parse-special`.
 - Load `tokenizer.ggml.tokens` (248320 strings, byte-fallback alphabet with U+0120 for space) and
   `tokenizer.ggml.merges` (247587 "a b" pairs) from the GGUF; build vocab map (token string -> id) and
   merge-rank map.

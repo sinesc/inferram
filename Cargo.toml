@@ -6,6 +6,7 @@ description = "Qwen4-35B-A3B (qwen4exp) inference engine - CPU prototype"
 
 [dependencies]
 memmap2 = "0.9"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 codegen-units = 1
