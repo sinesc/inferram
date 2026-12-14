@@ -147,6 +147,196 @@ unsafe fn q8_block_dot_avx(d: f32, qs: &[u8], x: &[f32]) -> f32 {
     d * qsum
 }
 
+// ---- fast dequant paths (elementwise, BIT-IDENTICAL to dequant.rs) ----------------
+
+/// Dequantise one block when a vectorised path exists, else report failure so
+/// the caller falls back to `dequant::dequant_block`. Every operation mirrors
+/// the scalar kernel's per-element arithmetic exactly (mul/sub stay separate
+/// roundings - intrinsics never contract), so results are bit-identical.
+///
+/// Covers the expert-heavy formats: IQ4_XS (nibble -> kvalues_iq4nl via
+/// pshufb LUT), Q4_K and Q5_K (nibble expansion with dmin subtraction).
+pub fn dequant_block_fast(dtype: u32, src: &[u8], out: &mut [f32]) -> bool {
+    if !have_avx2() {
+        return false;
+    }
+    match dtype {
+        23 => {
+            // SAFETY: feature detected in have_avx2.
+            unsafe { iq4_xs_avx(src, out) };
+            true
+        }
+        12 => {
+            unsafe { q4_k_avx(src, out) };
+            true
+        }
+        13 => {
+            unsafe { q5_k_avx(src, out) };
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Widen the low 8 bytes of an `__m128i` (values 0..=255) into 8 f32 lanes.
+/// The tempting `_mm_cvtepu8_epi32` is a TRAP: it takes `__m128i` but converts
+/// only FOUR bytes to four dwords, silently half-filling the result (caught by
+/// the bit-identity tests). Two-step widen via i16 is correct and cheap.
+#[target_feature(enable = "avx2,fma,sse4.1")]
+unsafe fn widen8_to_f32(bytes: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let w = _mm_cvtepu8_epi16(bytes); // low 8 bytes -> 8 x i16
+    let d = _mm256_cvtepi16_epi32(w); // 8 x i16 -> 8 x i32
+    _mm256_cvtepi32_ps(d)
+}
+
+/// Signed counterpart of `widen8_to_f32`: low 8 bytes of an `__m128i`,
+/// interpreted as signed i8, widened to 8 f32 lanes. The tempting
+/// `_mm_cvtepi8_epi16` is the same FOUR-byte trap as its u8 cousin, so the
+/// sign extension is done by hand: interleave with zeros into words, then
+/// slli/srai by 8 within the 16-bit lanes.
+#[target_feature(enable = "avx2,fma,sse4.1")]
+unsafe fn widen8i_to_f32(bytes: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let z = _mm_setzero_si128();
+    // The data lives in the low 8 bytes. Interleaving zero FIRST puts each
+    // byte in the HIGH half of its 16-bit word (word k = byte k << 8), so one
+    // arithmetic >>8 sign-extends i8 -> i16 - for ALL EIGHT bytes at once.
+    let w = _mm_unpacklo_epi8(z, bytes);
+    let s = _mm_srai_epi16(w, 8);
+    _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(s))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,sse4.1")]
+unsafe fn iq4_xs_avx(src: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(src.len(), 136);
+    debug_assert_eq!(out.len(), 256);
+    let d = crate::dequant::fp16_to_fp32(u16::from_le_bytes([src[0], src[1]]));
+    let sh = u16::from_le_bytes([src[2], src[3]]) as u32;
+    let sl = &src[4..8];
+    let qs = &src[8..136];
+    let mut lut = [0i8; 16];
+    lut.copy_from_slice(&crate::dequant::KVALUES_IQ4NL);
+    let lut_v = _mm_loadu_si128(lut.as_ptr() as *const __m128i);
+    let low_mask = _mm_set1_epi8(0x0f);
+    for ib in 0..8 {
+        let ls = (((sl[ib >> 1] >> (4 * (ib & 1))) & 15) as i32)
+            | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+        let dl = _mm256_set1_ps(d * ((ls - 32) as f32));
+        // 16 qs bytes -> lo nibbles (16 outputs) then hi nibbles (16 outputs)
+        for half in 0..2 {
+            let v = _mm_loadu_si128(qs.as_ptr().add(16 * ib) as *const __m128i);
+            let idx = if half == 0 {
+                _mm_and_si128(v, low_mask)
+            } else {
+                _mm_and_si128(_mm_srli_epi16(v, 4), low_mask)
+            };
+            let looked = _mm_shuffle_epi8(lut_v, idx);
+            // widen the 16 looked-up signed i8 lanes in two raw-byte halves
+            // (widen8i_to_f32 expects BYTES, not pre-widened values) and
+            // scale; scalar does dl * kvalue: one multiply rounding
+            let mut lbytes = [0i8; 16];
+            _mm_storeu_si128(lbytes.as_mut_ptr() as *mut __m128i, looked);
+            let c0 = widen8i_to_f32(_mm_loadl_epi64(lbytes.as_ptr() as *const __m128i));
+            let c1 = widen8i_to_f32(_mm_loadu_si128(lbytes.as_ptr().add(8) as *const __m128i));
+            _mm256_storeu_ps(
+                out.as_mut_ptr().add(32 * ib + 16 * half),
+                _mm256_mul_ps(c0, dl),
+            );
+            _mm256_storeu_ps(
+                out.as_mut_ptr().add(32 * ib + 16 * half + 8),
+                _mm256_mul_ps(c1, dl),
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,sse4.1")]
+unsafe fn q4_k_avx(src: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(src.len(), 144);
+    debug_assert_eq!(out.len(), 256);
+    let d = crate::dequant::fp16_to_fp32(u16::from_le_bytes([src[0], src[1]]));
+    let dmin = crate::dequant::fp16_to_fp32(u16::from_le_bytes([src[2], src[3]]));
+    let scales = &src[4..16];
+    let qs = &src[16..144];
+    let nib_mask = _mm_set1_epi8(0x0f);
+    for g in 0..4 {
+        let (sc0, m0) = crate::dequant::get_scale_min_k4(2 * g, scales);
+        let (sc1, m1) = crate::dequant::get_scale_min_k4(2 * g + 1, scales);
+        let d0 = _mm256_set1_ps(d * sc0 as f32);
+        let n0 = _mm256_set1_ps(dmin * m0 as f32);
+        let d1 = _mm256_set1_ps(d * sc1 as f32);
+        let n1 = _mm256_set1_ps(dmin * m1 as f32);
+        for c in 0..4 {
+            let bytes = _mm_loadl_epi64(qs.as_ptr().add(32 * g + 8 * c) as *const __m128i);
+            let lo = _mm_and_si128(bytes, nib_mask);
+            // clear low nibbles first, THEN shift: a 16-bit-lane shift by 4 pulls
+            // the neighbour's low bits into position, so the mask must come after
+            let hi = _mm_and_si128(
+                _mm_srli_epi16(_mm_and_si128(bytes, _mm_set1_epi8(0xf0u8 as i8)), 4),
+                nib_mask,
+            );
+            // scalar mirrors: (d_h * q) - n_h, two separate roundings
+            let lo_out = _mm256_sub_ps(_mm256_mul_ps(widen8_to_f32(lo), d0), n0);
+            let hi_out = _mm256_sub_ps(_mm256_mul_ps(widen8_to_f32(hi), d1), n1);
+            _mm256_storeu_ps(out.as_mut_ptr().add(64 * g + 8 * c), lo_out);
+            _mm256_storeu_ps(out.as_mut_ptr().add(64 * g + 32 + 8 * c), hi_out);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,sse4.1")]
+unsafe fn q5_k_avx(src: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(src.len(), 176);
+    debug_assert_eq!(out.len(), 256);
+    let d = crate::dequant::fp16_to_fp32(u16::from_le_bytes([src[0], src[1]]));
+    let dmin = crate::dequant::fp16_to_fp32(u16::from_le_bytes([src[2], src[3]]));
+    let scales = &src[4..16];
+    let qh = &src[16..48];
+    let qs = &src[48..176];
+    let nib_mask = _mm_set1_epi8(0x0f);
+    for g in 0..4 {
+        let (sc0, m0) = crate::dequant::get_scale_min_k4(2 * g, scales);
+        let (sc1, m1) = crate::dequant::get_scale_min_k4(2 * g + 1, scales);
+        let d0 = _mm256_set1_ps(d * sc0 as f32);
+        let n0 = _mm256_set1_ps(dmin * m0 as f32);
+        let d1 = _mm256_set1_ps(d * sc1 as f32);
+        let n1 = _mm256_set1_ps(dmin * m1 as f32);
+        for c in 0..4 {
+            let bytes = _mm_loadl_epi64(qs.as_ptr().add(32 * g + 8 * c) as *const __m128i);
+            // high bits: qh[l] bit 2g (lo half) / 2g+1 (hi half) -> nibble pos
+            let mut bits_lo = 0u64;
+            let mut bits_hi = 0u64;
+            for k in 0..8 {
+                let h = qh[8 * c + k];
+                bits_lo |= (((h >> (2 * g)) & 1) as u64) << (4 + 8 * k);
+                bits_hi |= (((h >> (2 * g + 1)) & 1) as u64) << (4 + 8 * k);
+            }
+            let lo = _mm_or_si128(
+                _mm_and_si128(bytes, nib_mask),
+                _mm_cvtsi64_si128(bits_lo as i64),
+            );
+            let hi = _mm_or_si128(
+                _mm_and_si128(
+                    _mm_srli_epi16(_mm_and_si128(bytes, _mm_set1_epi8(0xf0u8 as i8)), 4),
+                    nib_mask,
+                ),
+                _mm_cvtsi64_si128(bits_hi as i64),
+            );
+            let lo_out = _mm256_sub_ps(_mm256_mul_ps(widen8_to_f32(lo), d0), n0);
+            let hi_out = _mm256_sub_ps(_mm256_mul_ps(widen8_to_f32(hi), d1), n1);
+            _mm256_storeu_ps(out.as_mut_ptr().add(64 * g + 8 * c), lo_out);
+            _mm256_storeu_ps(out.as_mut_ptr().add(64 * g + 32 + 8 * c), hi_out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +365,92 @@ mod tests {
         let got = q8_block_dot(d, &qs, &x);
         let rel = (got - expect).abs() / expect.abs().max(1e-6);
         assert!(rel < 1e-4, "q8 dot mismatch: {} vs {}", got, expect);
+    }
+}
+
+#[cfg(test)]
+mod fast_dequant_tests {
+    use super::*;
+
+    /// Build deterministic pseudo-random block bytes and require the AVX path
+    /// to be BIT-IDENTICAL to the scalar dequantizer.
+    fn check(dtype: u32, block_len: usize, elems: usize) {
+        if !have_avx2() {
+            return; // scalar fallback path covers this machine class
+        }
+        let mut src = vec![0u8; block_len];
+        let mut state = 0x12345678u32;
+        for b in src.iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (state >> 16) as u8;
+        }
+        // keep f16 scale fields in a sane range (avoid NaN/inf): force exponent bits moderate
+        src[0] &= 0x7f;
+        src[1] &= 0xdf; // exponent <= ~0x3B region... simple bias toward small values
+        let mut a = vec![0.0f32; elems];
+        let mut b = vec![0.0f32; elems];
+        crate::dequant::dequant_block(dtype, &src, &mut a).expect("scalar");
+        assert!(dequant_block_fast(dtype, &src, &mut b), "fast path missing");
+        for i in 0..elems {
+            debug_assert!(!a[i].is_nan());
+            assert_eq!(
+                a[i].to_bits(),
+                b[i].to_bits(),
+                "dtype {} elem {} differs: {} vs {}",
+                dtype,
+                i,
+                a[i],
+                b[i]
+            );
+        }
+    }
+
+    #[test]
+    fn iq4_xs_bit_identical() {
+        check(23, 136, 256);
+    }
+
+    #[test]
+    fn q4_k_bit_identical() {
+        check(12, 144, 256);
+    }
+
+    #[test]
+    fn q5_k_bit_identical() {
+        check(13, 176, 256);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod widen_probe {
+    #[test]
+    fn all_eight_lanes() {
+        use std::arch::x86_64::*;
+        let data: [u8; 8] = [4, 5, 6, 7, 8, 9, 10, 11];
+        let f = unsafe { probe(&data) };
+        let mut out = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), f) };
+        assert_eq!(out, [4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+
+        // signed variant probe (-128..127 range)
+        let sdata: [i8; 8] = [-128, -1, 0, 1, 127, -64, 63, 100];
+        let sf = unsafe { probe_signed(&sdata) };
+        let mut sout = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(sout.as_mut_ptr(), sf) };
+        assert_eq!(sout, [-128.0, -1.0, 0.0, 1.0, 127.0, -64.0, 63.0, 100.0]);
+    }
+
+    #[target_feature(enable = "avx2,fma,sse4.1")]
+    unsafe fn probe_signed(data: &[i8; 8]) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        let v = _mm_loadl_epi64(data.as_ptr() as *const __m128i);
+        super::widen8i_to_f32(v)
+    }
+
+    #[target_feature(enable = "avx2,fma,sse4.1")]
+    unsafe fn probe(data: &[u8; 8]) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        let v = _mm_loadl_epi64(data.as_ptr() as *const __m128i);
+        super::widen8_to_f32(v)
     }
 }

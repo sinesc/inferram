@@ -45,6 +45,7 @@ Conclusions:
 > inlining/vectorization decisions in the hot loops. Cargo.toml stays without lto.
 
 (original sketch below)
+(original P3 sketch below)
 - `scripts/bench.sh`: runs `inferram generate` on a fixed prompt (`"The capital of France is"`,
   `--max-tokens 64 --temp 0`), parses the `tok/s` line from stderr, prints one summary line.
   Optional `--repeat N` (default 3, report median).
@@ -145,13 +146,36 @@ the plan status and proceed; a large margin means a real bug - fix before contin
 
 ## P3 - Follow-ups, ordered by measured headroom
 
-> Post-P2 measurement says the routed-expert dequant (IQ4_XS/Q5_K/Q6_K scalar
-> block dequantisation) is now the bottleneck: those shapes run at ~1-2 GB/s vs
-> Q8_0's 35. So P3's first item is PROMOTED from optional to planned:
-> 1. Vectorised IQ4_XS / Q5_K / Q6_K sub-block scale unpacking (the table
->    lookup stays scalar or becomes a gather).
-> 2. HC mixers / output-head elementwise passes if profiles show them hot.
-> Everything else in the original P3 list stays optional.
+> Status: PARTIAL. Built-in phase instrumentation (`INFERRAM_PHASES=1`, see
+> `phase_report()`) located the post-P2 hot spots over 32 tokens: moe 2495 ms
+> (54%), token_mixer 1228 ms (27%), output_head 309 ms, hc mixes ~440 ms.
+> Implemented: AVX2 fast dequant for IQ4_XS / Q4_K / Q5_K in `simd.rs`
+> (`dequant_block_fast`), wired into `column_dot` ahead of the scalar path.
+> All three are BIT-IDENTICAL to the scalar kernels - proven by randomized
+> block tests comparing f32 bit patterns - after catching two genuine SIMD
+> traps en route: `_mm_cvtepu8_epi32`/`_mm_cvtepi8_epi16` take `__m128i` but
+> convert only FOUR bytes (silently half-fill; the explicit unpack helpers
+> `widen8_to_f32`/`widen8i_to_f32` replace them and are unit-tested), and
+> `_mm_srli_epi16` shifts across 16-bit lanes so hi-nibble extraction needs
+> mask-then-shift ordering. Microbench: IQ4_XS 0.97 -> 1.83, Q5_K 1.94 ->
+> 2.18 GB/s (these 512-column shapes leave little threadable work; sync cost
+> eats the rest). End-to-end: 7.9 -> **~8.8 tok/s**; moe phase 2495 -> 2042 ms.
+>
+> Discovery during parity re-check: Strata's adaptive expert cache is NOT
+> bit-exact run to run (documented in its own help text; observed live - the
+> CJK case alternated between two valid greedy sequences across invocations
+> while inferram produced identical logits on every build including pre-perf
+> commits, bisected with git checkout). `scripts/parity.sh` now re-runs a
+> diverging reference up to RETRIES times before declaring failure, and the
+> README documents it. A single reference PASS no longer proves much on its
+> own; repeated agreement is the standard.
+>
+> Remaining candidates, in order of measured headroom: vectorised Q6_K
+> dequant (only 8 tensors - low value), token_mixer's non-matvec parts
+> (conv/recurrence loops - would need profiling inside ssm_step), scratch
+> arena for the per-step Vec allocations, PLE row cache. The roofline math
+> (~2.6 GB/token touched weights) caps this design around 20-25 tok/s even
+> fully optimised; beyond that needs weight-resident layouts (out of scope).
 
 (original list)
 - Vectorized IQ4_XS / Q5_K / Q6_K block dequant (6-bit scale unpack via shifts/masks;

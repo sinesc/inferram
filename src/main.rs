@@ -733,6 +733,9 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         generated.len() as f64 / dt.max(1e-9),
         vocab
     );
+    if std::env::var("INFERRAM_PHASES").ok().as_deref() == Some("1") {
+        eprintln!("phase breakdown:\n{}", inferram::model::phase_report());
+    }
     ExitCode::SUCCESS
 }
 

@@ -20,6 +20,63 @@ use crate::dequant::dequant_tensor;
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::kernels::{self, rms_scale};
 
+// ---- optional phase instrumentation (INFERRAM_PHASES=1) -------------------------
+
+/// Phase buckets for the forward pass. Enable with INFERRAM_PHASES=1; dump
+/// with `phase_report()`.
+pub const PHASE_NAMES: [&str; 7] = [
+    "embed",
+    "ple",
+    "hc_mix_attn",
+    "token_mixer",
+    "hc_mix_ffn",
+    "moe",
+    "output_head",
+];
+
+static PHASE_NS: [std::sync::atomic::AtomicU64; 7] = const {
+    [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ]
+};
+
+static PHASES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn phases_on() -> bool {
+    *PHASES_ON.get_or_init(|| std::env::var("INFERRAM_PHASES").ok().as_deref() == Some("1"))
+}
+
+/// Time `body` into phase bucket `P`; no-op overhead when disabled.
+#[inline]
+fn time_phase<const P: usize>(body: impl FnOnce() -> R<()>) -> R<()> {
+    if !phases_on() {
+        return body();
+    }
+    let t = std::time::Instant::now();
+    let r = body();
+    PHASE_NS[P].fetch_add(
+        t.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    r
+}
+
+/// Cumulative per-phase time report (human-readable lines).
+pub fn phase_report() -> String {
+    let mut out = String::new();
+    for (i, name) in PHASE_NAMES.iter().enumerate() {
+        let ns = PHASE_NS[i].load(std::sync::atomic::Ordering::Relaxed);
+        out.push_str(&format!("{:<14} {:8.1} ms\n", name, ns as f64 / 1e6));
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct ModelError(pub String);
 
@@ -515,15 +572,17 @@ impl Model {
         };
         let o = self.tensor(out_name)?;
         let mut logits = vec![0.0f32; self.arch.vocab];
-        kernels::matvec_q(
-            o.info.dtype,
-            o.data,
-            &mixed,
-            &mut logits,
-            self.arch.n_embd,
-            self.arch.vocab,
-        )
-        .map_err(|e| ModelError(format!("output projection: {}", e)))?;
+        time_phase::<6>(|| {
+            kernels::matvec_q(
+                o.info.dtype,
+                o.data,
+                &mixed,
+                &mut logits,
+                self.arch.n_embd,
+                self.arch.vocab,
+            )
+            .map_err(|e| ModelError(format!("output projection: {}", e)))
+        })?;
 
         sess.pos += tokens.len();
         Ok(logits)
@@ -535,10 +594,13 @@ impl Model {
         let a = &self.arch;
 
         // token embedding
-        let emb = self.tensor("token_embd.weight")?;
         let mut x = vec![0.0f32; a.n_embd];
-        kernels::dequant_row(emb.info.dtype, emb.data, tok as usize, &mut x)
-            .map_err(|e| ModelError(format!("token_embd row {}: {}", tok, e)))?;
+        time_phase::<0>(|| {
+            let emb = self.tensor("token_embd.weight")?;
+            kernels::dequant_row(emb.info.dtype, emb.data, tok as usize, &mut x)
+                .map_err(|e| ModelError(format!("token_embd row {}: {}", tok, e)))?;
+            Ok(())
+        })?;
 
         // wide residual: hc identical streams
         let mut res = vec![0.0f32; a.hc_dim];
@@ -556,31 +618,34 @@ impl Model {
 
         for il in 0..a.n_layer {
             if a.ple_layers.contains(&il) {
-                self.ple_step(sess, tok, &mut res)?;
+                time_phase::<1>(|| self.ple_step(sess, tok, &mut res))?;
             }
 
             let b = format!("blk.{}.", il);
 
             // ---- HC mix (token mixer side)
-            self.hc_mix(&res, &b, "attn", &mut xn, &mut mixed_l, &mut inject)?;
+            time_phase::<2>(|| self.hc_mix(&res, &b, "attn", &mut xn, &mut mixed_l, &mut inject))?;
 
             // ---- token mixer
-            if a.recurrent[il] {
-                self.ssm_step(sess, ssm_slot, il, &mixed_l, &mut block_out, pos)?;
-                ssm_slot += 1;
-            } else {
-                self.attn_step(sess, kv_slot, il, &mixed_l, &mut block_out, pos)?;
-                kv_slot += 1;
-            }
+            time_phase::<3>(|| {
+                if a.recurrent[il] {
+                    self.ssm_step(sess, ssm_slot, il, &mixed_l, &mut block_out, pos)?;
+                    ssm_slot += 1;
+                } else {
+                    self.attn_step(sess, kv_slot, il, &mixed_l, &mut block_out, pos)?;
+                    kv_slot += 1;
+                }
+                Ok(())
+            })?;
 
             // ---- HC combine
             self.hc_combine(&mut res, &block_out, &inject);
 
             // ---- HC mix (FFN side)
-            self.hc_mix(&res, &b, "ffn", &mut xn, &mut mixed_l, &mut inject)?;
+            time_phase::<4>(|| self.hc_mix(&res, &b, "ffn", &mut xn, &mut mixed_l, &mut inject))?;
 
             // ---- MoE
-            self.moe_step(il, &mixed_l, &mut block_out)?;
+            time_phase::<5>(|| self.moe_step(il, &mixed_l, &mut block_out))?;
 
             // ---- HC combine
             self.hc_combine(&mut res, &block_out, &inject);

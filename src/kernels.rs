@@ -164,7 +164,9 @@ fn column_dot(
     }
     for b in 0..nb {
         let src = &col[b * bytes..(b + 1) * bytes];
-        dequant_block(dtype, src, scr).map_err(|_| ())?;
+        if !crate::simd::dequant_block_fast(dtype, src, scr) {
+            dequant_block(dtype, src, scr).map_err(|_| ())?;
+        }
         acc += crate::simd::dot(&scr[..elems], &x[b * elems..(b + 1) * elems]);
     }
     Ok(acc)

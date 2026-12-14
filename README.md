@@ -65,10 +65,15 @@ pack, prepared trunk40 + expert profile - override with `STRATA_ROOT`) and a CUD
 **Status: all three cases pass token-for-token** (`ALL PARITY CASES PASS`).
 
 Known caveats if you extend the prompt set:
+- **Strata's adaptive expert cache is not bit-exact run to run** (its own help
+  text says so; observed live). The same prompt can produce different valid
+  greedy sequences across reference invocations. `parity.sh` re-runs a
+  diverging case up to `RETRIES` times (default 3) before failing it.
 - Strata's KV cache defaults to fp16, ours is f32 - near-ties can flip.
 - Strata prefills GDN chunked, we do it per token - same math, different rounding.
 - Divergence investigation: run `strata ... --dump-logits` and compare against
-  `inferram forward --tokens <prefix> --topk 20` on both sides.
+  `inferram forward --tokens <prefix> --topk 20` on both sides; a top-1/top-2
+  margin below ~1e-3 at the divergence position is a numeric tie, not a bug.
 
 ## Tests
 
