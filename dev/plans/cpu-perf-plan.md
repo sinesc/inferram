@@ -104,6 +104,17 @@ record scaling in the plan status notes.
 
 ## P2 - AVX2 + FMA kernels with runtime dispatch
 
+> Status: DONE (core). `src/simd.rs`: once-per-process feature detection;
+> `dot()` (8-wide FMA accumulators + scalar tail) and fused `q8_block_dot()`
+> (i8 -> i32 -> f32 convert + FMA, no dequant materialisation). `kernels.rs`
+> routes every block matvec through `column_dot()`: Q8_0 takes the fused path,
+> all other block dtypes dequantise into scratch then use the vector dot.
+> Results: Q8_0 2048x4096 microbench 6.98 -> **35.27 GB/s** (single thread);
+> IQ4_XS 0.66 -> 0.97, Q5_K 1.15 -> 1.94 GB/s (scalar table dequant now dominates
+> - that is P3 material). End-to-end decode 2.3 -> **~7.9 tok/s**. Parity: ALL
+> PASS with the changed summation order (no near-tie flips on the prompt set).
+> Remaining expert-path work folded into P3 below.
+
 New module layout: keep `kernels.rs` public API, move implementations behind a dispatch:
 
 ```rust
@@ -132,7 +143,18 @@ divergence position (`strata ... --dump-logits` vs `inferram forward --tokens <p
 if the margin between top-1 and top-2 is below ~1e-3, document the flip as a numeric tie in
 the plan status and proceed; a large margin means a real bug - fix before continuing.
 
-## P3 - Optional, only if measurement shows the need
+## P3 - Follow-ups, ordered by measured headroom
+
+> Post-P2 measurement says the routed-expert dequant (IQ4_XS/Q5_K/Q6_K scalar
+> block dequantisation) is now the bottleneck: those shapes run at ~1-2 GB/s vs
+> Q8_0's 35. So P3's first item is PROMOTED from optional to planned:
+> 1. Vectorised IQ4_XS / Q5_K / Q6_K sub-block scale unpacking (the table
+>    lookup stays scalar or becomes a gather).
+> 2. HC mixers / output-head elementwise passes if profiles show them hot.
+> Everything else in the original P3 list stays optional.
+
+(original list)
+- Vectorized IQ4_XS / Q5_K / Q6_K block dequant (6-bit scale unpack via shifts/masks;
 
 - Vectorized IQ4_XS / Q5_K / Q6_K block dequant (6-bit scale unpack via shifts/masks;
   `kvalues_iq4nl` table stays a scalar gather or AVX-512 gather).

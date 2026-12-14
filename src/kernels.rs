@@ -138,6 +138,38 @@ pub fn rope_text(x: &mut [f32], pos: usize, theta_scale: f32, n_rot: usize) {
 
 // ---- weight matvecs -------------------------------------------------------------
 
+/// Dot one output column (a contiguous run of `nb` full quant blocks) against
+/// `x`. Q8_0 uses a fused AVX2 path when available; everything else dequantises
+/// into the caller-provided scratch and dots (scalar or AVX2).
+#[inline]
+fn column_dot(
+    dtype: u32,
+    col: &[u8],
+    x: &[f32],
+    nb: usize,
+    elems: usize,
+    bytes: usize,
+    scr: &mut [f32],
+) -> Result<f32, ()> {
+    let mut acc = 0.0f32;
+    if dtype == 8 && crate::simd::have_avx2() {
+        // fused Q8_0: block layout is f16 scale + 32 signed bytes
+        debug_assert_eq!((elems, bytes), (32, 34));
+        for b in 0..nb {
+            let src = &col[b * bytes..(b + 1) * bytes];
+            let d = fp16_to_fp32(u16::from_le_bytes(src[0..2].try_into().unwrap()));
+            acc += crate::simd::q8_block_dot(d, &src[2..34], &x[b * elems..(b + 1) * elems]);
+        }
+        return Ok(acc);
+    }
+    for b in 0..nb {
+        let src = &col[b * bytes..(b + 1) * bytes];
+        dequant_block(dtype, src, scr).map_err(|_| ())?;
+        acc += crate::simd::dot(&scr[..elems], &x[b * elems..(b + 1) * elems]);
+    }
+    Ok(acc)
+}
+
 /// Output-buffer wrapper letting the pool's workers write disjoint index
 /// ranges through one shared slice.
 ///
@@ -324,21 +356,9 @@ pub fn matvec_q(
             let mut scr = vec![0f32; elems];
             for o in start..end {
                 let col = &w[o * col_bytes..(o + 1) * col_bytes];
-                let mut acc = 0.0f32;
-                let mut ok = true;
-                for b in 0..nb {
-                    let src = &col[b * bytes..(b + 1) * bytes];
-                    if dequant_block(dtype, src, &mut scr).is_err() {
-                        ok = false;
-                        break;
-                    }
-                    for j in 0..elems {
-                        acc += scr[j] * x[b * elems + j];
-                    }
-                }
-                out.set(o, acc);
-                if !ok {
-                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                match column_dot(dtype, col, x, nb, elems, bytes, &mut scr) {
+                    Ok(acc) => out.set(o, acc),
+                    Err(()) => err.store(true, std::sync::atomic::Ordering::Relaxed),
                 }
             }
         });
@@ -346,14 +366,8 @@ pub fn matvec_q(
         let mut scr = vec![0f32; elems];
         for o in 0..n_out {
             let col = &w[o * col_bytes..(o + 1) * col_bytes];
-            let mut acc = 0.0f32;
-            for b in 0..nb {
-                let src = &col[b * bytes..(b + 1) * bytes];
-                dequant_block(dtype, src, &mut scr).map_err(|e| e.to_string())?;
-                for j in 0..elems {
-                    acc += scr[j] * x[b * elems + j];
-                }
-            }
+            let acc = column_dot(dtype, col, x, nb, elems, bytes, &mut scr)
+                .map_err(|_| "dequant failed during matvec")?;
             y[o] = acc;
         }
     }
