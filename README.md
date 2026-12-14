@@ -2,7 +2,8 @@
 
 A minimal CPU-only inference engine for **Qwen4-35B-A3B** (`qwen4exp` architecture), written from
 scratch in Rust. Serves an OpenAI-compatible HTTP API with a small embedded web UI. Prototype
-stage: single-threaded scalar kernels (see `prototype-plan.md` for the milestone history and the
+stage: single-threaded scalar kernels (see `dev/plans/` for the milestone history, the
+performance plan, and the
 perf-phase backlog).
 
 ## Model files
@@ -86,7 +87,8 @@ Env overrides: `INFERRAM_GGUF`, `INFERRAM_ENGRAM`, `INFERRAM_GOLDEN`.
 - `src/tokenizer.rs`, `src/template.rs`, `src/unicode_tables.rs` - BPE tokenizer + chat template
 - `src/sampler.rs` - SplitMix64 + greedy/top-k/top-p sampling
 - `src/server.rs`, `webui/index.html` - OpenAI-compatible server + chat UI
-- `prototype-plan.md` - the full design document, milestone status, and verified reference facts
+- `dev/plans/prototype-plan.md` - the full design document, milestone status, and verified reference facts
+- `dev/plans/cpu-perf-plan.md` - the CPU performance optimization plan (measured baseline, P0-P3)
 
 Design constraint: compute stays in plain functions over slices so a GPU backend can replace the
 kernel layer later without touching graph code.
