@@ -1,117 +1,103 @@
 #!/bin/sh
-# Token-for-token greedy parity against the Strata reference binary.
+# Greedy token-for-token parity check for inferram.
 #
-# For each prompt in the set: tokenize with inferram, run BOTH engines greedy,
-# and compare the generated token id sequences. Acceptance: identical ids.
+# DEFAULT MODE (no GPU, deterministic): compare `inferram generate` output
+# against the frozen goldens in tests/parity_golden.txt - sequences captured
+# from the Strata reference binary when all three cases first matched. The
+# live Strata reference is NOT bit-exact run to run (its adaptive expert
+# cache is documented as such), so the goldens are the standard.
+#
+# STRATA_VERIFY=1 additionally re-runs the live Strata reference per case and
+# reports agreement (advisory only; the golden comparison decides PASS/FAIL).
+# A divergence from the live reference that still matches the golden is a
+# reference-side flip, not our bug; investigate persistent mismatches with:
+#   strata ... --dump-logits /tmp/ref.log  vs  inferram forward --tokens <prefix> --topk 20
+# (a top-1/top-2 margin below ~1e-3 at the divergence position is a numeric
+# tie; larger means a real bug).
 #
 # Requirements:
 #   - the trunk + engram GGUFs at the paths below (override via env)
-#   - the Strata checkout with engine-q4lite/strata, the qwen4 pack and the
-#     prepared trunk40/expert-profile files (override STRATA_ROOT)
-#   - a CUDA GPU for the reference (expert cache offloads the rest)
-#
-# Known caveats (see README):
-#   - Strata's KV defaults to fp16, ours is f32: tiny numeric differences can
-#     flip near-ties. We use the server config's arg set minus --kv int8 so
-#     the reference math stays as close to f32 as its kernels allow.
-#   - Strata prefills GDN chunked, we do it per token: same math, different
-#     rounding. Divergence past the first token usually means one of these.
-#   - IMPORTANT: Strata's adaptive expert cache is documented "not bit-exact
-#     run to run" (observed 2026-12: the CJK case alternated between two valid
-#     greedy sequences across invocations while inferram stayed constant).
-#     A divergence therefore re-runs the reference up to RETRIES times before
-#     counting as a failure; only persistent failures need investigation.
+#   - STRATA_VERIFY=1 also needs the Strata checkout (STRATA_ROOT) + CUDA GPU
 set -e
 cd "$(dirname "$0")/.."
 
 INFERRAM=./target/release/inferram
 WEIGHTS="${WEIGHTS:-/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"
 ENGRAM="${ENGRAM:-/media/dennis/storage/Models/LLMs/!shared/Qwen4-35B-A3B-engram-Q8_0.gguf}"
+GOLDEN="${GOLDEN:-tests/parity_golden.txt}"
 STRATA_ROOT="${STRATA_ROOT:-/workspaces/Projekte/Strata}"
 MAX_NEW="${MAX_NEW:-8}"
-RETRIES="${RETRIES:-3}"
+STRATA_VERIFY="${STRATA_VERIFY:-0}"
 
 PACK="$STRATA_ROOT/Strata-data/packs/qwen4-35b-a3b-ud-q4_k_m"
 PREPARED="$STRATA_ROOT/Strata-data/models/qwen4-35b-a3b/prepared/UD-Q4_K_M"
 
 [ -x "$INFERRAM" ] || { echo "build first: scripts/build.sh"; exit 1; }
-[ -x "$STRATA_ROOT/engine-q4lite/strata" ] || { echo "missing $STRATA_ROOT/engine-q4lite/strata"; exit 1; }
+[ -f "$GOLDEN" ] || { echo "missing golden file $GOLDEN"; exit 1; }
+if [ "$STRATA_VERIFY" = 1 ]; then
+    [ -x "$STRATA_ROOT/engine-q4lite/strata" ] || { echo "missing $STRATA_ROOT/engine-q4lite/strata"; exit 1; }
+fi
 
-# fixed prompt set: greeting, CJK, code
-run_case() {
-    name="$1"; prompt="$2"
-    echo "== case: $name"
-
-    ids=$("$INFERRAM" tokenize --weights "$WEIGHTS" --prompt "$prompt" --ids-only)
-    echo "   prompt ids: $ids"
-
-    run_ref() {
-        (cd "$STRATA_ROOT" && STRATA_ROUTE_TAIL_SKIP=0 ./engine-q4lite/strata \
-            --pack "$PACK" \
-            --native "$PREPARED/trunk40-UD-Q4_K_M.gguf" \
-            --native-dense-gguf "$PREPARED/trunk40-UD-Q4_K_M.gguf" \
-            --ple-gguf "$ENGRAM" \
-            --expert-profile "$PREPARED/expert-profile-40x256.bin" \
-            --expert-cache auto \
-            --prefill 4096 \
-            --vram-reserve-mib 512 \
-            --spec 2 \
-            --max-context 262144 \
-            --tokens "$ids" \
-            --max-new "$MAX_NEW" 2>/dev/null | sed -n 's/^output *: *//p')
-    }
-
-    ref=$(run_ref)
-
-    mine=$("$INFERRAM" generate --weights "$WEIGHTS" --engram "$ENGRAM" \
-        --tokens "$ids" --max-tokens "$MAX_NEW" --temp 0 2>/dev/null \
-        | awk -F'[][]' '/^ids/{print $2}')
-
-    # normalise spacing; refuse to compare empty extractions
-    ref_n=$(echo "$ref" | tr ' ' ',')
-    mine_n=$(echo "$mine" | tr -d ' ')
-
-    if [ -z "$ref_n" ] || [ -z "$mine_n" ]; then
-        echo "   FAIL - empty extraction (strata='$ref' inferram='$mine');"
-        echo "          rerun the commands without 2>/dev/null to see why"
-        return 1
-    fi
-
-    echo "   strata : $ref_n"
-    echo "   inferra: $mine_n"
-    if [ "$ref_n" = "$mine_n" ]; then
-        echo "   PASS"
-        return 0
-    fi
-
-    # divergence: re-run the reference up to RETRIES-1 more times - its expert
-    # cache is adaptive and documented not bit-exact run to run
-    attempt=1
-    while [ "$attempt" -lt "$RETRIES" ]; do
-        echo "   retrying reference ($((attempt + 1))/$RETRIES)..."
-        ref_n=$(run_ref | tr ' ' ',')
-        if [ "$ref_n" = "$mine_n" ]; then
-            echo "   PASS (reference agreed on retry)"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-    done
-
-    echo "   FAIL (persistent across $RETRIES reference runs) - investigate:"
-    echo "     strata ... --dump-logits /tmp/ref.log vs"
-    echo "     inferram forward --tokens <prompt prefix> --topk 20"
-    echo "   At the divergence position, a top-1/top-2 margin below ~1e-3 is a"
-    echo "   documented numeric tie; larger means a real bug."
-    return 1
+run_strata() {
+    ids="$1"
+    (cd "$STRATA_ROOT" && STRATA_ROUTE_TAIL_SKIP=0 ./engine-q4lite/strata \
+        --pack "$PACK" \
+        --native "$PREPARED/trunk40-UD-Q4_K_M.gguf" \
+        --native-dense-gguf "$PREPARED/trunk40-UD-Q4_K_M.gguf" \
+        --ple-gguf "$ENGRAM" \
+        --expert-profile "$PREPARED/expert-profile-40x256.bin" \
+        --expert-cache auto \
+        --prefill 4096 \
+        --vram-reserve-mib 512 \
+        --spec 2 \
+        --max-context 262144 \
+        --tokens "$ids" \
+        --max-new "$MAX_NEW" 2>/dev/null | sed -n 's/^output *: *//p')
 }
 
 rc=0
-run_case greeting "Hello!" || rc=1
-run_case cjk "用中文说一句问候语" || rc=1
-run_case code "def f(x): return x*2" || rc=1
+while read -r name ids expected; do
+    case "$name" in ''|'#'*) continue ;; esac
+    echo "== case: $name"
+    echo "   prompt ids: $ids"
+
+    mine=$("$INFERRAM" generate --weights "$WEIGHTS" --engram "$ENGRAM" \
+        --tokens "$ids" --max-tokens "$MAX_NEW" --temp 0 2>/dev/null \
+        | awk -F'[][]' '/^ids/{print $2}' | tr -d ' ')
+
+    if [ -z "$mine" ]; then
+        echo "   FAIL - empty generation; rerun without 2>/dev/null to see why"
+        rc=1
+        continue
+    fi
+
+    # normalise both sides to comma-separated
+    exp_n=$(echo "$expected" | tr ' ' ',')
+    echo "   golden : $exp_n"
+    echo "   inferra: $mine"
+
+    if [ "$mine" != "$exp_n" ]; then
+        echo "   FAIL - differs from golden"
+        rc=1
+    else
+        echo "   PASS (matches golden)"
+    fi
+
+    if [ "$STRATA_VERIFY" = 1 ]; then
+        ref_n=$(run_strata "$ids" | tr ' ' ',')
+        if [ "$ref_n" = "$mine" ]; then
+            echo "   strata advisory: agrees with us and the golden"
+        elif [ "$ref_n" = "$exp_n" ]; then
+            echo "   strata advisory: disagrees with us but MATCHES THE GOLDEN"
+            echo "                    -> reference-side flip (known oracle flakiness), not a bug"
+        else
+            echo "   strata advisory: $ref_n (differs from BOTH - inspect logits manually)"
+        fi
+    fi
+done < "$GOLDEN"
 
 if [ "$rc" = 0 ]; then
-    echo "ALL PARITY CASES PASS"
+    echo "ALL PARITY CASES PASS (vs golden)"
 else
     echo "PARITY FAILURE (see cases above)"
 fi

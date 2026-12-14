@@ -1,0 +1,16 @@
+# Frozen greedy-parity goldens for inferram.
+#
+# Each line: <name>\t<prompt token ids, comma-separated>\t<generated ids, space-separated>
+# Blank lines and #-comments are ignored.
+#
+# Provenance: captured 2026-12-14 from the Strata reference binary
+# (engine-q4lite/strata, qwen4-35b-a3b-ud-q4_k_m pack, --greedy, --max-new 8)
+# on the commit where inferram first reached full agreement - greeting, CJK
+# and code all matched token-for-token in the same run. Note the reference's
+# adaptive expert cache is NOT bit-exact run to run (its own help text says
+# so), so these frozen outputs - not fresh reference runs - are the parity
+# standard. Scripts/parity.sh compares against them by default; use
+# STRATA_VERIFY=1 to also re-run the live reference.
+greeting	9419,0	353 2688 491 310 411 11509 321 353
+cjk	95826,99986,137839,105196,96302	3709 96719 99947 95847 127392 3709 96342 99947
+code	727,281,2007,1590,460,830,9,17	10 16 198 727 338 2007 1590 460

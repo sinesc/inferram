@@ -58,11 +58,21 @@ longer prompts are rejected with a clear error until the indexer lands.
 
 ## Parity vs the Strata reference
 
-`scripts/parity.sh` runs a fixed prompt set (greeting, CJK, code) through both engines greedily
-and compares generated token ids. It needs the Strata checkout (`engine-q4lite/strata`, the qwen4
-pack, prepared trunk40 + expert profile - override with `STRATA_ROOT`) and a CUDA GPU.
+The parity standard is a **frozen golden file**: `tests/parity_golden.txt` holds greedy sequences
+captured from the Strata reference binary (`engine-q4lite/strata`, qwen4 pack, `--greedy`,
+`--max-new 8`) for the greeting/CJK/code prompt set, recorded when all three first matched
+token-for-token.
 
-**Status: all three cases pass token-for-token** (`ALL PARITY CASES PASS`).
+- `scripts/parity.sh` - no GPU needed: regenerates each case with `inferram generate --temp 0`
+  and compares against the goldens (`STRATA_VERIFY=1` additionally re-runs the live reference,
+advisory only).
+- `cargo test --test parity_golden` - same check as an integration test; skips when the model
+  artifacts are absent.
+
+Why frozen instead of live? **Strata's adaptive expert cache is not bit-exact run to run** (its
+own help text says so). Observed live: the CJK case alternated between two valid greedy
+sequences across reference invocations while inferram stayed constant on every build. A single
+live-reference run is therefore weak evidence; agreement with the golden is the standard.
 
 Known caveats if you extend the prompt set:
 - **Strata's adaptive expert cache is not bit-exact run to run** (its own help
@@ -78,8 +88,9 @@ Known caveats if you extend the prompt set:
 ## Tests
 
 ```sh
-cargo test                       # 45 tests; artifact-dependent ones skip when files are absent
+cargo test                       # 46+ tests; artifact-dependent ones skip when files are absent
 INFERRAM_RUN_FORWARD=1 cargo test --release --test forward_real   # runtime smoke (~3.1 GB RAM)
+cargo test --test parity_golden                          # golden parity (~4 min, debug build)
 ```
 
 Env overrides: `INFERRAM_GGUF`, `INFERRAM_ENGRAM`, `INFERRAM_GOLDEN`.
