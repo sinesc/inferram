@@ -381,6 +381,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut weights: Option<String> = None;
     let mut engram: Option<String> = None;
     let mut prompt: Option<String> = None;
+    let mut tokens_arg: Option<String> = None;
     let mut messages_json: Option<String> = None;
     let mut tools_json: Option<String> = None;
     let mut effort: Option<String> = None;
@@ -407,6 +408,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             "--weights" => weights = next(&mut i),
             "--engram" => engram = next(&mut i),
             "--prompt" => prompt = next(&mut i),
+            "--tokens" => tokens_arg = next(&mut i),
             "--messages" => messages_json = next(&mut i),
             "--tools" => tools_json = next(&mut i),
             "--effort" => effort = next(&mut i),
@@ -490,12 +492,20 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if prompt.is_none() && messages_json.is_none() {
-        eprintln!("generate: --prompt or --messages is required");
+    let n_inputs = [
+        prompt.is_some(),
+        tokens_arg.is_some(),
+        messages_json.is_some(),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    if n_inputs == 0 {
+        eprintln!("generate: one of --prompt, --tokens or --messages is required");
         return ExitCode::FAILURE;
     }
-    if prompt.is_some() && messages_json.is_some() {
-        eprintln!("generate: --prompt and --messages are mutually exclusive");
+    if n_inputs > 1 {
+        eprintln!("generate: --prompt, --tokens and --messages are mutually exclusive");
         return ExitCode::FAILURE;
     }
     if parse_special && (prompt.is_some() || messages_json.is_some()) {
@@ -514,7 +524,20 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let vocab = arch.vocab;
 
     // tokenize the input
-    let ids: Vec<u32> = if let Some(mj) = messages_json {
+    let ids: Vec<u32> = if let Some(t) = tokens_arg {
+        // raw id list (parity tooling): commas or whitespace separated
+        let mut v = Vec::new();
+        for part in t.split([',', ' ', '\t', '\n']).filter(|s| !s.is_empty()) {
+            match part.parse::<u32>() {
+                Ok(id) => v.push(id),
+                Err(_) => {
+                    eprintln!("ERROR: bad token id '{}'", part);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        v
+    } else if let Some(mj) = messages_json {
         let g = match GgufFile::open(Path::new(&weights)) {
             Ok(g) => g,
             Err(e) => {

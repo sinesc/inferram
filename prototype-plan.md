@@ -384,6 +384,17 @@ Caches (per session, reset per request):
   stop button, token/s + latency readout. No build step, no external assets.
 
 ### M7 - Parity, scripts, docs
+
+> Status: DONE. **All three parity cases (greeting, CJK, code) pass token-for-token** against
+> `engine-q4lite/strata` greedy on the GPU reference (`ALL PARITY CASES PASS`). The reference CLI
+> takes the flags directly (no `generate` subword) and needs the server config's arg set:
+> `--native/--native-dense-gguf <trunk40>`, `--expert-profile`, `--expert-cache auto`, `--prefill
+> 4096`, `--spec 2`, `--max-context 262144`, env `STRATA_ROUTE_TAIL_SKIP=0`; decode ran at ~62
+> tok/s on the 5070 Ti. Added `--tokens IDS` back to `inferram generate` for id-level input.
+> Script bugs caught en route: `\!` stays literal inside double quotes in POSIX sh (broke the
+> engram path -> vacuous empty-vs-empty PASS until a non-empty guard was added); Strata's output
+> line is `output  : IDS` so field 2 is the colon. Also delivered: `scripts/build.sh`,
+> `scripts/run.sh`, README with build/run/parity/tests instructions.
 - `scripts/parity.sh`: fixed prompt set (greeting, CJK, code, long-ish context); for each:
   1. `inferram tokenize` -> ids; 2. `Strata/engine-q4lite/strata generate --pack
   Strata-data/packs/qwen4-35b-a3b-ud-q4_k_m --tokens <ids> --ple-gguf <engram>` -> reference tokens;
