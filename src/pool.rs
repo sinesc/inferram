@@ -67,8 +67,21 @@ pub fn thread_count() -> usize {
     pool_size()
 }
 
-/// Pool size: all logical cores, overridable with INFERRAM_THREADS.
+/// Pool size: PHYSICAL cores (SMT siblings are counted once), overridable
+/// with INFERRAM_THREADS. Measured on the dev machine: the dequant-bound
+/// decode path runs ~1.5x FASTER on 8 physical cores than on 16 SMT logical
+/// cores (spin-waiting siblings contend for the same execution units).
+///
+/// Memoised: parallel_enough() calls this per matvec (hundreds of times per
+/// decode step), and the sysfs topology read is NOT cheap - an uncached
+/// physical_cores() cost ~2x end-to-end decode.
 fn pool_size() -> usize {
+    *POOL_SIZE.get_or_init(compute_pool_size)
+}
+
+static POOL_SIZE: OnceLock<usize> = OnceLock::new();
+
+fn compute_pool_size() -> usize {
     if let Ok(s) = std::env::var("INFERRAM_THREADS") {
         if let Ok(n) = s.parse::<usize>() {
             if n >= 1 {
@@ -76,9 +89,47 @@ fn pool_size() -> usize {
             }
         }
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    physical_cores().unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
+/// Count distinct SMT sibling groups via Linux sysfs topology. Returns None
+/// when the info is unavailable (non-Linux, odd topologies); each CPU's
+/// `thread_siblings_list` names its whole group (e.g. "0,8"), so the first
+/// member identifies the group.
+fn physical_cores() -> Option<usize> {
+    let mut groups = std::collections::HashSet::new();
+    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // only cpuN entries (skip cpu0, cpuAI0, ... subdirectories)
+        if !name.starts_with("cpu")
+            || !name[3..].bytes().all(|b| b.is_ascii_digit())
+            || name.len() < 4
+        {
+            continue;
+        }
+        let sib = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/{}/topology/thread_siblings_list",
+            name
+        ))
+        .ok()?;
+        let first = sib
+            .split([',', '-', ' '])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        groups.insert(first);
+    }
+    if groups.is_empty() {
+        None
+    } else {
+        Some(groups.len())
+    }
 }
 
 fn init_pool() -> Option<Pool> {

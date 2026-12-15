@@ -149,6 +149,68 @@ unsafe fn q8_block_dot_avx(d: f32, qs: &[u8], x: &[f32]) -> f32 {
 
 // ---- fast dequant paths (elementwise, BIT-IDENTICAL to dequant.rs) ----------------
 
+/// f16 bits -> f32, BIT-IDENTICAL to `dequant::fp16_to_fp32` for every one of
+/// the 65536 input patterns (exhaustively tested). Unlike the dot/quant paths
+/// there is no summation here, so bit-identity is exact by construction: the
+/// AVX2 kernel is pure bit arithmetic for normals/inf/NaN and the exact
+/// `man * 2^-24` multiply for subnormals (mirroring the scalar branch).
+#[inline]
+pub fn fp16_to_fp32_slice(src: &[u16], out: &mut [f32]) {
+    debug_assert_eq!(src.len(), out.len());
+    if have_avx2() {
+        // SAFETY: feature detected above.
+        unsafe { fp16_to_fp32_slice_avx(src, out) }
+    } else {
+        for i in 0..src.len() {
+            out[i] = crate::dequant::fp16_to_fp32(src[i]);
+        }
+    }
+}
+
+/// AVX2 f16->f32: 8 lanes at a time, branchless. Layout per lane (u32):
+///   sign = (h & 0x8000) << 16
+///   exp  = (h >> 10) & 0x1F, man = h & 0x3FF
+///   exp in 1..=30 : bits = sign | ((exp + 112) << 23) | (man << 13)
+///   exp == 31     : bits = sign | (255 << 23) | (man << 13)   (inf/NaN)
+///   exp == 0      : bits = sign | float_bits(man * 2^-24)     (+/-0, subnormal)
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fp16_to_fp32_slice_avx(src: &[u16], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = src.len().min(out.len());
+    let mut i = 0usize;
+    let two_m24 = _mm256_set1_ps(f32::from_bits(0x3380_0000)); // 2^-24
+    while i + 8 <= n {
+        // 8 x u16 -> 8 x u32 (the 8-wide widen; cvtepu16 takes __m128i)
+        let h = _mm256_cvtepu16_epi32(_mm_loadu_si128(src.as_ptr().add(i) as *const __m128i));
+        let sign = _mm256_slli_epi32(_mm256_and_si256(h, _mm256_set1_epi32(0x8000)), 16);
+        let exp = _mm256_and_si256(_mm256_srli_epi32(h, 10), _mm256_set1_epi32(0x1F));
+        let man = _mm256_and_si256(h, _mm256_set1_epi32(0x3FF));
+        // normal / inf / NaN path
+        let e31 = _mm256_cmpeq_epi32(exp, _mm256_set1_epi32(31));
+        let expf = _mm256_blendv_epi8(
+            _mm256_add_epi32(exp, _mm256_set1_epi32(112)),
+            _mm256_set1_epi32(255),
+            e31,
+        );
+        let normal = _mm256_or_si256(
+            _mm256_or_si256(sign, _mm256_slli_epi32(expf, 23)),
+            _mm256_slli_epi32(man, 13),
+        );
+        // subnormal path: +/- (man * 2^-24); mag >= +0 so its sign bit is clear
+        // and OR-ing the half's sign bit reproduces the scalar `-mag` branch
+        let sub = _mm256_cmpeq_epi32(exp, _mm256_setzero_si256());
+        let mag = _mm256_mul_ps(_mm256_cvtepi32_ps(man), two_m24);
+        let subnormal = _mm256_or_si256(sign, _mm256_castps_si256(mag));
+        let r = _mm256_blendv_epi8(normal, subnormal, sub);
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_castsi256_ps(r));
+        i += 8;
+    }
+    while i < n {
+        out[i] = crate::dequant::fp16_to_fp32(src[i]);
+        i += 1;
+    }
+}
+
 /// Dequantise one block when a vectorised path exists, else report failure so
 /// the caller falls back to `dequant::dequant_block`. Every operation mirrors
 /// the scalar kernel's per-element arithmetic exactly (mul/sub stay separate
@@ -340,6 +402,43 @@ unsafe fn q5_k_avx(src: &[u8], out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp16_slice_bit_identical_all_patterns() {
+        // exhaustive: every u16 pattern must convert to the exact same f32
+        // bits as the scalar reference, on whichever path is active
+        let src: Vec<u16> = (0..=u16::MAX).collect();
+        let mut out = vec![0.0f32; src.len()];
+        fp16_to_fp32_slice(&src, &mut out);
+        for (i, &o) in out.iter().enumerate() {
+            let want = crate::dequant::fp16_to_fp32(i as u16);
+            assert_eq!(
+                o.to_bits(),
+                want.to_bits(),
+                "pattern {:#06x}: got bits {:#010x}, want {:#010x}",
+                i,
+                o.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn fp16_slice_scalar_path_matches() {
+        // force the scalar fallback shape by using a short (non-multiple-of-8)
+        // slice that exercises the tail loop, plus odd lengths
+        for &n in &[1usize, 7, 9, 15, 16, 17, 100] {
+            let src: Vec<u16> = (0..n as u16).map(|i| i.wrapping_mul(2719)).collect();
+            let mut out = vec![0.0f32; n];
+            fp16_to_fp32_slice(&src, &mut out);
+            for i in 0..n {
+                assert_eq!(
+                    out[i].to_bits(),
+                    crate::dequant::fp16_to_fp32(src[i]).to_bits()
+                );
+            }
+        }
+    }
 
     #[test]
     fn detection_runs() {

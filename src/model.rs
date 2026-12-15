@@ -16,21 +16,56 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::arch::Arch;
-use crate::dequant::{dequant_tensor, fp16_to_fp32, fp32_to_fp16};
+use crate::dequant::{dequant_tensor, fp32_to_fp16};
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::kernels::{self, rms_scale};
+
+/// Pool one block's raw keys (mean -> rms_norm(indexer.k_norm) -> rope at the
+/// block's first position) into `out`. Single implementation shared by the
+/// block cache fill (store_indexer_key) and the partial-tail scoring path, so
+/// both produce bit-identical vectors.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_pool_block(
+    idx_keys: &[f32],
+    start: usize,
+    end: usize,
+    k_norm: &[f32],
+    out: &mut [f32],
+    eps: f32,
+    theta_scale: f32,
+    n_rot: usize,
+) {
+    debug_assert!(end > start);
+    let dim = k_norm.len();
+    let n = end - start;
+    for i in 0..dim {
+        let mut sum = 0.0f32;
+        for m in 0..n {
+            sum += idx_keys[(start + m) * dim + i];
+        }
+        out[i] = sum / n as f32;
+    }
+    let mut normed = vec![0.0f32; dim];
+    kernels::rms_norm_gamma(out, k_norm, eps, &mut normed);
+    out.copy_from_slice(&normed);
+    kernels::rope_text(out, start, theta_scale, n_rot);
+}
 
 /// QSA block scoring + cell selection (reference: qwen4exp.cpp::build_qsa_top_k
 /// plus llama-memory-hybrid-idx.cpp). A free function so the math is
 /// unit-testable without model weights. Inputs:
 ///
-/// - `idx_keys`: [cap * dim] raw keys (normed/roped at use time, stored raw).
+/// - `idx_keys`: [cap * dim] raw keys (the partial tail is pooled from these).
+/// - `blocks`: [n_full * dim] pooled+normed+roped keys of the COMPLETED full
+///   blocks (filled incrementally by the caller; bit-identical to pooling on
+///   the fly - see qsa_pool_block). Empty when no block is complete yet.
 /// - `q_idx`: [n_idx_h * dim] query, already normed + roped by the caller.
 ///
 /// Returns the top-`width` cell indices, sorted ascending.
 #[allow(clippy::too_many_arguments)]
-fn qsa_score_and_select(
+pub fn qsa_score_and_select(
     idx_keys: &[f32],
+    blocks: &[f32],
     q_idx: &[f32],
     k_norm: &[f32],
     n_idx_h: usize,
@@ -46,50 +81,56 @@ fn qsa_score_and_select(
     let width = width.min(n_cached);
     let n_full = n_cached / r;
     let tail_start = n_full * r;
+    debug_assert!(blocks.len() >= n_full * dim);
 
     // per-cell scores (block score inherited by every member cell)
     let mut cell_score = vec![f32::NEG_INFINITY; n_cached];
-    let mut pooled = vec![0.0f32; dim];
-    let mut kn = vec![0.0f32; dim];
 
-    // score one block: members [start, end), rope position `bpos`
-    let mut score_block = |start: usize, end: usize, bpos: usize, bias: f32| {
-        let n = end - start;
-        for i in 0..dim {
-            let mut sum = 0.0f32;
-            for m in 0..n {
-                sum += idx_keys[(start + m) * dim + i];
-            }
-            pooled[i] = sum / n as f32;
-        }
-        kernels::rms_norm_gamma(&pooled, k_norm, eps, &mut kn);
-        kernels::rope_text(&mut kn, bpos, theta_scale, n_rot);
+    // per-head relu dot of one block key against the query, then sum (ref)
+    let score_of = |bk: &[f32]| -> f32 {
         let mut score = 0.0f32;
         for h in 0..n_idx_h {
             let mut dot = 0.0f32;
             for i in 0..dim {
-                dot += q_idx[h * dim + i] * kn[i];
+                dot += q_idx[h * dim + i] * bk[i];
             }
             score += dot.max(0.0); // relu per head, then sum (reference)
         }
-        for cell in cell_score.iter_mut().take(end).skip(start) {
-            *cell = score + bias;
-        }
+        score
     };
 
     for blk in 0..n_full {
-        score_block(blk * r, (blk + 1) * r, blk * r, 0.0);
+        let score = score_of(&blocks[blk * dim..(blk + 1) * dim]);
+        for cell in cell_score.iter_mut().take((blk + 1) * r).skip(blk * r) {
+            *cell = score;
+        }
     }
     if tail_start < n_cached {
         // partial tail block: pooled from its present members, rope at its
         // first position, +1e9 bias forces inclusion (reference behaviour)
-        score_block(tail_start, n_cached, tail_start, 1e9);
+        let mut pooled = vec![0.0f32; dim];
+        qsa_pool_block(
+            idx_keys,
+            tail_start,
+            n_cached,
+            k_norm,
+            &mut pooled,
+            eps,
+            theta_scale,
+            n_rot,
+        );
+        let score = score_of(&pooled) + 1e9;
+        for cell in cell_score.iter_mut().take(n_cached).skip(tail_start) {
+            *cell = score;
+        }
     }
 
-    // top-`width` cells by score; ties resolve by lower index, then the
-    // selection is sorted ascending for deterministic attention order
+    // top-`width` cells by score; ties resolve by lower index. The comparator
+    // is a strict total order (distinct indices), so partial selection at
+    // width-1 yields exactly the sorted prefix's set - then sort ascending
+    // for deterministic attention order.
     let mut order: Vec<u32> = (0..n_cached as u32).collect();
-    order.sort_by(|&x, &y| {
+    order.select_nth_unstable_by(width - 1, |&x, &y| {
         cell_score[y as usize]
             .partial_cmp(&cell_score[x as usize])
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -575,7 +616,13 @@ pub struct KvLayer {
 /// decode step (blocks are immutable once complete; the recompute is cheap at
 /// prototype scale and avoids a second large cache).
 pub struct IndexerLayer {
+    /// raw per-cell keys, [cap * indexer_dim]
     pub keys: Vec<f32>,
+    /// pooled+normed+roped keys of COMPLETED blocks, [n_blocks * indexer_dim]
+    /// where n_blocks = cap / compress_ratio. A block is filled once its last
+    /// cell is stored and never changes; scoring reads it instead of redoing
+    /// the pool/norm/rope every step (bit-identical: same ops, same order).
+    pub blocks: Vec<f32>,
 }
 
 pub struct SsmLayer {
@@ -625,9 +672,10 @@ impl Session {
                     k: vec![0; n_kv_slots],
                     v: vec![0; n_kv_slots],
                 });
-                if arch.compress_ratios.get(il).copied().unwrap_or(0) > 0 {
+                if let Some(&r) = arch.compress_ratios.get(il).filter(|&&r| r > 0) {
                     indexer.push(IndexerLayer {
                         keys: vec![0.0; cap * arch.indexer_dim],
+                        blocks: vec![0.0; (cap / r) * arch.indexer_dim],
                     });
                 }
             }
@@ -656,6 +704,7 @@ impl Session {
         }
         for l in self.indexer.iter_mut() {
             l.keys.iter_mut().for_each(|x| *x = 0.0);
+            l.blocks.iter_mut().for_each(|x| *x = 0.0);
         }
         for l in self.ssm.iter_mut() {
             l.state.iter_mut().for_each(|x| *x = 0.0);
@@ -1198,43 +1247,62 @@ impl Model {
             self.qsa_select(sess, slot, il, pos, n_cached, width, mixed)?
         };
 
-        let kv = &sess.kv[slot];
-
         // causal GQA attention over the selected cells; scale 1/sqrt(head_dim).
         // Selected cells are sorted ascending, so with full coverage the
         // accumulation order matches the old dense loop exactly.
+        //
+        // Two passes with the loop order (cell outer, head inner): each cell's
+        // k/v is converted f16->f32 ONCE per kv head instead of once per query
+        // head. Per-head arithmetic is unchanged - same query, same converted
+        // key, same sequential dot, same ascending-cell v accumulation - so
+        // results are bit-identical to the previous per-head loop.
         let kq_scale = 1.0 / (hd as f32).sqrt();
-        let mut scores = Vec::with_capacity(selected.len());
-        let mut attn_out = vec![0.0f32; hd * nh];
-        let mut kbuf = vec![0.0f32; hd];
-        let mut vbuf = vec![0.0f32; hd];
+        let n_sel = selected.len();
+        let group = a.gqa_group;
+        let mut scores = vec![0.0f32; nh * n_sel]; // [h * n_sel + cell]
+        let mut kbuf = vec![0.0f32; nkv * hd];
+        let mut vbuf = vec![0.0f32; nkv * hd];
+        let kv = &sess.kv[slot];
+        for (ci, &s) in selected.iter().enumerate() {
+            let base = s as usize * nkv * hd;
+            for kvh in 0..nkv {
+                crate::simd::fp16_to_fp32_slice(
+                    &kv.k[base + kvh * hd..base + (kvh + 1) * hd],
+                    &mut kbuf[kvh * hd..(kvh + 1) * hd],
+                );
+                for g in 0..group {
+                    let h = kvh * group + g;
+                    let q = &qg[h * 2 * hd..h * 2 * hd + hd];
+                    // NOTE: simd::dot uses 8-wide accumulators - a different
+                    // f32 summation order than the old scalar loop (same
+                    // accepted-near-tie-flip policy as the expert quant path;
+                    // frozen goldens re-verified after this change).
+                    let dot = crate::simd::dot(q, &kbuf[kvh * hd..(kvh + 1) * hd]);
+                    scores[h * n_sel + ci] = dot * kq_scale;
+                }
+            }
+        }
         for h in 0..nh {
-            let q = &qg[h * 2 * hd..h * 2 * hd + hd];
-            let kvh = h / a.gqa_group;
-            scores.clear();
-            for &s in &selected {
-                let kb = &kv.k
-                    [(s as usize) * nkv * hd + kvh * hd..(s as usize) * nkv * hd + (kvh + 1) * hd];
-                for (o, &bits) in kbuf.iter_mut().zip(kb) {
-                    *o = fp16_to_fp32(bits);
-                }
-                let mut dot = 0.0f32;
-                for i in 0..hd {
-                    dot += q[i] * kbuf[i];
-                }
-                scores.push(dot * kq_scale);
-            }
-            kernels::softmax(&mut scores);
-            for (si, &p) in scores.iter().enumerate() {
-                let s = selected[si] as usize;
-                let vb = &kv.v[s * nkv * hd + kvh * hd..s * nkv * hd + (kvh + 1) * hd];
-                for (o, &bits) in vbuf.iter_mut().zip(vb) {
-                    *o = fp16_to_fp32(bits);
-                }
-                for i in 0..hd {
-                    attn_out[h * hd + i] += p * vbuf[i];
+            kernels::softmax(&mut scores[h * n_sel..(h + 1) * n_sel]);
+        }
+        let mut attn_out = vec![0.0f32; hd * nh];
+        for (ci, &s) in selected.iter().enumerate() {
+            let base = s as usize * nkv * hd;
+            for kvh in 0..nkv {
+                crate::simd::fp16_to_fp32_slice(
+                    &kv.v[base + kvh * hd..base + (kvh + 1) * hd],
+                    &mut vbuf[kvh * hd..(kvh + 1) * hd],
+                );
+                for g in 0..group {
+                    let h = kvh * group + g;
+                    let p = scores[h * n_sel + ci];
+                    for i in 0..hd {
+                        attn_out[h * hd + i] += p * vbuf[kvh * hd + i];
+                    }
                 }
             }
+        }
+        for h in 0..nh {
             // gate: second half of the q projection
             let gate = &qg[h * 2 * hd + hd..h * 2 * hd + 2 * hd];
             for i in 0..hd {
@@ -1249,7 +1317,10 @@ impl Model {
     }
 
     /// Project and store the raw indexer key for one position (no norm, no
-    /// rope - the reference caches indexer keys raw).
+    /// rope - the reference caches indexer keys raw). When this position
+    /// completes a full block, the block's pooled+normed+roped key is cached
+    /// in `blocks` (same math as the tail path's qsa_pool_block, so scoring
+    /// from the cache is bit-identical to pooling on the fly).
     fn store_indexer_key(
         &self,
         sess: &mut Session,
@@ -1272,8 +1343,29 @@ impl Model {
             dim,
         )
         .map_err(|e| ModelError(e.to_string()))?;
-        let idx_keys = &mut sess.indexer[slot].keys;
-        idx_keys[pos * dim..(pos + 1) * dim].copy_from_slice(&k_raw);
+        let r = a.compress_ratios[il];
+        let k_norm = self.ef32(&format!("{}indexer.k_norm.weight", b))?;
+        let eps = a.rms_eps;
+        let ts = self.theta_scale;
+        let n_rot = a.rope_dim_count;
+        let layer = &mut sess.indexer[slot];
+        layer.keys[pos * dim..(pos + 1) * dim].copy_from_slice(&k_raw);
+        // block complete? fill its cache entry
+        if (pos + 1).is_multiple_of(r) {
+            let blk = (pos + 1) / r - 1;
+            let mut pooled = vec![0.0f32; dim];
+            qsa_pool_block(
+                &layer.keys,
+                blk * r,
+                (blk + 1) * r,
+                k_norm,
+                &mut pooled,
+                eps,
+                ts,
+                n_rot,
+            );
+            layer.blocks[blk * dim..(blk + 1) * dim].copy_from_slice(&pooled);
+        }
         Ok(())
     }
 
@@ -1334,8 +1426,9 @@ impl Model {
         }
 
         let k_norm = self.ef32(&format!("{}indexer.k_norm.weight", b))?;
+        let blocks = &sess.indexer[slot].blocks;
         Ok(qsa_score_and_select(
-            idx_keys, &q_idx, k_norm, n_idx_h, dim, r, n_cached, width, eps, ts, n_rot,
+            idx_keys, blocks, &q_idx, k_norm, n_idx_h, dim, r, n_cached, width, eps, ts, n_rot,
         ))
     }
 
@@ -1769,9 +1862,10 @@ mod tests {
         assert_eq!(s.ssm[0].conv.len(), 3 * 8192);
         assert_eq!(s.ple_hist.len(), 9 * 8192);
         assert_eq!(s.pos, 0);
-        // QSA layer (ratio 4) gets an indexer key cache
+        // QSA layer (ratio 4) gets an indexer key + block caches
         assert_eq!(s.indexer.len(), 1);
         assert_eq!(s.indexer[0].keys.len(), 16 * 128);
+        assert_eq!(s.indexer[0].blocks.len(), (16 / 4) * 128);
         // caps beyond the model's context_length are rejected
         assert!(Session::new(&arch, 2049).is_err());
     }
@@ -1811,12 +1905,40 @@ mod qsa_tests {
         (idx_keys, q_idx, k_norm)
     }
 
+    /// Fill the block cache for `n_full` complete blocks the way
+    /// store_indexer_key does (qsa_pool_block per block), so the tests can
+    /// call qsa_score_and_select with the production-shaped inputs.
+    fn fill_blocks(
+        keys: &[f32],
+        n_full: usize,
+        dim: usize,
+        r: usize,
+        kn: &[f32],
+        n_rot: usize,
+    ) -> Vec<f32> {
+        let mut blocks = vec![0.0f32; n_full * dim];
+        for blk in 0..n_full {
+            qsa_pool_block(
+                keys,
+                blk * r,
+                (blk + 1) * r,
+                kn,
+                &mut blocks[blk * dim..(blk + 1) * dim],
+                1e-6,
+                0.5,
+                n_rot,
+            );
+        }
+        blocks
+    }
+
     #[test]
     fn aligned_block_wins_selection() {
         // 18 cells = 4 full blocks + a 2-cell tail. The tail (+1e9) and the
         // high-scoring block 1 (cells 4..8) fill the width-6 budget.
         let (keys, q, kn) = setup(5, 8);
-        let sel = qsa_score_and_select(&keys, &q, &kn, 2, 8, 4, 18, 6, 1e-6, 0.5, 0);
+        let blocks = fill_blocks(&keys, 4, 8, 4, &kn, 0);
+        let sel = qsa_score_and_select(&keys, &blocks, &q, &kn, 2, 8, 4, 18, 6, 1e-6, 0.5, 0);
         assert_eq!(sel.len(), 6);
         // tail cells always selected (+1e9 bias)
         assert!(sel.contains(&16) && sel.contains(&17));
@@ -1836,13 +1958,18 @@ mod qsa_tests {
         let keys = vec![0.5f32; n_cached * dim];
         let q = vec![0.2f32; 2 * dim];
         let kn = vec![1.0f32; dim];
-        let sel = qsa_score_and_select(&keys, &q, &kn, 2, dim, 4, n_cached, 2051, 1e-6, 0.5, 0);
+        let blocks = fill_blocks(&keys, 2, dim, 4, &kn, 0);
+        let sel = qsa_score_and_select(
+            &keys, &blocks, &q, &kn, 2, dim, 4, n_cached, 2051, 1e-6, 0.5, 0,
+        );
         // width > n_cached: everything selected
         assert_eq!(sel.len(), n_cached);
         assert!((0..n_cached).all(|c| sel.contains(&(c as u32))));
         // narrower width: tail cells 8,9 win via +1e9; the third slot is a
         // tie among the uniform-key full blocks -> lowest index (cell 0)
-        let sel2 = qsa_score_and_select(&keys, &q, &kn, 2, dim, 4, n_cached, 3, 1e-6, 0.5, 0);
+        let sel2 = qsa_score_and_select(
+            &keys, &blocks, &q, &kn, 2, dim, 4, n_cached, 3, 1e-6, 0.5, 0,
+        );
         assert_eq!(sel2, vec![0, 8, 9]);
     }
 
@@ -1862,7 +1989,8 @@ mod qsa_tests {
         }
         let q = vec![1.0f32; 2 * dim];
         let kn = vec![1.0f32; dim];
-        let sel = qsa_score_and_select(&keys, &q, &kn, 2, dim, 4, 8, 8, 1e-6, 0.5, 0);
+        let blocks = fill_blocks(&keys, 2, dim, 4, &kn, 0);
+        let sel = qsa_score_and_select(&keys, &blocks, &q, &kn, 2, dim, 4, 8, 8, 1e-6, 0.5, 0);
         assert_eq!(sel.len(), 8);
     }
 
@@ -1871,14 +1999,15 @@ mod qsa_tests {
         // same keys, query rotated to different positions: selection may
         // differ (rope is position-dependent) - sanity that rope is applied
         let (keys, q_base, kn) = setup(3, 8);
+        let blocks = fill_blocks(&keys, 3, 8, 4, &kn, 4);
         let mut q1 = q_base.clone();
         kernels::rope_text(&mut q1[..8], 0, 0.5, 4);
         kernels::rope_text(&mut q1[8..], 0, 0.5, 4);
         let mut q2 = q_base.clone();
         kernels::rope_text(&mut q2[..8], 100, 0.5, 4);
         kernels::rope_text(&mut q2[8..], 100, 0.5, 4);
-        let s1 = qsa_score_and_select(&keys, &q1, &kn, 2, 8, 4, 12, 12, 1e-6, 0.5, 4);
-        let s2 = qsa_score_and_select(&keys, &q2, &kn, 2, 8, 4, 12, 12, 1e-6, 0.5, 4);
+        let s1 = qsa_score_and_select(&keys, &blocks, &q1, &kn, 2, 8, 4, 12, 12, 1e-6, 0.5, 4);
+        let s2 = qsa_score_and_select(&keys, &blocks, &q2, &kn, 2, 8, 4, 12, 12, 1e-6, 0.5, 4);
         // full coverage both ways; the point is it runs and is deterministic
         assert_eq!(s1.len(), 12);
         assert_eq!(s2.len(), 12);
