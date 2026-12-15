@@ -250,6 +250,96 @@ pub fn attn_phase_report() -> String {
     out
 }
 
+// ---- MoE sub-phase instrumentation ---------------------------------------
+//
+// Same design as the attention breakdown above, and the same caveat: buckets
+// marked (CPU) are summed over the pool workers inside the expert parallel_for,
+// so they must be compared against the (WALL) `moe_experts` bucket, not against
+// the outer `moe` phase. Used to answer the Phase 2 question - is MoE
+// kernel-bound or overhead-bound?
+
+pub const MOE_PHASE_NAMES: [&str; 9] = [
+    "moe_router",  // gate_inp matmul, F32 (WALL)
+    "moe_topk",    // softmax + top-k + renormalise per row (WALL)
+    "moe_bucket",  // (token,slot) pairs bucketed by expert (WALL)
+    "moe_experts", // parallel_for over the expert range (WALL)
+    "moe_gather",  // xg row gather (CPU, summed over workers)
+    "moe_matmul",  // the 3 expert matmul_q calls (CPU, summed over workers)
+    "moe_slot",    // down_o -> contribs scatter (CPU, summed over workers)
+    "moe_combine", // per-token sum of top-k contributions (WALL)
+    "moe_shared",  // shared expert: 3 Q8_0 matmuls + its gate (WALL)
+];
+
+static MOE_PHASE_NS: [std::sync::atomic::AtomicU64; 9] = const {
+    [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ]
+};
+
+// Workload counters, to check the bench's assumptions (was m really ~8? did
+// every expert get touched every chunk?).
+static MOE_CNT: [std::sync::atomic::AtomicU64; 3] = const {
+    [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ]
+};
+
+static MOE_PHASES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn moe_phases_on() -> bool {
+    *MOE_PHASES_ON.get_or_init(|| std::env::var("INFERRAM_MOE_PHASES").ok().as_deref() == Some("1"))
+}
+
+#[inline]
+fn moe_phase_add<const P: usize>(ns: u64) {
+    if moe_phases_on() {
+        MOE_PHASE_NS[P].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn moe_count<const C: usize>(v: u64) {
+    if moe_phases_on() {
+        MOE_CNT[C].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Cumulative per-MoE-sub-phase report plus workload counters.
+pub fn moe_phase_report() -> String {
+    let mut out = String::new();
+    for (i, name) in MOE_PHASE_NAMES.iter().enumerate() {
+        let ns = MOE_PHASE_NS[i].load(std::sync::atomic::Ordering::Relaxed);
+        out.push_str(&format!("{:<14} {:8.1} ms\n", name, ns as f64 / 1e6));
+    }
+    let calls = MOE_CNT[0].load(std::sync::atomic::Ordering::Relaxed);
+    let rows = MOE_CNT[1].load(std::sync::atomic::Ordering::Relaxed);
+    let chunklayers = MOE_CNT[2].load(std::sync::atomic::Ordering::Relaxed);
+    out.push_str(&format!(
+        "expert calls {calls} (mean m = {:.2}), chunk-layers {chunklayers} (non-empty experts per chunk-layer = {:.1})",
+        if calls > 0 {
+            rows as f64 / calls as f64
+        } else {
+            0.0
+        },
+        if chunklayers > 0 {
+            calls as f64 / chunklayers as f64
+        } else {
+            0.0
+        }
+    ));
+    out
+}
+
 #[derive(Debug)]
 pub struct ModelError(pub String);
 
@@ -2824,6 +2914,8 @@ impl Model {
         // router logits (F32 [n_embd, n_expert])
         let gi = self.tensor(&format!("{}ffn_gate_inp.weight", bname))?;
         let mut logits = vec![0.0f32; b * a.n_expert];
+        moe_count::<2>(1);
+        let mut cursor = std::time::Instant::now();
         kernels::matmul_q(
             gi.info.dtype,
             gi.data,
@@ -2834,6 +2926,8 @@ impl Model {
             a.n_expert,
         )
         .map_err(|e| ModelError(e.to_string()))?;
+        moe_phase_add::<0>(cursor.elapsed().as_nanos() as u64);
+        cursor = std::time::Instant::now();
 
         // per-token softmax + top-k + renormalise (same kernels, per row)
         let mut sels = vec![0usize; b * n_sel];
@@ -2851,6 +2945,8 @@ impl Model {
                 weights[t * n_sel + ei] = lt[e] / denom;
             }
         }
+        moe_phase_add::<1>(cursor.elapsed().as_nanos() as u64);
+        cursor = std::time::Instant::now();
 
         // expert tensors: [n_embd, n_ff_exp, n_expert] and [n_ff_exp, n_embd, n_expert]
         let gate_t = self.tensor(&format!("{}ffn_gate_exps.weight", bname))?;
@@ -2871,6 +2967,7 @@ impl Model {
                 buckets[sels[t * n_sel + ei]].push((t as u32, ei));
             }
         }
+        moe_phase_add::<2>(cursor.elapsed().as_nanos() as u64);
 
         // experts run in parallel across the pool: each expert gathers its
         // tokens' rows, runs the batched gate/up/down matmuls, and writes
@@ -2891,6 +2988,7 @@ impl Model {
         unsafe impl Sync for ParContribs {}
         let pc = ParContribs(std::cell::UnsafeCell::new(contribs.as_mut_ptr()));
         let contribs_ref = &pc;
+        let experts_t = std::time::Instant::now();
         crate::pool::parallel_for(a.n_expert, 1, &|start, end| {
             let err = &failed;
             for e in start..end {
@@ -2899,12 +2997,17 @@ impl Model {
                     continue;
                 }
                 let m = bucket.len();
+                moe_count::<0>(1);
+                moe_count::<1>(m as u64);
+                let inner_t = std::time::Instant::now();
                 let mut xg = vec![0.0f32; m * a.n_embd];
                 for (i, &(t, _)) in bucket.iter().enumerate() {
                     let t = t as usize;
                     xg[i * a.n_embd..(i + 1) * a.n_embd]
                         .copy_from_slice(&mix_ref[t * a.n_embd..(t + 1) * a.n_embd]);
                 }
+                moe_phase_add::<4>(inner_t.elapsed().as_nanos() as u64);
+                let inner_t = std::time::Instant::now();
                 let gbytes = &gate_ref.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
                 let mut act_g = vec![0.0f32; m * a.n_ff_exp];
                 if kernels::matmul_q(
@@ -2956,6 +3059,8 @@ impl Model {
                     err.store(true, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
+                moe_phase_add::<5>(inner_t.elapsed().as_nanos() as u64);
+                let inner_t = std::time::Instant::now();
                 for (i, &(t, ei)) in bucket.iter().enumerate() {
                     let t = t as usize;
                     let w = weights[t * n_sel + ei];
@@ -2969,8 +3074,11 @@ impl Model {
                         slot[j] = down_o[i * a.n_embd + j] * w;
                     }
                 }
+                moe_phase_add::<6>(inner_t.elapsed().as_nanos() as u64);
             }
         });
+        moe_phase_add::<3>(experts_t.elapsed().as_nanos() as u64);
+        cursor = std::time::Instant::now();
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ModelError("expert matmul failed".into()));
         }
@@ -2988,6 +3096,8 @@ impl Model {
         }
 
         // shared expert (batched): silu(gate)*up -> down, times its own sigmoid gate
+        moe_phase_add::<7>(cursor.elapsed().as_nanos() as u64);
+        cursor = std::time::Instant::now();
         let shg = self.tensor(&format!("{}ffn_gate_shexp.weight", bname))?;
         let shu = self.tensor(&format!("{}ffn_up_shexp.weight", bname))?;
         let shd = self.tensor(&format!("{}ffn_down_shexp.weight", bname))?;
@@ -3040,6 +3150,7 @@ impl Model {
                 out_t[j] += sh_t[j] * shgate;
             }
         }
+        moe_phase_add::<8>(cursor.elapsed().as_nanos() as u64);
         Ok(())
     }
 

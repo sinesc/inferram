@@ -160,3 +160,201 @@ fn proj_real_dtypes() {
         t.elapsed().as_secs_f64() / 5.0 * 1e3
     );
 }
+
+// ---- Phase 2: MoE expert shapes (IQ4_XS gate/up, Q5_K down) -----------------
+//
+// Geometry read from the GGUF: 256 experts, 8 used per token, n_embd=2048,
+// n_ff_exp=512. Per expert: gate/up IQ4_XS [2048x512] = 557,056 B, down Q5_K
+// [512x2048] = 720,896 B -> 1.79 MB per expert, ~17.9 GB of expert weights.
+//
+// IMPORTANT: moe_step_batch calls matmul_q *inside* pool::parallel_for over the
+// expert range, and nested parallel_for runs sequentially (DEPTH guard,
+// src/pool.rs) - so the production per-call rate is the SINGLE-THREAD rate.
+// Run with INFERRAM_THREADS=1 for the production-matched number, and with the
+// default pool for the headroom a restructure could recover:
+//   INFERRAM_THREADS=1 cargo test --release --test kernels_bench -- --ignored --nocapture moe_expert
+
+#[test]
+#[ignore]
+fn moe_expert_shapes() {
+    let path = std::env::var("WEIGHTS").unwrap_or_else(|_| {
+        "/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_string()
+    });
+    let Ok(gg) = inferram::gguf::GgufFile::open(std::path::Path::new(&path)) else {
+        eprintln!("skip: cannot open {path}");
+        return;
+    };
+    let n_embd = 2048usize;
+    let n_ff = 512usize;
+    let gate = match gg.tensor("blk.0.ffn_gate_exps.weight") {
+        Some(t) => t,
+        None => {
+            eprintln!("skip: no ffn_gate_exps");
+            return;
+        }
+    };
+    let up = gg.tensor("blk.0.ffn_up_exps.weight").unwrap();
+    let down = gg.tensor("blk.0.ffn_down_exps.weight").unwrap();
+    // one expert's payload slice (real weights, real scales)
+    let gu_bytes = n_embd * n_ff / 256 * 136; // IQ4_XS: 256 elems / 136 B
+    let dn_bytes = n_ff * n_embd / 256 * 176; // Q5_K:  256 elems / 176 B
+    let expert = 7usize;
+    let gw = gg
+        .tensor_data_range(gate, (expert * gu_bytes) as u64, gu_bytes as u64)
+        .unwrap();
+    let uw = gg
+        .tensor_data_range(up, (expert * gu_bytes) as u64, gu_bytes as u64)
+        .unwrap();
+    let dw = gg
+        .tensor_data_range(down, (expert * dn_bytes) as u64, dn_bytes as u64)
+        .unwrap();
+    eprintln!(
+        "threads={} per-expert bytes: gate/up {} KB, down {} KB",
+        inferram::pool::thread_count(),
+        gu_bytes / 1024,
+        dn_bytes / 1024
+    );
+    eprintln!(
+        "  {:>4}  {:>9} {:>9}  {:>9} {:>9}   {:>9}",
+        "m", "gate ms", "GFLOP/s", "down ms", "GFLOP/s", "GB/s(sum)"
+    );
+
+    let mut t_gu8 = 0.0f64;
+    let mut t_dn8 = 0.0f64;
+    for m in [1usize, 2, 4, 8, 16, 32, 64, 256] {
+        let xg = vec![0.01f32; m * n_embd];
+        let mut yg = vec![0.0f32; m * n_ff];
+        let xd = vec![0.01f32; m * n_ff];
+        let mut yd = vec![0.0f32; m * n_embd];
+        let reps = if m <= 16 { 20 } else { 5 };
+
+        // gate (and up is identical geometry) on real IQ4_XS bytes
+        inferram::kernels::matmul_q(23, gw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+        inferram::kernels::matmul_q(23, uw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            inferram::kernels::matmul_q(23, gw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+            inferram::kernels::matmul_q(23, uw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+        }
+        let dt_gu = t0.elapsed().as_secs_f64() / reps as f64 / 2.0;
+
+        // down on real Q5_K bytes
+        inferram::kernels::matmul_q(13, dw, &xd, &mut yd, m, n_ff, n_embd).unwrap();
+        let t1 = Instant::now();
+        for _ in 0..reps {
+            inferram::kernels::matmul_q(13, dw, &xd, &mut yd, m, n_ff, n_embd).unwrap();
+        }
+        let dt_dn = t1.elapsed().as_secs_f64() / reps as f64;
+
+        let fl = 2.0 * m as f64 * n_embd as f64 * n_ff as f64;
+        let gbs = (2 * gu_bytes + dn_bytes) as f64 / (dt_gu * 2.0 + dt_dn) / 1e9;
+        eprintln!(
+            "  {:>4}  {:>9.3} {:>9.1}  {:>9.3} {:>9.1}   {:>9.1}",
+            m,
+            dt_gu * 1e3,
+            fl / dt_gu / 1e9,
+            dt_dn * 1e3,
+            fl / dt_dn / 1e9,
+            gbs
+        );
+        if m == 8 {
+            t_gu8 = dt_gu;
+            t_dn8 = dt_dn;
+        }
+    }
+
+    // Predicted production MoE time, from the kernel alone.
+    // 2488 tokens / batch 256 = 10 chunks; per chunk-layer each expert gets
+    // m = 256*8/256 = 8 rows on average; 40 trunk layers; 8 pool workers.
+    let chunks = 10usize;
+    let layers = 40usize;
+    let workers = inferram::pool::thread_count().max(1);
+    let per_layer_chunk = 256.0 * (2.0 * t_gu8 + t_dn8) / workers as f64;
+    let pred = per_layer_chunk * layers as f64 * chunks as f64;
+    eprintln!(
+        "predicted pure-kernel MoE for 2488 tok: {:.1} s   [production phase 'moe': 54.6 s]",
+        pred
+    );
+    eprintln!(
+        "  -> kernel accounts for {:.0}% of measured MoE time",
+        pred / 54.6 * 100.0
+    );
+}
+
+// ---- Phase 2: the production unit of MoE work, cache-realistic -------------
+//
+// moe_expert_shapes above reuses ONE expert, so its 1.79 MB stays hot in the
+// 7800X3D's 96 MB L3 and the rate is far better than production. Production
+// streams every expert of a layer per chunk: 256 experts x 1.79 MB = 458 MB,
+// which blows the L3 completely. This test times exactly that sweep.
+//
+// Compare against `INFERRAM_PHASES=1` production (moe = 54.6 s for a 2488-token
+// prompt = 10 chunks x 40 layers). Run single-threaded to match the nested
+// (sequential) per-expert calls moe_step_batch makes:
+//   INFERRAM_THREADS=1 cargo test --release --test kernels_bench -- --ignored --nocapture moe_layer_chunk
+
+#[test]
+#[ignore]
+fn moe_layer_chunk_repro() {
+    let path = std::env::var("WEIGHTS").unwrap_or_else(|_| {
+        "/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_string()
+    });
+    let Ok(gg) = inferram::gguf::GgufFile::open(std::path::Path::new(&path)) else {
+        eprintln!("skip: cannot open {path}");
+        return;
+    };
+    let (gate, up, down) = (
+        match gg.tensor("blk.0.ffn_gate_exps.weight") {
+            Some(t) => t,
+            None => {
+                eprintln!("skip: no ffn_gate_exps");
+                return;
+            }
+        },
+        gg.tensor("blk.0.ffn_up_exps.weight").unwrap(),
+        gg.tensor("blk.0.ffn_down_exps.weight").unwrap(),
+    );
+    let n_embd = 2048usize;
+    let n_ff = 512usize;
+    let n_expert = 256usize;
+    let gu_bytes = n_embd * n_ff / 256 * 136;
+    let dn_bytes = n_ff * n_embd / 256 * 176;
+    let g_all = gg.tensor_data(gate).unwrap();
+    let u_all = gg.tensor_data(up).unwrap();
+    let d_all = gg.tensor_data(down).unwrap();
+    let thr = inferram::pool::thread_count();
+
+    for m in [8usize, 16] {
+        let xg = vec![0.01f32; m * n_embd];
+        let mut yg = vec![0.0f32; m * n_ff];
+        let xd = vec![0.01f32; m * n_ff];
+        let mut yd = vec![0.0f32; m * n_embd];
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            for e in 0..n_expert {
+                let gs = &g_all[e * gu_bytes..(e + 1) * gu_bytes];
+                let us = &u_all[e * gu_bytes..(e + 1) * gu_bytes];
+                let ds = &d_all[e * dn_bytes..(e + 1) * dn_bytes];
+                inferram::kernels::matmul_q(23, gs, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+                inferram::kernels::matmul_q(23, us, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+                inferram::kernels::matmul_q(13, ds, &xd, &mut yd, m, n_ff, n_embd).unwrap();
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        let traffic = (n_expert * (2 * gu_bytes + dn_bytes)) as f64;
+        eprintln!(
+            "m={m:3} threads={thr}: one full layer-chunk (256 experts, gate+up+down) = {:7.1} ms   {:6.2} GB/s",
+            best * 1e3,
+            traffic / best / 1e9
+        );
+        // production: 10 chunks x 40 layers; the expert range is split over the
+        // pool, so a single-threaded sweep time divides by the worker count.
+        let pred = best * 40.0 * 10.0 / thr.max(1) as f64;
+        eprintln!(
+            "  predicted MoE kernel time for 2488 tok = {:.1} s  [production 'moe' = 54.6 s -> {:.0}% of it]",
+            pred,
+            pred / 54.6 * 100.0
+        );
+    }
+}

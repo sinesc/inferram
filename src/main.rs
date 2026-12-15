@@ -764,6 +764,9 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             inferram::model::attn_phase_report()
         );
     }
+    if std::env::var("INFERRAM_MOE_PHASES").ok().as_deref() == Some("1") {
+        eprintln!("moe breakdown:\n{}", inferram::model::moe_phase_report());
+    }
     ExitCode::SUCCESS
 }
 
