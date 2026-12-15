@@ -100,14 +100,28 @@ function addMsg(role, text) {
   return body;
 }
 
-// Render assistant text, splitting <think>...</think> into a dimmed block.
-// The literal tags are built from character codes so this file never
-// contains them as text.
+// Render an assistant turn: reasoning in a dimmed block, answer as text.
+// The server reports reasoning separately (reasoning_content); the literal-tag
+// split below stays as a fallback for streams that inline the tags. The tags
+// are built from character codes so this file never contains them as text.
 const THINK_OPEN = String.fromCharCode(60) + "think" + String.fromCharCode(62);
 const THINK_CLOSE = String.fromCharCode(60) + "/think" + String.fromCharCode(62);
 
-function renderAssistant(bodyEl, text) {
+function thinkBlock(el, text) {
+  const d = document.createElement("div");
+  d.className = "think";
+  d.textContent = text;
+  el.appendChild(d);
+}
+
+function renderAssistant(bodyEl, text, reasoning) {
   bodyEl.textContent = "";
+  if (reasoning) {
+    thinkBlock(bodyEl, reasoning);
+    if (text) bodyEl.appendChild(document.createTextNode(text));
+    transcript.scrollTop = transcript.scrollHeight;
+    return;
+  }
   let rest = text;
   // open reasoning block(s)
   while (true) {
@@ -165,6 +179,8 @@ async function send() {
   const t0 = performance.now();
   let tokens = 0;
   let full = "";
+  let reasoning = "";
+  let finish = null;
 
   try {
     const res = await fetch("/v1/chat/completions", {
@@ -195,20 +211,29 @@ async function send() {
         if (data === "[DONE]") continue;
         try {
           const chunk = JSON.parse(data);
-          const delta = chunk.choices?.[0]?.delta?.content;
-          if (delta) {
+          const choice = chunk.choices?.[0];
+          if (choice?.finish_reason) finish = choice.finish_reason;
+          const delta = choice?.delta?.content || "";
+          const think = choice?.delta?.reasoning_content || "";
+          if (delta || think) {
             full += delta;
+            reasoning += think;
             tokens++;
-            renderAssistant(bodyEl, full);
+            renderAssistant(bodyEl, full, reasoning);
             const dt = (performance.now() - t0) / 1000;
             perfEl.textContent = tokens + " tokens, " + (tokens / dt).toFixed(2) + " tok/s";
           }
         } catch (e) { /* partial line, ignore */ }
       }
     }
-    if (full) history.push({ role: "assistant", content: full });
+    if (full || reasoning) {
+      const msg = { role: "assistant", content: full };
+      if (reasoning) msg.reasoning_content = reasoning;
+      history.push(msg);
+    }
     const dt = (performance.now() - t0) / 1000;
-    perfEl.textContent = tokens + " tokens in " + dt.toFixed(1) + "s (" + (tokens / dt).toFixed(2) + " tok/s)";
+    perfEl.textContent = tokens + " tokens in " + dt.toFixed(1) + "s (" + (tokens / dt).toFixed(2)
+      + " tok/s)" + (finish ? ", finished: " + finish : "");
   } catch (e) {
     if (e.name !== "AbortError") bodyEl.textContent += "\nERROR: " + e.message;
   } finally {

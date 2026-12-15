@@ -56,11 +56,19 @@ struct Job {
 }
 
 enum Out {
-    Delta(String),
+    /// one decoded step; at most one field is non-empty
+    Delta {
+        reasoning: String,
+        content: String,
+    },
     Finished {
         text: String,
+        reasoning: String,
         prompt_tokens: usize,
         completion_tokens: usize,
+        /// OpenAI finish_reason: "stop" (stop token or stop string) or
+        /// "length" (max_tokens reached while the model still had more to say)
+        finish: &'static str,
     },
     Failed(String),
 }
@@ -77,17 +85,49 @@ fn stop_hit(text: &str, stop: &[String]) -> Option<usize> {
     None
 }
 
+/// Largest byte index <= i that is a UTF-8 char boundary of `s`.
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// The generation loop, run on the worker thread. Pushes decoded deltas and a
-/// final result over `out`. Stop tokens end generation silently; stop strings
-/// truncate the final text (already-emitted deltas are not retracted - the
-/// prototype documents this).
+/// final result over `out`.
+///
+/// Stopping: the sampler leaves control tokens samplable (a model stops by
+/// sampling im_end), so the loop breaks as soon as a step lands on one of
+/// `Tokenizer::stop_ids()` and never feeds it back.
+///
+/// Text handling lives in `template::AnswerStream`: prefix-stable UTF-8 (never
+/// a cut character, never a re-sent block) plus the think-block split that puts
+/// private reasoning in `reasoning_content` instead of the answer.
+///
+/// Stop strings clip the answer: the trailing `len(stop) - 1` bytes are held
+/// back from the stream so a match is never split across two deltas, and the
+/// matched string itself is never sent.
 fn generate_job(model: &Model, sess: &mut Session, tok: &Tokenizer, job: &Job) {
     let out = &job.out;
     let p = &job.params;
-    let stop_ids: [u32; 2] = [248046, 248044];
+    let stop_ids = tok.stop_ids();
     let mut rng = SplitMix64::new(p.seed);
-    let mut ids: Vec<u32> = job.prompt_ids.clone();
+    let ids: Vec<u32> = job.prompt_ids.clone();
     let prompt_tokens = ids.len();
+
+    // The worker owns ONE session and serves every request with it. Resetting
+    // here is what makes requests independent: the client re-sends the whole
+    // conversation each turn, so without a reset the new prompt would be
+    // appended after the previous turn's tokens and the model would literally
+    // see the same message twice plus stale KV/SSM state in front of it.
+    sess.reset();
+
+    // thinking enabled -> the generation prompt ends inside a think block, so
+    // everything up to the close tag is reasoning
+    let start_in_think = tok
+        .token_id(template::THINK_O)
+        .is_some_and(|t| ids.last().copied() == Some(t));
 
     let mut logits = match model.forward(sess, &ids) {
         Ok(l) => l,
@@ -97,55 +137,73 @@ fn generate_job(model: &Model, sess: &mut Session, tok: &Tokenizer, job: &Job) {
         }
     };
 
-    let mut generated: Vec<u32> = Vec::new();
+    let mut generated = 0usize;
+    let mut ans = template::AnswerStream::new(tok, start_in_think);
     let mut text = String::new();
+    let mut finish = "length";
+    let mut clipped = false;
+    // Bytes of answer text already released to the client. While stop strings
+    // are in play the tail stays held back, so a stop sequence can never be
+    // split across two deltas (and never reaches the client at all).
+    let hold: usize = p
+        .stop
+        .iter()
+        .map(|s| s.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    let mut sent = 0usize;
 
     loop {
-        if generated.len() >= p.max_tokens {
+        if generated >= p.max_tokens {
             break;
         }
-        // greedy: stop when the argmax is a stop token
-        if p.temperature <= 0.0 {
-            let argmax = logits
-                .iter()
-                .enumerate()
-                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(u32::MAX);
-            if stop_ids.contains(&argmax) {
+        let next = match crate::sampler::sample_step(
+            &logits,
+            p.temperature,
+            p.top_k,
+            p.top_p,
+            &mut rng,
+            &stop_ids,
+        ) {
+            Some(t) => t,
+            // stop token (greedy argmax or sampled) or nothing samplable
+            None => {
+                finish = "stop";
                 break;
             }
-        }
-        let next = match crate::sampler::sample(&logits, p.temperature, p.top_k, p.top_p, &mut rng)
-        {
-            Some(t) => t,
-            None => break,
         };
-        if stop_ids.contains(&next) {
+        generated += 1;
+
+        let (r_piece, _c_piece) = ans.push(next);
+        let full = ans.content().to_string();
+        let hit = stop_hit(&full, &p.stop);
+        let cut = match hit {
+            Some(pos) => pos,
+            None => floor_char_boundary(&full, full.len().saturating_sub(hold)),
+        };
+        if cut > sent || !r_piece.is_empty() {
+            let piece = if cut > sent {
+                full[sent..cut].to_string()
+            } else {
+                String::new()
+            };
+            sent = sent.max(cut);
+            let _ = out.send(Out::Delta {
+                reasoning: r_piece,
+                content: piece,
+            });
+        }
+        if let Some(pos) = hit {
+            // the stop string itself is not part of the answer
+            text = full[..pos].to_string();
+            sent = pos;
+            finish = "stop";
+            clipped = true;
             break;
         }
-
-        generated.push(next);
-        ids.push(next);
-
-        // decode the full sequence each step: token-boundary exact, and n is
-        // small (<= ctx). Emit the delta over the previous text.
-        let new_text = tok.decode(&generated);
-        let delta = if new_text.starts_with(&text) && new_text.len() >= text.len() {
-            new_text[text.len()..].to_string()
-        } else {
-            new_text.clone()
-        };
-        text = new_text;
-        if !delta.is_empty() {
-            let _ = out.send(Out::Delta(delta));
-        }
-
-        if let Some(pos) = stop_hit(&text, &p.stop) {
-            text = text[..pos].to_string();
+        if generated >= p.max_tokens {
             break;
         }
-
         logits = match model.forward(sess, &[next]) {
             Ok(l) => l,
             Err(e) => {
@@ -155,10 +213,31 @@ fn generate_job(model: &Model, sess: &mut Session, tok: &Tokenizer, job: &Job) {
         };
     }
 
+    if !clipped {
+        // release a character the length cut sliced in half, then the held tail
+        let (r, _c) = ans.finish();
+        let full = ans.content().to_string();
+        let tail = if full.len() > sent {
+            full[sent..].to_string()
+        } else {
+            String::new()
+        };
+        if !r.is_empty() || !tail.is_empty() {
+            let _ = out.send(Out::Delta {
+                reasoning: r,
+                content: tail,
+            });
+        }
+        text = full;
+    }
+    let reasoning = ans.reasoning().to_string();
+
     let _ = out.send(Out::Finished {
         text,
+        reasoning,
         prompt_tokens,
-        completion_tokens: generated.len(),
+        completion_tokens: generated,
+        finish,
     });
 }
 
@@ -194,11 +273,13 @@ fn int_field(body: &Value, key: &str, default: u64) -> Result<u64, (u16, String)
 }
 
 fn max_tokens_field(body: &Value, cfg: &ServerConfig) -> Result<usize, (u16, String)> {
-    match body
-        .get("max_tokens")
-        .or_else(|| body.get("max_completion_tokens"))
-    {
-        Some(v) if !v.is_null() => Ok(int_field(body, "max_tokens", 0)? as usize),
+    let key = if body.get("max_tokens").is_some() {
+        "max_tokens"
+    } else {
+        "max_completion_tokens"
+    };
+    match body.get(key) {
+        Some(v) if !v.is_null() => int_field(body, key, 0).map(|n| n as usize),
         _ => Ok(cfg.max_tokens_default),
     }
 }
@@ -512,28 +593,42 @@ fn serve_connection(
 
         loop {
             match out_rx.recv() {
-                Ok(Out::Delta(d)) => {
+                Ok(Out::Delta { reasoning, content }) => {
+                    if reasoning.is_empty() && content.is_empty() {
+                        continue;
+                    }
+                    // empty fields are omitted, so clients never see a null
+                    // content alongside a reasoning-only chunk
+                    let mut delta = serde_json::Map::new();
+                    if !content.is_empty() {
+                        delta.insert("content".into(), json!(content));
+                    }
+                    if !reasoning.is_empty() {
+                        delta.insert("reasoning_content".into(), json!(reasoning));
+                    }
                     let chunk = json!({
                         "id": format!("chatcmpl-{}", created),
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": cfg.model_name,
-                        "choices": [{"index": 0, "delta": {"content": d}, "finish_reason": null}]
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
                     });
                     stream.write_all(format!("data: {}\n\n", chunk).as_bytes())?;
                     stream.flush()?;
                 }
                 Ok(Out::Finished {
                     text: _,
+                    reasoning: _,
                     prompt_tokens,
                     completion_tokens: ct,
+                    finish,
                 }) => {
                     let final_chunk = json!({
                         "id": format!("chatcmpl-{}", created),
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": cfg.model_name,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                         "usage": {
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": ct,
@@ -557,12 +652,21 @@ fn serve_connection(
     } else {
         loop {
             match out_rx.recv() {
-                Ok(Out::Delta(_)) => continue,
+                Ok(Out::Delta { .. }) => continue,
                 Ok(Out::Finished {
                     text,
+                    reasoning,
                     prompt_tokens,
                     completion_tokens,
+                    finish,
                 }) => {
+                    let mut message = json!({"role": "assistant", "content": text});
+                    if !reasoning.is_empty() {
+                        message
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("reasoning_content".into(), json!(reasoning));
+                    }
                     let resp = json!({
                         "id": format!("chatcmpl-{}", created),
                         "object": "chat.completion",
@@ -570,8 +674,8 @@ fn serve_connection(
                         "model": cfg.model_name,
                         "choices": [{
                             "index": 0,
-                            "message": {"role": "assistant", "content": text},
-                            "finish_reason": "stop",
+                            "message": message,
+                            "finish_reason": finish,
                         }],
                         "usage": {
                             "prompt_tokens": prompt_tokens,
@@ -634,4 +738,64 @@ pub fn run(cfg: ServerConfig, model: Model, tok: Tokenizer) -> std::io::Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_hit_finds_the_first_match_of_any_string() {
+        let stop = vec!["zz".to_string(), "ab".to_string()];
+        assert_eq!(stop_hit("xxaby", &stop), Some(2));
+        assert_eq!(stop_hit("", &stop), None);
+        // an empty stop entry never matches
+        assert_eq!(stop_hit("abc", &["".to_string()]), None);
+    }
+
+    #[test]
+    fn char_floor_never_splits_a_character() {
+        let s = "caf\u{00E9} \u{1F44B}x"; // 'é' is 2 bytes, the wave 4
+        for i in 0..=s.len() {
+            let f = floor_char_boundary(s, i);
+            assert!(s.is_char_boundary(f), "floor({}) = {}", i, f);
+            assert!(f <= i);
+        }
+        assert_eq!(floor_char_boundary(s, s.len()), s.len());
+        // cutting inside the emoji floors back to before it
+        let wave = s.find('\u{1F44B}').unwrap();
+        assert_eq!(floor_char_boundary(s, wave + 2), wave);
+    }
+
+    #[test]
+    fn held_tail_keeps_a_split_stop_string_out_of_the_stream() {
+        // the emission rule from generate_job: release everything except the
+        // last len(stop)-1 bytes until a match completes
+        let stop = vec!["STOP".to_string()];
+        let hold = stop
+            .iter()
+            .map(|x| x.len().saturating_sub(1))
+            .max()
+            .unwrap();
+        let mut sent = 0usize;
+        let mut released = String::new();
+        for chunk in ["go ", "now ST", "OP never", " again"] {
+            let full = format!("{}{}", released, chunk);
+            released = full;
+            let hit = stop_hit(&released, &stop);
+            let cut = match hit {
+                Some(pos) => pos,
+                None => floor_char_boundary(&released, released.len().saturating_sub(hold)),
+            };
+            if cut > sent {
+                sent = cut;
+            }
+            if hit.is_some() {
+                break;
+            }
+        }
+        // neither the stop string nor a fragment of it ever went out
+        assert_eq!(&released[..sent], "go now ");
+        assert_eq!(sent, stop_hit(&released, &stop).unwrap());
+    }
 }

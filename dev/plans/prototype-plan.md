@@ -346,6 +346,20 @@ Caches (per session, reset per request):
 > --preserve-thinking) and sampling opts --max-tokens/--temp/--top-k/--top-p/--seed/--ctx.
 - Greedy / temperature / top-k / top-p; seed via hand-rolled SplitMix64 (`--seed`); stop on
   248046 or 248044 (also user `stop` strings via decoded-text suffix check - prototype limitation).
+
+> Fix (2026-12-16, "model cannot stop" report): the control-range mask above was wrong twice
+> over. (1) With im_end un-samplable, a temperature > 0 request had NO stop path at all (the
+> greedy argmax check only ran at temp <= 0), so it always ran to max_tokens and renormalised the
+> distribution at exactly the points where the model wanted to end - which is where the garbage
+> characters came from. (2) The top-p cut compared *unnormalised* exponentials (top one is always
+> exactly 1.0) against a fraction of 1, so it truncated every request to one candidate: sampling
+> silently degraded to greedy and temperature/top-k/top-p did nothing. Now: `sample()` bans
+> nothing by id (only -inf logits), `sample_step()` owns the stop rule (greedy argmax or sampled
+> id in `Tokenizer::stop_ids()`, read from artifact metadata instead of hardcoded), top-p cuts on
+> cumulative probability, top-k keeps exactly k (stable sort, ties to the lower id). The M5 note
+> "deterministic per seed" was really this bug - determinism still holds per seed, but different
+> seeds now genuinely diverge. Covered by sampler unit tests (argmax ties/NaN, sample_step, RNG
+> variety, nucleus prefix) and `tests/streaming_decode.rs`.
 - `inferram generate --weights W --engram E --prompt P [--tokens ids] [--max-tokens N] [--temp T]
   [--seed S]` prints generated token ids + text (parity tool).
 - `inferram serve --weights W --engram E [--host H] [--port P] [--threads N] [--ctx N]`.
@@ -357,13 +371,31 @@ Caches (per session, reset per request):
 > `/v1/chat/completions` (content + usage); SSE streaming with per-token flush,
 > role chunk, final usage chunk and `data: [DONE]`; `/v1/completions` with string
 > prompt and stop strings (truncation applies to the final text; already-streamed
-> deltas are not retracted - documented prototype limitation). Design: one worker
+> deltas are not retracted - documented prototype limitation).
+
+> Fix (2026-12-16): three server-side bugs behind the run-on web UI.
+> (1) The shared worker session was never reset, so every request was appended after the
+> previous turn's tokens - the model literally saw the same user message twice ("it looks like
+> you sent Hi twice") plus stale KV/SSM state. `generate_job` now calls `sess.reset()`.
+> (2) Per-step text was produced by re-decoding the whole completion and diffing; byte-level BPE
+> splits multi-byte characters across tokens, so a prefix decode contained a replacement
+> character, the re-decode was no longer prefixed by it, and the fallback re-sent ALL text - the
+> duplicated blocks in the transcript. `tokenizer::StreamEncoder` now emits only bytes that can
+> no longer change (incomplete tails held, invalid bytes released lossily, control tokens dropped
+> like llama.cpp's default detokenizer), so deltas are prefix-stable and never repeat.
+> (3) `template::AnswerStream` routes the think block to `reasoning_content` (also streamed as
+> `delta.reasoning_content`) instead of inlining tags into `content`; `finish_reason` is now
+> `stop` vs `length` (was always `stop`), and `max_completion_tokens` is read from the right key
+> (it used to resolve to 0 -> empty completion). Stop strings are held back at the tail so a
+> match can no longer leak into the stream.
+>
+> Design: one worker
 > thread owns the model + session; connection threads submit jobs over a channel
 > and write deltas as they arrive, so generation serialises in arrival order.
 > Deviations from the sketch: (a) keep-alive dropped (one request per connection,
 > `Connection: close`) - simpler and enough for the UI; (b) `tools` returns 501
-> (segment encoder supports it, request path not tested yet); (c) no `--threads`
-> flag - threading is a perf-phase concern, the worker is single by design;
+> (segment encoder supports it, request path not tested yet); (c) no `--threads` flag - threading
+> is a perf-phase concern, the worker is single by design;
 > (d) web UI verified in a real browser (Playwright Chromium from the imagagen
 > venv): initial render, model name from /v1/models, streaming reply, multi-turn
 > history ("And of Germany?" answered correctly), perf readout, controls -

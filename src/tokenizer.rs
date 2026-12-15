@@ -97,6 +97,10 @@ pub struct Tokenizer {
     cp_to_byte: [i16; 512],
     /// pre = "qwen4": whole-piece vocab shortcut before BPE
     ignore_merges: bool,
+    /// tokenizer.ggml.eos_token_id (im_end for qwen4): the natural stop token
+    eos_id: Option<u32>,
+    /// tokenizer.ggml.padding_token_id (endoftext for qwen4): also a stop
+    pad_id: Option<u32>,
 }
 
 /// The GPT-2 byte-level alphabet: which code point a byte maps to.
@@ -416,6 +420,15 @@ impl Tokenizer {
             }
         }
 
+        let eos_id = g
+            .meta()
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32);
+        let pad_id = g
+            .meta()
+            .get_u64("tokenizer.ggml.padding_token_id")
+            .map(|v| v as u32);
+
         Ok(Tokenizer {
             tokens,
             ids,
@@ -427,6 +440,8 @@ impl Tokenizer {
             byte_to_cp,
             cp_to_byte,
             ignore_merges,
+            eos_id,
+            pad_id,
         })
     }
 
@@ -434,8 +449,43 @@ impl Tokenizer {
         self.tokens.len()
     }
 
+    /// The end-of-sequence token id from the artifact metadata, if declared.
+    pub fn eos_id(&self) -> Option<u32> {
+        self.eos_id
+    }
+
+    /// The padding token id from the artifact metadata, if declared.
+    pub fn pad_id(&self) -> Option<u32> {
+        self.pad_id
+    }
+
+    /// Token ids that end a generation: the declared eos + pad ids (deduped).
+    /// Generation loops MUST stop on these; the sampler deliberately does not
+    /// hide them, so a model that wants to stop can actually sample them.
+    /// Falls back to the qwen4 control ids when metadata is missing.
+    pub fn stop_ids(&self) -> Vec<u32> {
+        let eos = self.eos_id.unwrap_or(248046);
+        let pad = self.pad_id.unwrap_or(248044);
+        if eos == pad {
+            vec![eos]
+        } else {
+            vec![eos, pad]
+        }
+    }
+
+    /// True for control (type 3) and user-defined (type 4) special tokens.
+    /// These are never part of the visible text stream.
+    pub fn is_special(&self, id: u32) -> bool {
+        matches!(self.token_type(id), Some(3) | Some(4))
+    }
+
     pub fn token_str(&self, id: u32) -> Option<&str> {
         self.tokens.get(id as usize).map(|s| s.as_str())
+    }
+
+    /// Id of an exact vocab string (special literals included), if present.
+    pub fn token_id(&self, s: &str) -> Option<u32> {
+        self.ids.get(s).copied()
     }
 
     pub fn token_type(&self, id: u32) -> Option<u8> {
@@ -694,6 +744,115 @@ impl Tokenizer {
     }
 }
 
+/// Split `buf` into the part that is final UTF-8 and the part that is not.
+///
+/// Appends every decodable leading code point to `out` and keeps the rest in
+/// `buf`. Bytes that are simply INCOMPLETE (a truncated multi-byte sequence) are
+/// held back, because the next token may complete them; bytes that are INVALID
+/// are emitted lossily right away (as ), because nothing can fix them.
+/// With `flush` the incomplete tail is lossy-emitted too (end of stream).
+fn utf8_stream_take(buf: &mut Vec<u8>, flush: bool, out: &mut String) {
+    loop {
+        if buf.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(buf) {
+            Ok(s) => {
+                out.push_str(s);
+                buf.clear();
+                return;
+            }
+            Err(e) => {
+                let up = e.valid_up_to();
+                match e.error_len() {
+                    // incomplete tail: emit what is valid, wait for the rest
+                    None => {
+                        if up > 0 {
+                            out.push_str(&String::from_utf8(buf.drain(..up).collect()).unwrap());
+                        }
+                        if !flush {
+                            return;
+                        }
+                        out.push_str(&String::from_utf8_lossy(buf));
+                        buf.clear();
+                        return;
+                    }
+                    // one invalid byte sequence of n bytes: unfixable, emit now
+                    Some(n) => {
+                        if up > 0 {
+                            out.push_str(&String::from_utf8(buf.drain(..up).collect()).unwrap());
+                        }
+                        let bad: Vec<u8> = buf.drain(..n.min(buf.len())).collect();
+                        out.push_str(&String::from_utf8_lossy(&bad));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Incremental token -> text encoder for streaming generation.
+///
+/// Byte-level BPE splits multi-byte characters across tokens, so decoding one
+/// token at a time produces incomplete UTF-8 (a  per cut character) and
+/// re-decoding the whole prefix produces text that is NOT an extension of what
+/// was already sent (the cut character becomes whole again). Both break a
+/// streaming UI: it either shows replacement characters or, when the caller
+/// falls back to "send everything again", duplicates the text.
+///
+/// This encoder emits only bytes that can no longer change: complete code
+/// points go out immediately, an incomplete trailing sequence is held until the
+/// next token, and control/user-defined specials are dropped (like llama.cpp's
+/// default detokenizer, so  never reaches the visible text).
+/// Concatenating the pieces equals the finished text exactly.
+pub struct StreamEncoder<'a> {
+    tok: &'a Tokenizer,
+    /// bytes of a code point split across token boundaries
+    pending: Vec<u8>,
+    /// everything emitted so far
+    text: String,
+}
+
+impl<'a> StreamEncoder<'a> {
+    pub fn new(tok: &'a Tokenizer) -> Self {
+        Self {
+            tok,
+            pending: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    /// Feed one sampled token; returns the text that became final (may be
+    /// empty when the token only contributed part of a character).
+    pub fn push(&mut self, id: u32) -> String {
+        if self.tok.is_special(id) {
+            return String::new();
+        }
+        let bytes = match self.tok.token_bytes(id) {
+            Ok(b) => b,
+            Err(_) => return String::new(), // same policy as decode(): skip
+        };
+        self.pending.extend_from_slice(&bytes);
+        let mut out = String::new();
+        utf8_stream_take(&mut self.pending, false, &mut out);
+        self.text.push_str(&out);
+        out
+    }
+
+    /// End of generation: release any incomplete tail (lossy, like decode()).
+    pub fn finish(&mut self) -> String {
+        let mut out = String::new();
+        utf8_stream_take(&mut self.pending, true, &mut out);
+        self.text.push_str(&out);
+        out
+    }
+
+    /// The accumulated visible text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +916,70 @@ mod tests {
         let (end, id) = m.match_at(text, 1).unwrap();
         assert_eq!((end, id), (11, 2)); // 1 + len("<|im_end|>") == 11
         assert!(m.match_at(text, 0).is_none());
+    }
+
+    // ---- stream encoder (incremental, prefix-stable UTF-8) -----------------
+
+    fn take(buf: &mut Vec<u8>, add: &[u8], flush: bool) -> String {
+        buf.extend_from_slice(add);
+        let mut out = String::new();
+        utf8_stream_take(buf, flush, &mut out);
+        out
+    }
+
+    #[test]
+    fn utf8_stream_holds_split_characters() {
+        // "a" + U+1F44B (F0 9F 91 8B) + "b", fed one byte at a time
+        let mut buf = Vec::new();
+        let mut stream = String::new();
+        for b in [b'a', 0xF0, 0x9F, 0x91, 0x8B, b'b'] {
+            stream.push_str(&take(&mut buf, &[b], false));
+        }
+        // nothing left pending: the cut character was emitted as a whole
+        assert_eq!(stream, "a\u{1F44B}b");
+        assert!(buf.is_empty());
+        // never a replacement character for a merely-incomplete sequence
+        assert!(!stream.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn utf8_stream_emits_unfixable_bytes_immediately() {
+        let mut buf = Vec::new();
+        // 0xEE starts a 3-byte sequence; the following 'A' (0x41) cannot
+        // continue it, so the sequence is invalid (not incomplete) and must be
+        // released right away as a single  rather than held forever
+        let a = take(&mut buf, &[0xEE], false);
+        let b = take(&mut buf, b"A", false);
+        assert_eq!(a, "");
+        assert_eq!(b, "\u{FFFD}A");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn utf8_stream_flush_releases_a_truncated_tail() {
+        let mut buf = Vec::new();
+        assert_eq!(take(&mut buf, &[b'h', b'i', 0xF0, 0x9F], false), "hi");
+        assert_eq!(buf.len(), 2); // incomplete emoji still held
+        let f = take(&mut buf, &[], true);
+        // one replacement character for the whole truncated sequence
+        assert_eq!(f, "\u{FFFD}");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn utf8_stream_matches_one_shot_lossy() {
+        // whatever the byte stream, the concatenation of streamed pieces equals
+        // the one-shot lossy decode when the sequence is valid UTF-8
+        let raw: Vec<u8> = "mixed \u{1F600} text with é and 中文"
+            .bytes()
+            .chain([0x21])
+            .collect();
+        let mut buf = Vec::new();
+        let mut stream = String::new();
+        for chunk in raw.chunks(3) {
+            stream.push_str(&take(&mut buf, chunk, false));
+        }
+        stream.push_str(&take(&mut buf, &[], true));
+        assert_eq!(stream, String::from_utf8_lossy(&raw));
     }
 }

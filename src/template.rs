@@ -737,3 +737,87 @@ pub fn to_tokens(segs: &[Segment], tok: &Tokenizer) -> Result<Vec<u32>, Tokenize
 pub fn render_string(segs: &[Segment]) -> String {
     segs.iter().map(|s| s.text.as_str()).collect()
 }
+
+// ---- streamed answer decoding ------------------------------------------------
+
+/// Turns a sampled token stream into (reasoning, content) text.
+///
+/// Two jobs, both of which a naive per-token decode gets wrong:
+/// - UTF-8: byte-level BPE splits multi-byte characters across tokens, so a
+///   piece of the stream can end mid-character. `StreamEncoder` holds those
+///   bytes back until they are complete (see tokenizer.rs).
+/// - protocol: control tokens are not text. The think tags delimit the model's
+///   private reasoning, which is reported separately (OpenAI-compatible clients
+///   read it as `reasoning_content`); every other control token is dropped.
+///
+/// `start_in_think` covers prompts that already end inside a think block
+/// (thinking enabled: the generation prompt ends with the open tag).
+pub struct AnswerStream<'a> {
+    enc: crate::tokenizer::StreamEncoder<'a>,
+    think_o: Option<u32>,
+    think_c: Option<u32>,
+    in_think: bool,
+    reasoning: String,
+    content: String,
+}
+
+impl<'a> AnswerStream<'a> {
+    pub fn new(tok: &'a Tokenizer, start_in_think: bool) -> Self {
+        Self {
+            enc: crate::tokenizer::StreamEncoder::new(tok),
+            think_o: tok.token_id(THINK_O),
+            think_c: tok.token_id(THINK_C),
+            in_think: start_in_think,
+            reasoning: String::new(),
+            content: String::new(),
+        }
+    }
+
+    /// Feed one sampled token; returns the (reasoning, content) pieces that
+    /// became final. At most one of them is non-empty.
+    pub fn push(&mut self, id: u32) -> (String, String) {
+        if Some(id) == self.think_o {
+            self.in_think = true;
+            return (String::new(), String::new());
+        }
+        if Some(id) == self.think_c {
+            self.in_think = false;
+            return (String::new(), String::new());
+        }
+        let piece = self.enc.push(id);
+        if piece.is_empty() {
+            return (String::new(), String::new());
+        }
+        if self.in_think {
+            self.reasoning.push_str(&piece);
+            (piece, String::new())
+        } else {
+            self.content.push_str(&piece);
+            (String::new(), piece)
+        }
+    }
+
+    /// End of generation: flush a truncated trailing character into whichever
+    /// block is open.
+    pub fn finish(&mut self) -> (String, String) {
+        let tail = self.enc.finish();
+        if tail.is_empty() {
+            return (String::new(), String::new());
+        }
+        if self.in_think {
+            self.reasoning.push_str(&tail);
+            (tail, String::new())
+        } else {
+            self.content.push_str(&tail);
+            (String::new(), tail)
+        }
+    }
+
+    pub fn reasoning(&self) -> &str {
+        &self.reasoning
+    }
+
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+}

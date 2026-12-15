@@ -545,6 +545,22 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let arch = model.arch.clone();
     let vocab = arch.vocab;
 
+    // one tokenizer for the input encoding, the stop ids and the final decode
+    let g = match GgufFile::open(Path::new(&weights)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ERROR: tokenizer: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
     // tokenize the input
     let ids: Vec<u32> = if let Some(t) = tokens_arg {
         // raw id list (parity tooling): commas or whitespace separated
@@ -560,20 +576,6 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         }
         v
     } else if let Some(mj) = messages_json {
-        let g = match GgufFile::open(Path::new(&weights)) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
-        let tok = match Tokenizer::from_gguf(&g) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("ERROR: tokenizer: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
         let msgs_v: serde_json::Value = match serde_json::from_str(&mj) {
             Ok(v) => v,
             Err(e) => {
@@ -629,20 +631,6 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        let g = match GgufFile::open(Path::new(&weights)) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
-        let tok = match Tokenizer::from_gguf(&g) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("ERROR: tokenizer: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
         match tok.encode(&prompt.clone().unwrap(), true) {
             Ok(ids) => ids,
             Err(e) => {
@@ -673,8 +661,9 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         }
     };
     let mut rng = inferram::sampler::SplitMix64::new(seed);
-    // stop tokens: im_end (eos) and pad/PLE-EOS, as the artifact defines them
-    let stop_ids: [u32; 2] = [248046, 248044];
+    // stop tokens: the artifact's eos (im_end) + pad ids. The sampler leaves
+    // them samplable - this loop is what turns them into a stop.
+    let stop_ids = tok.stop_ids();
 
     let logits = match model.forward(&mut sess, &ids) {
         Ok(l) => l,
@@ -685,33 +674,36 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     };
 
     let mut generated: Vec<u32> = Vec::new();
+    // same detokenization the server streams with: specials dropped, characters
+    // never cut, think blocks kept apart from the answer
+    let start_in_think = tok
+        .token_id(inferram::template::THINK_O)
+        .is_some_and(|t| ids.last().copied() == Some(t));
+    let mut ans = inferram::template::AnswerStream::new(&tok, start_in_think);
+    let mut finish = "length";
     let mut cur_logits = logits;
     let t0 = std::time::Instant::now();
     loop {
         if generated.len() >= max_tokens {
             break;
         }
-        // greedy path: stop when the argmax is a stop token (sampling can't
-        // reach them - the sampler masks the control range)
-        if temp <= 0.0 {
-            let argmax = cur_logits
-                .iter()
-                .enumerate()
-                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(u32::MAX);
-            if stop_ids.contains(&argmax) {
+        let next = match inferram::sampler::sample_step(
+            &cur_logits,
+            temp,
+            top_k,
+            top_p,
+            &mut rng,
+            &stop_ids,
+        ) {
+            Some(t) => t,
+            // stop token (greedy argmax or sampled) or nothing samplable
+            None => {
+                finish = "stop";
                 break;
             }
-        }
-        let next = match inferram::sampler::sample(&cur_logits, temp, top_k, top_p, &mut rng) {
-            Some(t) => t,
-            None => break, // every candidate masked
         };
-        if stop_ids.contains(&next) {
-            break;
-        }
         generated.push(next);
+        let _ = ans.push(next);
         if generated.len() >= max_tokens {
             break;
         }
@@ -724,35 +716,25 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             }
         }
     }
+    let _ = ans.finish();
     let dt = t0.elapsed().as_secs_f64();
-
-    // decode the completion
-    let g = match GgufFile::open(Path::new(&weights)) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("ERROR: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let tok = match Tokenizer::from_gguf(&g) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("ERROR: tokenizer: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let text = tok.decode(&generated);
+    let text = ans.content().to_string();
+    let reasoning = ans.reasoning().to_string();
 
     if !quiet {
         let s: Vec<String> = generated.iter().map(|id| id.to_string()).collect();
         println!("ids: [{}]", s.join(", "));
     }
+    if !reasoning.is_empty() {
+        println!("reasoning: {}", reasoning);
+    }
     println!("text: {}", text);
     eprintln!(
-        "generated {} tokens in {:.2}s ({:.2} tok/s), vocab {}",
+        "generated {} tokens in {:.2}s ({:.2} tok/s), finished: {}, vocab {}",
         generated.len(),
         dt,
         generated.len() as f64 / dt.max(1e-9),
+        finish,
         vocab
     );
     if std::env::var("INFERRAM_PHASES").ok().as_deref() == Some("1") {

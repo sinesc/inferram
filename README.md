@@ -36,12 +36,27 @@ WEIGHTS=/path/to/trunk.gguf ENGRAM=/path/to/engram.gguf scripts/run.sh
 
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (SSE streaming + JSON),
 `POST /v1/completions`. `GET /` serves the embedded chat UI. Non-standard but accepted request
-fields: `top_k`, `chat_template_kwargs: {enable_thinking, reasoning_effort}`. `tools` returns 501
-(not wired yet). One request generates at a time (single model state machine); one HTTP request
-per connection (`Connection: close`).
+fields: `top_k`, `chat_template_kwargs: {enable_thinking, reasoning_effort}`; `max_tokens` may
+also be sent as `max_completion_tokens`. `tools` returns 501 (not wired yet). One request
+generates at a time (single model state machine); one HTTP request per connection
+(`Connection: close`).
 
-Sampling defaults: greedy (`temperature: 0`), no top-k/p truncation unless requested. Control
-tokens are masked at sampling time; generation stops on im_end (248046) / pad (248044).
+Sampling defaults: greedy (`temperature: 0`), no top-k/p truncation unless requested. Nothing is
+masked inside the sampler: the model stops by sampling its own end-of-turn token, and the
+generation loop turns that into a stop. `finish_reason` is `stop` for a stop token or stop string
+and `length` when `max_tokens` cut the turn.
+
+Response text handling:
+- stop ids come from the artifact (`tokenizer.ggml.eos_token_id` = im_end 248046,
+  `padding_token_id` = 248044) instead of being hardcoded
+- control tokens are never part of the visible text (like llama.cpp's default detokenizer)
+- the model's private reasoning is reported separately as `reasoning_content` (streamed as
+  `delta.reasoning_content`), not inlined into `content`
+- streaming is prefix-stable: a character that BPE splits across two tokens is held until it is
+  whole, so deltas never contain a replacement character and never re-send earlier text
+- `stop` strings never leak into the stream (the last `len(stop)-1` bytes are held back)
+- each request resets the shared session: the client re-sends the whole conversation, so the
+  prompt is replayed from position 0 rather than appended after the previous turn
 
 ## CLI tools
 
@@ -55,6 +70,9 @@ inferram generate --weights T [--engram E] (--prompt P | --tokens IDS | --messag
     [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--quiet]
 inferram serve --weights T [--engram E] [--host H] [--port P] [--ctx N] [--model NAME]
 ```
+
+`generate` prints `ids:` (the sampled stream, stop token excluded), `reasoning:` when the model
+emitted a think block, `text:` (the answer) and a `finished: stop|length` line on stderr.
 
 Context: default `--ctx 16384`; the full model context length is supported (up to
 `context_length` from the artifact, 1M positions). Full-attention layers use **QSA sparse
@@ -103,7 +121,7 @@ Known caveats if you extend the prompt set:
 ## Tests
 
 ```sh
-cargo test                       # 57+ tests; artifact-dependent ones skip when files are absent
+cargo test                       # 90+ tests; artifact-dependent ones skip when files are absent
 cargo test --release             # release: golden parity ~10 s, whole suite < 1 min
 INFERRAM_RUN_FORWARD=1 cargo test --release --test forward_real   # runtime smoke (~3.1 GB RAM)
 INFERRAM_LONG_CTX=1 cargo test --release --test long_ctx          # QSA smoke, 2100 tokens (~5 min)
@@ -122,7 +140,8 @@ Synthetic kernel probes (no model files needed): `cargo test --release --test qs
 - `src/arch.rs`, `src/kernels.rs`, `src/model.rs` - config, f32 primitives,
   weights/session/forward incl. QSA selection (`qsa_score_and_select`)
 - `src/tokenizer.rs`, `src/template.rs`, `src/unicode_tables.rs` - BPE tokenizer + chat template
-- `src/sampler.rs` - SplitMix64 + greedy/top-k/top-p sampling
+  (`StreamEncoder` for prefix-stable streaming text, `AnswerStream` for the reasoning split)
+- `src/sampler.rs` - SplitMix64 + greedy/top-k/top-p sampling, `sample_step` (stop rule)
 - `src/server.rs`, `webui/index.html` - OpenAI-compatible server + chat UI
 - `dev/plans/prototype-plan.md` - the full design document, milestone status, and verified reference facts
 - `dev/plans/cpu-perf-plan.md` - the CPU performance optimization plan (measured baseline, P0-P3)
