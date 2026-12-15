@@ -34,6 +34,19 @@ fn model_loads_and_validates() {
     assert_eq!(a.vocab, 248320);
     assert_eq!(a.ple_layers, vec![1]);
 
+    // QSA config
+    assert_eq!(a.compress_ratios.len(), 40);
+    assert_eq!(a.indexer_n_heads, 4);
+    assert_eq!(a.indexer_dim, 128);
+    assert_eq!(a.indexer_top_k, 2048);
+    for il in 0..40 {
+        assert!(
+            (a.compress_ratios[il] > 0) == !a.recurrent[il],
+            "layer {}",
+            il
+        );
+    }
+
     // session state sizes
     let s = Session::new(a, 2048).expect("session");
     assert_eq!(s.kv.len(), 10); // full-attention layers
@@ -41,7 +54,14 @@ fn model_loads_and_validates() {
     assert_eq!(s.kv[0].k.len(), 2048 * 2 * 256);
     assert_eq!(s.ssm[0].state.len(), 128 * 128 * 32);
     assert_eq!(s.ple_hist.len(), 9 * 8192);
+    // QSA: every full-attention layer carries an indexer key cache
+    assert_eq!(s.indexer.len(), 10);
+    assert_eq!(s.indexer[0].keys.len(), 2048 * 128);
 }
+
+// Indexer tensor existence/shapes are validated inside Model::open (see
+// validate_and_prepare); a missing or misshapen indexer tensor fails the
+// model_loads_and_validates test above.
 
 #[test]
 fn forward_rejects_bad_input() {

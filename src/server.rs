@@ -471,7 +471,7 @@ fn serve_connection(
     }
     if prompt_ids.len() + 1 > cfg.ctx {
         let body = error_body(&format!(
-            "prompt of {} tokens exceeds the context limit ({}); the QSA indexer is not implemented",
+            "prompt of {} tokens exceeds the context limit ({})",
             prompt_ids.len(),
             cfg.ctx
         ));

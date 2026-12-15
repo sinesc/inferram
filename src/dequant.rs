@@ -52,6 +52,134 @@ pub fn bf16_to_fp32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+/// binary32 -> IEEE binary16, round-to-nearest-even (the standard conversion;
+/// same rounding llama.cpp's fp16 KV cache uses). Values beyond the half range
+/// saturate to +/-inf; NaN maps to a quiet NaN.
+pub fn fp32_to_fp16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let man = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        // inf / nan
+        return sign | 0x7C00 | if man != 0 { 0x0200 } else { 0 };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00; // overflow -> inf
+    }
+    if unbiased >= -14 {
+        // normal half: 10-bit mantissa, round-to-nearest-even
+        let mut m = man >> 13;
+        let rem = man & 0x1FFF;
+        if rem > 0x1000 || (rem == 0x1000 && (m & 1) != 0) {
+            m += 1;
+            if m == 0x400 {
+                // mantissa overflow carries into the exponent; do the math in
+                // i32 - `unbiased` can be negative here (e.g. -14 rounding up)
+                // and `as u32` would wrap
+                return sign | (((unbiased + 1 + 15) as u16) << 10);
+            }
+        }
+        return sign | (((unbiased + 15) as u16) << 10) | (m as u16);
+    }
+    // Subnormal half: magnitude < 2^-14, i.e. f32 exponent field exp <= 112.
+    // The value with its implicit 1 is full * 2^(exp-150); a half subnormal
+    // step is 2^-24, so m = full * 2^(exp-126) = full >> (126 - exp).
+    if exp <= 112 {
+        if exp == 0 {
+            return sign; // f32 subnormal: far below half range -> +/-0
+        }
+        let shift = (126 - exp) as u32; // 14..=125
+        let full = man | 0x0080_0000;
+        if shift >= 25 {
+            // magnitude <= ~1.5 * 2^-24: rounds to 0 or one subnormal step
+            let half_bit = if shift == 25 { 1u32 << 24 } else { u32::MAX };
+            // full < 2^24 always; for shift > 25 the value is < 2^-24 * (full/2^24)
+            // and full/2^24 < 2, so only shift == 25 can reach the halfway point
+            let m = if shift == 25 && full >= half_bit {
+                1
+            } else {
+                0
+            };
+            return sign | m;
+        }
+        let mut m = full >> shift;
+        let rem_mask = (1u32 << shift) - 1;
+        let rem = full & rem_mask;
+        let half_bit = 1u32 << (shift - 1);
+        if rem > half_bit || (rem == half_bit && (m & 1) != 0) {
+            m += 1;
+        }
+        return sign | (m as u16 & 0x03FF);
+    }
+    sign // unreachable for finite inputs; kept for exhaustiveness
+}
+
+#[cfg(test)]
+mod fp16_roundtrip_tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_exactly_representable() {
+        for &v in &[
+            0.0f32,
+            1.0,
+            -1.0,
+            0.5,
+            -0.25,
+            3.140625,
+            65504.0,
+            1.0f32 / 16384.0, // 2^-14, exact
+            1024.0,
+            5.9604645e-8,
+            -5.9604645e-8,
+        ] {
+            let h = fp32_to_fp16(v);
+            let back = fp16_to_fp32(h);
+            assert_eq!(back, v, "roundtrip {} -> {:04x} -> {}", v, h, back);
+        }
+    }
+
+    #[test]
+    fn nearest_for_inbetween() {
+        // 1e-5 is not representable: 1e-5 * 2^24 = 167.8 -> m = 168 = 0xA8
+        let h = fp32_to_fp16(1.0e-5f32);
+        assert_eq!(h, 0x00A8);
+        assert!((fp16_to_fp32(h) - 1e-5).abs() < 1e-7);
+        // 0.1 = 1.6 * 2^-4: m = round(0.6*1024) = 614 -> 0x2E66
+        let h = fp32_to_fp16(0.1f32);
+        assert_eq!(h, 0x2E66);
+        assert!((fp16_to_fp32(h) - 0.1).abs() < 1e-4);
+        // -2.5e-4: nearest is m=25 (error 1.0e-7 vs m=24's 1.4e-7)
+        let h = fp32_to_fp16(-2.5e-4f32);
+        assert_eq!(h, 0x8C19);
+    }
+
+    #[test]
+    fn special_values() {
+        assert_eq!(fp32_to_fp16(f32::INFINITY), 0x7C00);
+        assert_eq!(fp32_to_fp16(f32::NEG_INFINITY), 0xFC00);
+        assert_eq!(fp32_to_fp16(70000.0), 0x7C00); // saturates
+        assert_eq!(fp16_to_fp32(fp32_to_fp16(-0.0)), -0.0f32);
+        // smallest subnormal
+        assert_eq!(fp32_to_fp16(5.9604645e-8), 0x0001);
+        assert_eq!(fp16_to_fp32(0x0001), 5.9604645e-8f32); // smallest subnormal
+        assert_eq!(fp16_to_fp32(0x0400), 1.0f32 / 16384.0); // smallest normal 2^-14
+    }
+
+    #[test]
+    fn round_to_nearest_even() {
+        // exactly between two halves: ties to even mantissa
+        let h = fp32_to_fp16(1.0 + 1.0 / 2048.0); // between 1.0 (m=0) and next (m=1)
+        assert_eq!(h, 0x3C00, "tie should round to even mantissa");
+        let h2 = fp32_to_fp16(1.0 + 3.0 * 1.0 / 2048.0); // 1.5 ulp: tie -> even m=2
+        assert_eq!(h2, 0x3C02);
+        let h3 = fp32_to_fp16(1.0 + 1.0 * 1.0 / 2048.0); // 0.5 ulp: tie -> even m=0
+        assert_eq!(h3, 0x3C00);
+    }
+}
+
 /// The 6-bit scale d and 6-bit minimum m of sub-block j (0..7) of a Q4_K / Q5_K block.
 pub(crate) fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
@@ -536,5 +664,26 @@ mod tests {
         assert_eq!(out[0], 7.0);
         assert_eq!(out[32], -3.0);
         assert!(dequant_tensor(8, &b[..67], &mut out).is_err()); // truncated
+    }
+}
+
+#[cfg(test)]
+mod fp16_fuzz {
+    use super::*;
+    #[test]
+    fn no_panics_over_f32_range() {
+        // sweep exponent/mantissa space including rounding-carry edges
+        let mut state = 0x243F6A88u32;
+        for _ in 0..2_000_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = f32::from_bits(state);
+            let h = fp32_to_fp16(v);
+            let _ = fp16_to_fp32(h);
+        }
+        // explicit carry edges: just below powers of two with max mantissas
+        for exp in 113..=142u32 {
+            let bits = (exp << 23) | 0x007F_FFFF;
+            let _ = fp32_to_fp16(f32::from_bits(bits));
+        }
     }
 }

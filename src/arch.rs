@@ -69,6 +69,17 @@ pub struct Arch {
     pub ple_offsets: Vec<u32>,
     pub ple_vocab_sizes: Vec<u32>,
 
+    // ---- QSA / lightning indexer ------------------------------------------------
+    /// per-layer QSA compress ratio (0 = dense/GDN layer, >0 = QSA with blocks
+    /// of that many positions); trunk-layer length
+    pub compress_ratios: Vec<usize>,
+    /// indexer query heads (q_proj outputs head_count * key_length)
+    pub indexer_n_heads: usize,
+    /// indexer key/query dim
+    pub indexer_dim: usize,
+    /// indexer selection budget (cells); selection width is top_k + ratio - 1
+    pub indexer_top_k: usize,
+
     // ---- derived -----------------------------------------------------------------
     /// n_embd * hc_count (the wide residual width)
     pub hc_dim: usize,
@@ -278,6 +289,61 @@ impl Arch {
             }
         };
 
+        // QSA / lightning indexer (optional key group; this artifact has it on
+        // every full-attention layer with compress ratio 4)
+        let compress_ratios: Vec<usize> =
+            match g.meta().arr_int("qwen4exp.attention.compress_ratios") {
+                None => vec![0; n_layer],
+                Some(r) => {
+                    // the artifact lists one entry per BLOCK (including MTP), like
+                    // recurrent_layers; trunk entries are the prefix
+                    if r.len() != block_count && r.len() != n_layer {
+                        return Err(ArchError(format!(
+                            "compress_ratios has {} entries, expected {} or {}",
+                            r.len(),
+                            block_count,
+                            n_layer
+                        )));
+                    }
+                    let v: Vec<usize> = r[..n_layer].iter().map(|&x| x.max(0) as usize).collect();
+                    // validate against the recurrence flags: GDN layers must be 0,
+                    // full-attention layers must be > 0 (this artifact family)
+                    for (il, &ratio) in v.iter().enumerate() {
+                        if arch_recurrent(&recurrent, il) && ratio != 0 {
+                            return Err(ArchError(format!(
+                                "compress_ratios[{}] = {} but layer {} is recurrent",
+                                il, ratio, il
+                            )));
+                        }
+                        if !arch_recurrent(&recurrent, il) && ratio == 0 {
+                            return Err(ArchError(format!(
+                                "compress_ratios[{}] = 0 but layer {} is full attention",
+                                il, il
+                            )));
+                        }
+                    }
+                    v
+                }
+            };
+        let indexer_n_heads = g
+            .meta()
+            .get_int("qwen4exp.attention.indexer.head_count")
+            .unwrap_or(0) as usize;
+        let indexer_dim = g
+            .meta()
+            .get_int("qwen4exp.attention.indexer.key_length")
+            .unwrap_or(0) as usize;
+        let indexer_top_k = g
+            .meta()
+            .get_int("qwen4exp.attention.indexer.top_k")
+            .unwrap_or(0) as usize;
+        let has_qsa = compress_ratios.iter().any(|&r| r > 0);
+        if has_qsa && (indexer_n_heads == 0 || indexer_dim == 0 || indexer_top_k == 0) {
+            return Err(ArchError(
+                "compress_ratios set but indexer.head_count/key_length/top_k missing".into(),
+            ));
+        }
+
         let context_length = g.meta().get_u64("qwen4exp.context_length").unwrap_or(0) as usize;
 
         let hc_dim = hc_count * n_embd;
@@ -327,6 +393,10 @@ impl Arch {
             ple_multipliers,
             ple_offsets,
             ple_vocab_sizes,
+            compress_ratios,
+            indexer_n_heads,
+            indexer_dim,
+            indexer_top_k,
             hc_dim,
             ple_n_heads,
             ple_embd: ple_n_heads * ple_embd_per_layer,
@@ -335,6 +405,11 @@ impl Arch {
             gqa_group: n_head / n_head_kv,
         })
     }
+}
+
+/// helper: recurrent flag with bounds safety (recurrent covers trunk layers)
+fn arch_recurrent(recurrent: &[bool], il: usize) -> bool {
+    recurrent.get(il).copied().unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -385,6 +460,18 @@ mod tests {
         let full: Vec<usize> = (0..a.n_layer).filter(|&i| !a.recurrent[i]).collect();
         assert_eq!(full, (3..40).step_by(4).collect::<Vec<_>>());
         assert_eq!(full.len(), 10);
+        // QSA: ratio 4 on every full-attention layer, 0 on GDN layers
+        assert_eq!(a.compress_ratios.len(), 40);
+        for il in 0..40 {
+            if a.recurrent[il] {
+                assert_eq!(a.compress_ratios[il], 0, "layer {}", il);
+            } else {
+                assert_eq!(a.compress_ratios[il], 4, "layer {}", il);
+            }
+        }
+        assert_eq!(a.indexer_n_heads, 4);
+        assert_eq!(a.indexer_dim, 128);
+        assert_eq!(a.indexer_top_k, 2048);
         // PLE on layer 1
         assert_eq!(a.ple_layers, vec![1]);
         assert_eq!(a.ple_ngram, 3);

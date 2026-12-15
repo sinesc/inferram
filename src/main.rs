@@ -228,7 +228,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut engram: Option<String> = None;
     let mut tokens_arg: Option<String> = None;
     let mut prompt: Option<String> = None;
-    let mut ctx: usize = 2048;
+    let mut ctx: usize = 16384;
     let mut topk: usize = 10;
 
     let mut i = 0;
@@ -394,7 +394,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut top_k: usize = 0;
     let mut top_p: f32 = 1.0;
     let mut seed: u64 = 0;
-    let mut ctx: usize = 2048;
+    let mut ctx: usize = 16384;
     let mut quiet = false;
 
     let mut i = 0;
@@ -745,7 +745,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut engram: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
-    let mut ctx: usize = 2048;
+    let mut ctx: usize = 16384;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
 
     let mut i = 0;
