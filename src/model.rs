@@ -198,6 +198,59 @@ pub fn phase_report() -> String {
     out
 }
 
+// ---- attention sub-phase instrumentation (INFERRAM_ATTN_PHASES=1) ----------------
+
+/// Sub-phase buckets inside `attn_step_batch` (the batched prefill attention
+/// path, called for the full-attn layers only). Enable with
+/// INFERRAM_ATTN_PHASES=1; dump with `attn_phase_report()`. Purely
+/// observational (Instant + relaxed atomics) - does not affect results.
+pub const ATTN_PHASE_NAMES: [&str; 6] = [
+    "attn_proj_in",  // q/k/v/indexer-k/indexer-q projections (WALL)
+    "attn_phase_a",  // sequential store/norm+rope/KV-append (WALL)
+    "attn_select",   // QSA select (CPU-time, summed over pool threads)
+    "attn_attend",   // attend (CPU-time, summed over pool threads)
+    "attn_proj_out", // output projection (WALL)
+    "attn_phase_b",  // phase-B WALL time (parallel over positions)
+];
+
+static ATTN_PHASE_NS: [std::sync::atomic::AtomicU64; 6] = const {
+    [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ]
+};
+
+static ATTN_PHASES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn attn_phases_on() -> bool {
+    *ATTN_PHASES_ON.get_or_init(|| {
+        std::env::var("INFERRAM_ATTN_PHASES").ok().as_deref() == Some("1")
+    })
+}
+
+/// Accumulate elapsed nanos into attention sub-phase bucket `P` (callers time
+/// with `Instant::now()` and gate on `attn_phases_on()`).
+#[inline]
+fn attn_phase_add<const P: usize>(ns: u64) {
+    if attn_phases_on() {
+        ATTN_PHASE_NS[P].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Cumulative per-attention-sub-phase time report.
+pub fn attn_phase_report() -> String {
+    let mut out = String::new();
+    for (i, name) in ATTN_PHASE_NAMES.iter().enumerate() {
+        let ns = ATTN_PHASE_NS[i].load(std::sync::atomic::Ordering::Relaxed);
+        out.push_str(&format!("{:<14} {:8.1} ms\n", name, ns as f64 / 1e6));
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct ModelError(pub String);
 
@@ -2029,6 +2082,7 @@ impl Model {
         let nh = a.n_head;
         let nkv = a.n_head_kv;
 
+        let t_proj_in = std::time::Instant::now();
         let wq = self.tensor(&format!("{}attn_q.weight", bname))?;
         let mut qg_all = vec![0.0f32; b * 2 * hd * nh];
         kernels::matmul_q(
@@ -2089,6 +2143,7 @@ impl Model {
             a.indexer_n_heads * a.indexer_dim,
         )
         .map_err(|e| ModelError(e.to_string()))?;
+        attn_phase_add::<0>(t_proj_in.elapsed().as_nanos() as u64);
 
         let wq_len = 2 * hd * nh;
         let kv_len = hd * nkv;
@@ -2109,6 +2164,7 @@ impl Model {
         let eps = a.rms_eps;
         let ts = self.theta_scale;
         let n_rot = a.rope_dim_count;
+        let t_phase_a = std::time::Instant::now();
         let mut sc_a = AttnPosScratch::new(hd, nkv, nh, stride.max(1));
         for t in 0..b {
             let pos = pos0 + t;
@@ -2140,6 +2196,7 @@ impl Model {
                 }
             }
         }
+        attn_phase_add::<1>(t_phase_a.elapsed().as_nanos() as u64);
 
         // ---- phase B: QSA selection + attention, parallel over positions.
         // Selection is a pure causal function (position t reads only blocks
@@ -2155,6 +2212,7 @@ impl Model {
         let pc_ref = &pc;
         let qg_ref = &qg_all;
         let idxq_ref = &idx_q_all;
+        let t_phase_b = std::time::Instant::now();
         crate::pool::parallel_for(b, 4, &|start, end| {
             let err = &failed;
             let mut sc = AttnPosScratch::new(hd, nkv, nh, stride.max(1));
@@ -2165,6 +2223,7 @@ impl Model {
                 let pos = pos0 + t;
                 let n_cached = pos + 1;
                 let width = n_cached.min(a.indexer_top_k + ratio.saturating_sub(1));
+                let t_sel = std::time::Instant::now();
                 sc.selected.clear();
                 if n_cached <= width {
                     // selection covers every causal cell: identical to dense
@@ -2185,12 +2244,14 @@ impl Model {
                         }
                     }
                 }
+                attn_phase_add::<2>(t_sel.elapsed().as_nanos() as u64);
                 // take: the helper needs &mut sc AND the selection slice
                 let selected = std::mem::take(&mut sc.selected);
                 let row = unsafe {
                     let base = (*pc_ref.0.get()).add(t * og_len);
                     std::slice::from_raw_parts_mut(base, og_len)
                 };
+                let t_att = std::time::Instant::now();
                 if self
                     .attn_attend_cells(
                         sess_ref,
@@ -2204,12 +2265,15 @@ impl Model {
                 {
                     err.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                attn_phase_add::<3>(t_att.elapsed().as_nanos() as u64);
             }
         });
+        attn_phase_add::<5>(t_phase_b.elapsed().as_nanos() as u64);
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ModelError("attention position failed".into()));
         }
 
+        let t_proj_out = std::time::Instant::now();
         let wo = self.tensor(&format!("{}attn_output.weight", bname))?;
         kernels::matmul_q(
             wo.info.dtype,
@@ -2221,6 +2285,7 @@ impl Model {
             a.n_embd,
         )
         .map_err(|e| ModelError(e.to_string()))?;
+        attn_phase_add::<4>(t_proj_out.elapsed().as_nanos() as u64);
         Ok(())
     }
 
