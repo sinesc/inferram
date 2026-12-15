@@ -581,6 +581,77 @@ fn elem_col_rows(dtype: u32, col: &[u8], x: &[f32], b: usize, n_in: usize, acc: 
     }
 }
 
+// ---- f32 x f32 matmuls (WY-form chunked GDN; see dev/plans/gdn-wy-chunk-plan.md) ----
+
+/// Row-major f32 matmul with optional transposes: C[m,n] = op(A)[m,k] * op(B)[k,n]
+/// (`op(X) = X` when the flag is false, `X^T` when true; `a` is [m,k] or [k,m],
+/// `b` is [k,n] or [n,k], `c` is [m,n]).
+///
+/// Two strategies, both correct-first (bench before optimizing); `c` is
+/// fully written in both:
+/// - `tb = true` (and `ta = false`): every C[i,j] is a contiguous-row dot
+///   product -> `simd::dot` (8-wide accumulators; deterministic).
+/// - `tb = false`: rank-1 accumulation, k outer: C[i,:] = op(A)[i,0]*B[0,:]
+///   then += for kk > 0 (contiguous in both b and c; auto-vectorizes). The
+///   kk==0 assign (not accumulate) matters: callers may reuse the c buffer
+///   across calls (the WY scan temps are reused per sub-chunk).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_f32(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    ta: bool,
+    tb: bool,
+) {
+    assert!(c.len() >= m * n);
+    if tb {
+        assert!(!ta, "matmul_f32: ta with tb not supported");
+        for i in 0..m {
+            for j in 0..n {
+                c[i * n + j] = crate::simd::dot(&a[i * k..i * k + k], &b[j * k..j * k + k]);
+            }
+        }
+    } else {
+        for kk in 0..k {
+            for i in 0..m {
+                let av = if ta { a[kk * m + i] } else { a[i * k + kk] };
+                let crow = &mut c[i * n..i * n + n];
+                let brow = &b[kk * n..kk * n + n];
+                if kk == 0 {
+                    for j in 0..n {
+                        crow[j] = av * brow[j];
+                    }
+                } else {
+                    for j in 0..n {
+                        crow[j] += av * brow[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// In-place inverse of the unit lower triangular matrix I + A: writes T = (I+A)^-1
+/// into `a` (a is [c,c] row-major, strictly lower part holding A). Column-wise
+/// forward substitution; each T[i,j] is computed from untouched A entries and
+/// already-written T[l,j] (l < i) before a[i,j] is overwritten.
+pub fn tri_inv_unit_lower(a: &mut [f32], c: usize) {
+    for j in 0..c {
+        a[j * c + j] = 1.0;
+        for i in (j + 1)..c {
+            // T[i,j] = -( A[i,j]*T[j,j] + sum_{l=j+1..i-1} A[i,l]*T[l,j] )
+            let mut s = a[i * c + j]; // A[i,j] * 1 (original value, read before write)
+            for l in (j + 1)..i {
+                s += a[i * c + l] * a[l * c + j];
+            }
+            a[i * c + j] = -s;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,6 +865,105 @@ mod tests {
         dequant_row(8, &w, 0, &mut out).expect("row");
         for (i, &v) in out.iter().enumerate() {
             assert_eq!(v, i as f32);
+        }
+    }
+
+    fn ref_matmul(
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+        ta: bool,
+        tb: bool,
+    ) -> Vec<f32> {
+        let mut c = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for kk in 0..k {
+                    let av = if ta { a[kk * m + i] } else { a[i * k + kk] };
+                    let bv = if tb { b[j * k + kk] } else { b[kk * n + j] };
+                    s += av * bv;
+                }
+                c[i * n + j] = s;
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn matmul_f32_all_transpose_combos() {
+        // small odd shapes, deterministic pseudo-random inputs
+        let mut seed = 0x1234u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f32 / 8388608.0) - 1.0
+        };
+        for &(m, n, k) in &[(3usize, 5, 7), (5, 3, 9), (8, 8, 8), (1, 4, 13), (4, 1, 6)] {
+            let a: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
+            let b: Vec<f32> = (0..k * n).map(|_| rnd()).collect();
+            for &ta in &[false, true] {
+                for &tb in &[false, true] {
+                    if ta && tb {
+                        continue; // not supported
+                    }
+                    let mut c = vec![0.0f32; m * n];
+                    matmul_f32(&a, &b, &mut c, m, n, k, ta, tb);
+                    let want = ref_matmul(&a, &b, m, n, k, ta, tb);
+                    for i in 0..m * n {
+                        let rel = (c[i] - want[i]).abs() / want[i].abs().max(1e-6);
+                        assert!(
+                            rel < 1e-4,
+                            "m{m} n{n} k{k} ta{ta} tb{tb} [{i}]: {} vs {}",
+                            c[i],
+                            want[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tri_inv_unit_lower_matches_bruteforce() {
+        // (I+A)^-1 * (I+A) = I, checked by matmul against identity
+        for &c in &[1usize, 2, 3, 5, 8] {
+            let mut a = vec![0.0f32; c * c];
+            for i in 1..c {
+                for j in 0..i {
+                    a[i * c + j] = ((i * 7 + j * 13) as f32 / 100.0) - 0.5; // strictly lower
+                }
+            }
+            let mut t = a.clone();
+            tri_inv_unit_lower(&mut t, c);
+            // unit diagonal
+            for i in 0..c {
+                assert_eq!(t[i * c + i], 1.0);
+            }
+            // strictly upper part zero
+            for i in 0..c {
+                for j in (i + 1)..c {
+                    assert_eq!(t[i * c + j], 0.0);
+                }
+            }
+            // (I+A) * T = I  (I+A is unit lower; a holds it after adding the diag)
+            let mut ia = a.clone();
+            for i in 0..c {
+                ia[i * c + i] = 1.0;
+            }
+            let mut prod = vec![0.0f32; c * c];
+            matmul_f32(&ia, &t, &mut prod, c, c, c, false, false);
+            for i in 0..c {
+                for j in 0..c {
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (prod[i * c + j] - want).abs() < 1e-5,
+                        "[{i},{j}]: {}",
+                        prod[i * c + j]
+                    );
+                }
+            }
         }
     }
 }

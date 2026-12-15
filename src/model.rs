@@ -1496,132 +1496,144 @@ impl Model {
         assert!(st <= 128);
 
         let mut o_all = vec![0.0f32; b * a.ssm_inner];
-        // per-token scratch (fully overwritten each iteration)
-        let mut conv_out = vec![0.0f32; ch];
-        let mut qn = vec![0.0f32; q_dim];
-        let mut kn = vec![0.0f32; q_dim];
-        let mut vv = vec![0.0f32; v_dim];
-        let mut beta = vec![0.0f32; vh];
-        let mut g = vec![0.0f32; vh];
 
-        let sl = &mut sess.ssm[slot];
-        let hist_elems = (kern - 1) * ch;
-        for t in 0..b {
-            // beta / alpha / decay
-            let beta_raw = &ba_out[t * ba_cols..t * ba_cols + vh];
-            let alpha_raw = &ba_out[t * ba_cols + vh..(t + 1) * ba_cols];
-            for h in 0..vh {
-                beta[h] = kernels::sigmoid(beta_raw[h]);
-                g[h] = kernels::softplus(alpha_raw[h] + dt_bias[h]) * ssm_a[h];
-            }
+        // WY-form chunked path for large chunks (plan: dev/plans/gdn-wy-chunk-plan.md).
+        // Not bit-identical to the per-token path (different FP summation order);
+        // gated by the frozen goldens. INFERRAM_GDN_WY=0 disables it.
+        const WY_MIN: usize = 64;
+        let wy_on = std::env::var("INFERRAM_GDN_WY")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        if b >= WY_MIN && wy_on {
+            self.ssm_step_batch_wy(sess, slot, il, &qkv_all, &z_all, &ba_out, &mut o_all, b)?;
+        } else {
+            // per-token scratch (fully overwritten each iteration)
+            let mut conv_out = vec![0.0f32; ch];
+            let mut qn = vec![0.0f32; q_dim];
+            let mut kn = vec![0.0f32; q_dim];
+            let mut vv = vec![0.0f32; v_dim];
+            let mut beta = vec![0.0f32; vh];
+            let mut g = vec![0.0f32; vh];
 
-            // causal depthwise conv over [hist(3) | qkv], then silu
-            let qkv = &qkv_all[t * ch..(t + 1) * ch];
-            for c in 0..ch {
-                let mut acc = 0.0f32;
-                for k in 0..kern {
-                    let v = if k + 1 < kern {
-                        sl.conv[k * ch + c]
-                    } else {
-                        qkv[c]
-                    };
-                    acc += w[k * ch + c] * v;
+            let sl = &mut sess.ssm[slot];
+            let hist_elems = (kern - 1) * ch;
+            for t in 0..b {
+                // beta / alpha / decay
+                let beta_raw = &ba_out[t * ba_cols..t * ba_cols + vh];
+                let alpha_raw = &ba_out[t * ba_cols + vh..(t + 1) * ba_cols];
+                for h in 0..vh {
+                    beta[h] = kernels::sigmoid(beta_raw[h]);
+                    g[h] = kernels::softplus(alpha_raw[h] + dt_bias[h]) * ssm_a[h];
                 }
-                conv_out[c] = kernels::silu(acc);
-            }
-            // shift history, append current
-            sl.conv.copy_within(ch..hist_elems, 0);
-            sl.conv[hist_elems - ch..hist_elems].copy_from_slice(qkv);
 
-            // split q | k | v
-            for h in 0..kh {
-                kernels::gdn_l2_norm(
-                    &conv_out[h * st..(h + 1) * st],
-                    eps,
-                    &mut qn[h * st..(h + 1) * st],
-                );
-                kernels::gdn_l2_norm(
-                    &conv_out[q_dim + h * st..q_dim + (h + 1) * st],
-                    eps,
-                    &mut kn[h * st..(h + 1) * st],
-                );
-            }
-            vv.copy_from_slice(&conv_out[q_dim + q_dim..q_dim + q_dim + v_dim]);
+                // causal depthwise conv over [hist(3) | qkv], then silu
+                let qkv = &qkv_all[t * ch..(t + 1) * ch];
+                for c in 0..ch {
+                    let mut acc = 0.0f32;
+                    for k in 0..kern {
+                        let v = if k + 1 < kern {
+                            sl.conv[k * ch + c]
+                        } else {
+                            qkv[c]
+                        };
+                        acc += w[k * ch + c] * v;
+                    }
+                    conv_out[c] = kernels::silu(acc);
+                }
+                // shift history, append current
+                sl.conv.copy_within(ch..hist_elems, 0);
+                sl.conv[hist_elems - ch..hist_elems].copy_from_slice(qkv);
 
-            // The recurrence runs per value head; heads touch disjoint state
-            // and output slices, so it parallelises cleanly (chunk = 1 head).
-            // SAFETY: parallel_for hands out disjoint head ranges and blocks
-            // until every callback returned; the per-head scratch `d` stays
-            // inside each closure invocation.
-            struct ParGdn<'x> {
-                state: std::cell::UnsafeCell<&'x mut [f32]>,
-                out: std::cell::UnsafeCell<&'x mut [f32]>,
-            }
-            unsafe impl Sync for ParGdn<'_> {}
-            let o_t = &mut o_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
-            let par_g = ParGdn {
-                state: std::cell::UnsafeCell::new(&mut sl.state[..]),
-                out: std::cell::UnsafeCell::new(&mut o_t[..]),
-            };
-            let pg = &par_g; // force whole-struct capture (edition-2021)
-            crate::pool::parallel_for(vh, 1, &|start, end| {
-                for h in start..end {
-                    let qh = &qn[(h % kh) * st..(h % kh + 1) * st];
-                    let kv_ = &kn[(h % kh) * st..(h % kh + 1) * st];
-                    let vh_ = &vv[h * st..(h + 1) * st];
-                    // SAFETY: head h owns state/out indices
-                    // [h*st*st, (h+1)*st*st) and [h*st, (h+1)*st); ranges are
-                    // disjoint across heads.
-                    let s_all: &mut [f32] = unsafe { &mut *(pg.state.get()) };
-                    let s_slice = &mut s_all[h * st * st..(h + 1) * st * st];
+                // split q | k | v
+                for h in 0..kh {
+                    kernels::gdn_l2_norm(
+                        &conv_out[h * st..(h + 1) * st],
+                        eps,
+                        &mut qn[h * st..(h + 1) * st],
+                    );
+                    kernels::gdn_l2_norm(
+                        &conv_out[q_dim + h * st..q_dim + (h + 1) * st],
+                        eps,
+                        &mut kn[h * st..(h + 1) * st],
+                    );
+                }
+                vv.copy_from_slice(&conv_out[q_dim + q_dim..q_dim + q_dim + v_dim]);
 
-                    // decay
-                    let decay = g[h].exp();
-                    for v in s_slice.iter_mut() {
-                        *v *= decay;
-                    }
-                    // sk_j = sum_i S[i,j] * k_i ; d_j = (v_j - sk_j) * beta_h
-                    let mut d = [0.0f32; 128];
-                    for j in 0..st {
-                        let row = &s_slice[j * st..(j + 1) * st];
-                        let mut sk = 0.0f32;
-                        for i in 0..st {
-                            sk += row[i] * kv_[i];
+                // The recurrence runs per value head; heads touch disjoint state
+                // and output slices, so it parallelises cleanly (chunk = 1 head).
+                // SAFETY: parallel_for hands out disjoint head ranges and blocks
+                // until every callback returned; the per-head scratch `d` stays
+                // inside each closure invocation.
+                struct ParGdn<'x> {
+                    state: std::cell::UnsafeCell<&'x mut [f32]>,
+                    out: std::cell::UnsafeCell<&'x mut [f32]>,
+                }
+                unsafe impl Sync for ParGdn<'_> {}
+                let o_t = &mut o_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
+                let par_g = ParGdn {
+                    state: std::cell::UnsafeCell::new(&mut sl.state[..]),
+                    out: std::cell::UnsafeCell::new(&mut o_t[..]),
+                };
+                let pg = &par_g; // force whole-struct capture (edition-2021)
+                crate::pool::parallel_for(vh, 1, &|start, end| {
+                    for h in start..end {
+                        let qh = &qn[(h % kh) * st..(h % kh + 1) * st];
+                        let kv_ = &kn[(h % kh) * st..(h % kh + 1) * st];
+                        let vh_ = &vv[h * st..(h + 1) * st];
+                        // SAFETY: head h owns state/out indices
+                        // [h*st*st, (h+1)*st*st) and [h*st, (h+1)*st); ranges are
+                        // disjoint across heads.
+                        let s_all: &mut [f32] = unsafe { &mut *(pg.state.get()) };
+                        let s_slice = &mut s_all[h * st * st..(h + 1) * st * st];
+
+                        // decay
+                        let decay = g[h].exp();
+                        for v in s_slice.iter_mut() {
+                            *v *= decay;
                         }
-                        d[j] = (vh_[j] - sk) * beta[h];
-                    }
-                    // rank-1 update: S[i,j] += k_i * d_j
-                    for j in 0..st {
-                        let row = &mut s_slice[j * st..(j + 1) * st];
-                        for i in 0..st {
-                            row[i] += kv_[i] * d[j];
+                        // sk_j = sum_i S[i,j] * k_i ; d_j = (v_j - sk_j) * beta_h
+                        let mut d = [0.0f32; 128];
+                        for j in 0..st {
+                            let row = &s_slice[j * st..(j + 1) * st];
+                            let mut sk = 0.0f32;
+                            for i in 0..st {
+                                sk += row[i] * kv_[i];
+                            }
+                            d[j] = (vh_[j] - sk) * beta[h];
+                        }
+                        // rank-1 update: S[i,j] += k_i * d_j
+                        for j in 0..st {
+                            let row = &mut s_slice[j * st..(j + 1) * st];
+                            for i in 0..st {
+                                row[i] += kv_[i] * d[j];
+                            }
+                        }
+                        // o_j = sum_i S[i,j] * q_i (q pre-scaled by 1/sqrt(state))
+                        let o_all_: &mut [f32] = unsafe { &mut *(pg.out.get()) };
+                        let o_row = &mut o_all_[h * st..(h + 1) * st];
+                        for j in 0..st {
+                            let row = &s_slice[j * st..(j + 1) * st];
+                            let mut o_j = 0.0f32;
+                            for i in 0..st {
+                                o_j += row[i] * qh[i];
+                            }
+                            o_row[j] = o_j * qscale;
                         }
                     }
-                    // o_j = sum_i S[i,j] * q_i (q pre-scaled by 1/sqrt(state))
-                    let o_all_: &mut [f32] = unsafe { &mut *(pg.out.get()) };
-                    let o_row = &mut o_all_[h * st..(h + 1) * st];
-                    for j in 0..st {
-                        let row = &s_slice[j * st..(j + 1) * st];
-                        let mut o_j = 0.0f32;
-                        for i in 0..st {
-                            o_j += row[i] * qh[i];
-                        }
-                        o_row[j] = o_j * qscale;
+                });
+
+                // gated rms norm: rms over the state dim per head, * ssm_norm * sigmoid(z)
+                let z = &z_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
+                let o = &mut o_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
+                for h in 0..vh {
+                    let s = rms_scale(&o[h * st..(h + 1) * st], eps);
+                    for dd in 0..st {
+                        o[h * st + dd] =
+                            o[h * st + dd] * s * ssm_norm[dd] * kernels::sigmoid(z[h * st + dd]);
                     }
                 }
-            });
-
-            // gated rms norm: rms over the state dim per head, * ssm_norm * sigmoid(z)
-            let z = &z_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
-            let o = &mut o_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
-            for h in 0..vh {
-                let s = rms_scale(&o[h * st..(h + 1) * st], eps);
-                for dd in 0..st {
-                    o[h * st + dd] =
-                        o[h * st + dd] * s * ssm_norm[dd] * kernels::sigmoid(z[h * st + dd]);
-                }
             }
-        }
+        } // end per-token fallback
 
         // batched output projection
         let so = self.tensor(&format!("{}ssm_out.weight", bname))?;
@@ -1635,6 +1647,276 @@ impl Model {
             a.n_embd,
         )
         .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// WY-form chunked GDN path for large chunks (plan: dev/plans/gdn-wy-chunk-plan.md).
+    /// Batched front-end (beta/gate, conv+silu, L2 norm), WY prep+scan over full
+    /// 32-token sub-chunks, per-token recurrence for the remainder, batched gated
+    /// RMS norm. `o_all` receives raw outputs and is gated in place here.
+    #[allow(clippy::too_many_arguments)]
+    fn ssm_step_batch_wy(
+        &self,
+        sess: &mut Session,
+        slot: usize,
+        il: usize,
+        qkv_all: &[f32],
+        z_all: &[f32],
+        ba_out: &[f32],
+        o_all: &mut [f32],
+        b: usize,
+    ) -> R<()> {
+        let a = &self.arch;
+        let st = a.ssm_state;
+        let kh = a.ssm_k_heads;
+        let vh = a.ssm_v_heads;
+        let q_dim = st * kh;
+        let ch = a.ssm_conv_channels;
+        let ba_cols = 2 * vh;
+        let kern = a.ssm_conv_kernel;
+        let w = &self.ssm_conv_w[slot];
+        let bname = format!("blk.{il}.");
+        let ssm_a = self.ef32(&format!("{bname}ssm_a"))?;
+        let dt_bias = self.ef32(&format!("{bname}ssm_dt.bias"))?;
+        let ssm_norm = self.ef32(&format!("{bname}ssm_norm.weight"))?;
+        let eps = a.rms_eps;
+        let qscale = 1.0 / (st as f32).sqrt();
+        const WY_C: usize = 32;
+
+        // 1. batched beta/alpha/gate
+        let mut beta_all = vec![0.0f32; b * vh];
+        let mut g_all = vec![0.0f32; b * vh];
+        for t in 0..b {
+            for h in 0..vh {
+                beta_all[t * vh + h] = kernels::sigmoid(ba_out[t * ba_cols + h]);
+                g_all[t * vh + h] =
+                    kernels::softplus(ba_out[t * ba_cols + vh + h] + dt_bias[h]) * ssm_a[h];
+            }
+        }
+
+        // 2. batched causal conv + silu over [hist | qkv]
+        let mut conv_out_all = vec![0.0f32; b * ch];
+        let hist_elems = (kern - 1) * ch;
+        {
+            // SAFETY (ParGdn pattern): disjoint token ranges; hist/qkv/w read-only.
+            struct ParConv<'x> {
+                hist: std::cell::UnsafeCell<&'x [f32]>,
+                qkv: std::cell::UnsafeCell<&'x [f32]>,
+                w: std::cell::UnsafeCell<&'x [f32]>,
+                out: std::cell::UnsafeCell<&'x mut [f32]>,
+                kern: usize,
+                ch: usize,
+            }
+            unsafe impl Sync for ParConv<'_> {}
+            let pc = ParConv {
+                hist: std::cell::UnsafeCell::new(&sess.ssm[slot].conv[..hist_elems]),
+                qkv: std::cell::UnsafeCell::new(qkv_all),
+                w: std::cell::UnsafeCell::new(w),
+                out: std::cell::UnsafeCell::new(&mut conv_out_all[..]),
+                kern,
+                ch,
+            };
+            let pc = &pc;
+            crate::pool::parallel_for(b, 1, &|start, end| {
+                let hist = unsafe { &*pc.hist.get() };
+                let qkv = unsafe { &*pc.qkv.get() };
+                let w = unsafe { &*pc.w.get() };
+                let out = unsafe { &mut *pc.out.get() };
+                for t in start..end {
+                    for c in 0..ch {
+                        let mut acc = 0.0f32;
+                        for k in 0..pc.kern {
+                            let row = t + k;
+                            let v = if row < pc.kern - 1 {
+                                hist[row * pc.ch + c]
+                            } else {
+                                qkv[(row - (pc.kern - 1)) * pc.ch + c]
+                            };
+                            acc += w[k * pc.ch + c] * v;
+                        }
+                        out[t * pc.ch + c] = kernels::silu(acc);
+                    }
+                }
+            });
+        }
+        // history := last (kern-1) qkv rows (b >= 64 > kern-1 = 3)
+        sess.ssm[slot]
+            .conv
+            .copy_from_slice(&qkv_all[(b - (kern - 1)) * ch..b * ch]);
+
+        // 3. batched L2 norm of q/k rows
+        let mut qn_all = vec![0.0f32; b * q_dim];
+        let mut kn_all = vec![0.0f32; b * q_dim];
+        {
+            // SAFETY (ParGdn pattern): disjoint token ranges.
+            struct ParNorm<'x> {
+                conv: std::cell::UnsafeCell<&'x [f32]>,
+                qn: std::cell::UnsafeCell<&'x mut [f32]>,
+                kn: std::cell::UnsafeCell<&'x mut [f32]>,
+                kh: usize,
+                st: usize,
+                q_dim: usize,
+                ch: usize,
+                eps: f32,
+            }
+            unsafe impl Sync for ParNorm<'_> {}
+            let pn = ParNorm {
+                conv: std::cell::UnsafeCell::new(&conv_out_all[..]),
+                qn: std::cell::UnsafeCell::new(&mut qn_all[..]),
+                kn: std::cell::UnsafeCell::new(&mut kn_all[..]),
+                kh,
+                st,
+                q_dim,
+                ch,
+                eps,
+            };
+            let pn = &pn;
+            crate::pool::parallel_for(b, 1, &|start, end| {
+                let conv = unsafe { &*pn.conv.get() };
+                let qn = unsafe { &mut *pn.qn.get() };
+                let kn = unsafe { &mut *pn.kn.get() };
+                for t in start..end {
+                    for h in 0..pn.kh {
+                        kernels::gdn_l2_norm(
+                            &conv[t * pn.ch + h * pn.st..t * pn.ch + (h + 1) * pn.st],
+                            pn.eps,
+                            &mut qn[t * pn.q_dim + h * pn.st..t * pn.q_dim + (h + 1) * pn.st],
+                        );
+                        kernels::gdn_l2_norm(
+                            &conv[t * pn.ch + pn.q_dim + h * pn.st
+                                ..t * pn.ch + pn.q_dim + (h + 1) * pn.st],
+                            pn.eps,
+                            &mut kn[t * pn.q_dim + h * pn.st..t * pn.q_dim + (h + 1) * pn.st],
+                        );
+                    }
+                }
+            });
+        }
+
+        // 4. WY prep + scan over full sub-chunks
+        let n_full = b / WY_C;
+        {
+            let mut sc = crate::gdn_wy::WyScratch::new(n_full, WY_C, kh, vh, st);
+            crate::gdn_wy::gdn_wy_prep_all(
+                &kn_all, &qn_all, &beta_all, &g_all, &mut sc, n_full, WY_C, kh, vh, st,
+            );
+            let sl = &mut sess.ssm[slot];
+            for si in 0..n_full {
+                crate::gdn_wy::gdn_wy_scan_step(
+                    &mut sl.state,
+                    &mut o_all[si * WY_C * a.ssm_inner..(si + 1) * WY_C * a.ssm_inner],
+                    &conv_out_all,
+                    2 * q_dim,
+                    ch,
+                    &beta_all,
+                    &mut sc,
+                    si,
+                    WY_C,
+                    kh,
+                    vh,
+                    st,
+                    qscale,
+                );
+            }
+        }
+
+        // 5. remainder tokens: per-token recurrence (state carries over)
+        let rem0 = n_full * WY_C;
+        if rem0 < b {
+            // SAFETY (ParGdn pattern): head h owns state/out indices.
+            struct ParRem<'x> {
+                state: std::cell::UnsafeCell<&'x mut [f32]>,
+                out: std::cell::UnsafeCell<&'x mut [f32]>,
+            }
+            unsafe impl Sync for ParRem<'_> {}
+            let sl = &mut sess.ssm[slot];
+            for t in rem0..b {
+                let o_t = &mut o_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
+                let pr = ParRem {
+                    state: std::cell::UnsafeCell::new(&mut sl.state[..]),
+                    out: std::cell::UnsafeCell::new(&mut o_t[..]),
+                };
+                let pr = &pr;
+                let (qn_ref, kn_ref, conv_ref, beta_ref, g_ref) =
+                    (&qn_all, &kn_all, &conv_out_all, &beta_all, &g_all);
+                crate::pool::parallel_for(vh, 1, &|start, end| {
+                    let s_all: &mut [f32] = unsafe { &mut *pr.state.get() };
+                    let o_all_: &mut [f32] = unsafe { &mut *pr.out.get() };
+                    for h in start..end {
+                        let khi = h % kh;
+                        let qh = &qn_ref[t * q_dim + khi * st..t * q_dim + (khi + 1) * st];
+                        let kv_ = &kn_ref[t * q_dim + khi * st..t * q_dim + (khi + 1) * st];
+                        let vh_ = &conv_ref
+                            [t * ch + 2 * q_dim + h * st..t * ch + 2 * q_dim + (h + 1) * st];
+                        let s_slice = &mut s_all[h * st * st..(h + 1) * st * st];
+                        let decay = g_ref[t * vh + h].exp();
+                        for v in s_slice.iter_mut() {
+                            *v *= decay;
+                        }
+                        let mut d = [0.0f32; 128];
+                        for j in 0..st {
+                            let row = &s_slice[j * st..(j + 1) * st];
+                            let mut sk = 0.0f32;
+                            for i in 0..st {
+                                sk += row[i] * kv_[i];
+                            }
+                            d[j] = (vh_[j] - sk) * beta_ref[t * vh + h];
+                        }
+                        for j in 0..st {
+                            let row = &mut s_slice[j * st..(j + 1) * st];
+                            for i in 0..st {
+                                row[i] += kv_[i] * d[j];
+                            }
+                        }
+                        let o_row = &mut o_all_[h * st..(h + 1) * st];
+                        for j in 0..st {
+                            let row = &s_slice[j * st..(j + 1) * st];
+                            let mut o_j = 0.0f32;
+                            for i in 0..st {
+                                o_j += row[i] * qh[i];
+                            }
+                            o_row[j] = o_j * qscale;
+                        }
+                    }
+                });
+            }
+        }
+
+        // 6. batched gated RMS norm (in place on o_all)
+        {
+            // SAFETY (ParGdn pattern): disjoint token ranges.
+            struct ParGate<'x> {
+                o: std::cell::UnsafeCell<&'x mut [f32]>,
+                z: std::cell::UnsafeCell<&'x [f32]>,
+                norm: std::cell::UnsafeCell<&'x [f32]>,
+                eps: f32,
+            }
+            unsafe impl Sync for ParGate<'_> {}
+            let pg = ParGate {
+                o: std::cell::UnsafeCell::new(o_all),
+                z: std::cell::UnsafeCell::new(z_all),
+                norm: std::cell::UnsafeCell::new(ssm_norm),
+                eps,
+            };
+            let pg = &pg;
+            crate::pool::parallel_for(b, 1, &|start, end| {
+                let o = unsafe { &mut *pg.o.get() };
+                let z = unsafe { &*pg.z.get() };
+                let norm = unsafe { &*pg.norm.get() };
+                for t in start..end {
+                    for h in 0..vh {
+                        let s = kernels::rms_scale(
+                            &o[t * a.ssm_inner + h * st..t * a.ssm_inner + (h + 1) * st],
+                            pg.eps,
+                        );
+                        for dd in 0..st {
+                            let idx = t * a.ssm_inner + h * st + dd;
+                            o[idx] = o[idx] * s * norm[dd] * kernels::sigmoid(z[idx]);
+                        }
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
@@ -3157,18 +3439,50 @@ mod diff_tests {
             let mut sess = Session::new(&m.arch, ctx).expect("session");
             let got = m.forward(&mut sess, &toks).expect("forward");
             assert_eq!(got.len(), want.len());
-            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-                assert_eq!(
-                    g.to_bits(),
-                    w.to_bits(),
-                    "prefill_batch={}: logit {} differs (got {:?}, want {:?})",
-                    b,
-                    i,
-                    g,
-                    w
+            if b == 1 {
+                // b=1 routes to forward_token (per-token GDN): exact
+                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "prefill_batch=1: logit {} differs (got {:?}, want {:?})",
+                        i,
+                        g,
+                        w
+                    );
+                }
+                eprintln!("prefill_batch=1: bit-identical ✓");
+            } else {
+                // b >= 64 uses the WY-form chunked GDN (plan: gdn-wy-chunk):
+                // FP summation order differs from the per-token path, so exact
+                // equality no longer holds. Assert a loose relative tolerance
+                // (a systematic bug shows >= 1e-1; the gdn_wy unit test caught
+                // one at 1e-1..1e0 during development) plus top-1 argmax
+                // equality. The token-exact goldens are the real parity gate.
+                let gmax = want.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                let mut max_rel = 0.0f32;
+                for (&g, &w) in got.iter().zip(want.iter()) {
+                    max_rel = max_rel.max((g - w).abs() / gmax);
+                }
+                assert!(
+                    max_rel < 1e-2,
+                    "prefill_batch={b}: logit rel diff {max_rel:.2e}"
+                );
+                let argmax = |v: &[f32]| {
+                    let mut best = 0usize;
+                    for (i, &x) in v.iter().enumerate() {
+                        if x > v[best] {
+                            best = i;
+                        }
+                    }
+                    best
+                };
+                let (ga, wa) = (argmax(&got), argmax(&want));
+                assert_eq!(ga, wa, "prefill_batch={b}: argmax differs");
+                eprintln!(
+                    "prefill_batch={b}: within WY tolerance (max rel {max_rel:.2e}, argmax {ga} match) ✓"
                 );
             }
-            eprintln!("prefill_batch={}: bit-identical ✓", b);
         }
     }
 }

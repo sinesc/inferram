@@ -2,6 +2,7 @@
 
 pub mod arch;
 pub mod dequant;
+pub mod gdn_wy;
 pub mod gguf;
 pub mod kernels;
 pub mod model;
