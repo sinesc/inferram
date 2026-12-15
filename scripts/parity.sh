@@ -27,6 +27,8 @@ ENGRAM="${ENGRAM:-/media/dennis/storage/Models/LLMs/!shared/Qwen4-35B-A3B-engram
 GOLDEN="${GOLDEN:-tests/parity_golden.txt}"
 STRATA_ROOT="${STRATA_ROOT:-/workspaces/Projekte/Strata}"
 MAX_NEW="${MAX_NEW:-8}"
+# long-context golden cases (prompt > 4096 tokens) run only with INCLUDE_LONG=1
+INCLUDE_LONG="${INCLUDE_LONG:-0}"
 STRATA_VERIFY="${STRATA_VERIFY:-0}"
 
 PACK="$STRATA_ROOT/Strata-data/packs/qwen4-35b-a3b-ud-q4_k_m"
@@ -58,11 +60,23 @@ run_strata() {
 rc=0
 while read -r name ids expected; do
     case "$name" in ''|'#'*) continue ;; esac
+    # long-context cases (prompt > 4096 tokens) are opt-in: they run ~80 min
+    # at prototype prefill speeds and the user's test budget is ~5 min
+    if [ "$INCLUDE_LONG" != 1 ]; then
+        n_prompt=$(echo "$ids" | tr ',' '\n' | grep -c .)
+        if [ "$n_prompt" -gt 4096 ]; then
+            echo "== case: $name (SKIPPED, INCLUDE_LONG=1 to run)"
+            continue
+        fi
+    fi
     echo "== case: $name"
     echo "   prompt ids: $ids"
 
+    # ctx must fit prompt + generation headroom; count prompt tokens
+    n_prompt=$(echo "$ids" | tr ',' '\n' | grep -c .)
+    ctx=$((n_prompt + MAX_NEW + 16))
     mine=$("$INFERRAM" generate --weights "$WEIGHTS" --engram "$ENGRAM" \
-        --tokens "$ids" --max-tokens "$MAX_NEW" --temp 0 2>/dev/null \
+        --tokens "$ids" --max-tokens "$MAX_NEW" --temp 0 --ctx "$ctx" 2>/dev/null \
         | awk -F'[][]' '/^ids/{print $2}' | tr -d ' ')
 
     if [ -z "$mine" ]; then

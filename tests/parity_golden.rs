@@ -56,8 +56,14 @@ fn greedy_matches_golden() {
         return;
     }
     let bin = env!("CARGO_BIN_EXE_inferram");
-    let cases = goldens();
+    let mut cases = goldens();
     assert!(!cases.is_empty(), "no golden cases parsed");
+    // long-context cases (prompt > 4096 tokens) run ~80 min at prototype
+    // prefill speeds; opt-in via INFERRAM_INCLUDE_LONG=1 (user test budget ~5 min)
+    if std::env::var("INFERRAM_INCLUDE_LONG").ok().as_deref() != Some("1") {
+        cases.retain(|c| c.ids.split(',').count() <= 4096);
+        assert!(!cases.is_empty(), "no short golden cases parsed");
+    }
 
     for case in &cases {
         let out = Command::new(bin)
