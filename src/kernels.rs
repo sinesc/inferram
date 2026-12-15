@@ -537,14 +537,28 @@ fn matmul_elem(
     if w.len() < need {
         return Err("matmul_elem: weight data shorter than n_in*n_out".to_string());
     }
+    // Transpose x to [n_in, b] so the inner loop over batch rows is
+    // contiguous. The raw layout x[r * n_in + i] strides by n_in (8 KB for
+    // n_in=2048), defeating SIMD and hammering the cache; the transposed
+    // slice x_t[i * b .. (i + 1) * b] is contiguous. The per-row accumulation
+    // (i ascending, mul-then-add) is unchanged, so results are bit-identical
+    // to the strided version and to matvec_elem's elem_col.
+    let mut x_t = vec![0.0f32; n_in * b];
+    for r in 0..b {
+        let xr = &x[r * n_in..(r + 1) * n_in];
+        for (i, &v) in xr.iter().enumerate() {
+            x_t[i * b + r] = v;
+        }
+    }
     if parallel_enough(n_out * col_bytes) {
         let out = ParOut(std::cell::UnsafeCell::new(y));
         let cc = chunk_cols(col_bytes);
+        let xt = &x_t;
         crate::pool::parallel_for(n_out, cc, &|start, end| {
             let mut acc = vec![0f32; b];
             for o in start..end {
                 let col = &w[o * col_bytes..(o + 1) * col_bytes];
-                elem_col_rows(dtype, col, x, b, n_in, &mut acc);
+                elem_col_rows(dtype, col, xt, b, n_in, &mut acc);
                 for (r, &v) in acc.iter().enumerate() {
                     out.set(r * n_out + o, v);
                 }
@@ -554,7 +568,7 @@ fn matmul_elem(
         let mut acc = vec![0f32; b];
         for o in 0..n_out {
             let col = &w[o * col_bytes..(o + 1) * col_bytes];
-            elem_col_rows(dtype, col, x, b, n_in, &mut acc);
+            elem_col_rows(dtype, col, &x_t, b, n_in, &mut acc);
             for r in 0..b {
                 y[r * n_out + o] = acc[r];
             }
@@ -563,7 +577,7 @@ fn matmul_elem(
     Ok(())
 }
 
-fn elem_col_rows(dtype: u32, col: &[u8], x: &[f32], b: usize, n_in: usize, acc: &mut [f32]) {
+fn elem_col_rows(dtype: u32, col: &[u8], x_t: &[f32], b: usize, n_in: usize, acc: &mut [f32]) {
     acc.iter_mut().for_each(|a| *a = 0.0);
     for i in 0..n_in {
         let v = match dtype {
@@ -575,8 +589,14 @@ fn elem_col_rows(dtype: u32, col: &[u8], x: &[f32], b: usize, n_in: usize, acc: 
                 col[i * 2..i * 2 + 2].try_into().unwrap(),
             )),
         };
+        // x_t[i * b .. (i + 1) * b] is input i across all b batch rows,
+        // contiguous: this AXPY vectorizes. Rust does not contract mul+add
+        // into FMA by default, so this stays mul-then-add in the same
+        // i-ascending order as the old strided x[r * n_in + i] access -
+        // results are bit-identical to matvec_elem's elem_col.
+        let xt = &x_t[i * b..(i + 1) * b];
         for r in 0..b {
-            acc[r] += x[r * n_in + i] * v;
+            acc[r] += xt[r] * v;
         }
     }
 }

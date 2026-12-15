@@ -227,9 +227,8 @@ static ATTN_PHASE_NS: [std::sync::atomic::AtomicU64; 6] = const {
 static ATTN_PHASES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn attn_phases_on() -> bool {
-    *ATTN_PHASES_ON.get_or_init(|| {
-        std::env::var("INFERRAM_ATTN_PHASES").ok().as_deref() == Some("1")
-    })
+    *ATTN_PHASES_ON
+        .get_or_init(|| std::env::var("INFERRAM_ATTN_PHASES").ok().as_deref() == Some("1"))
 }
 
 /// Accumulate elapsed nanos into attention sub-phase bucket `P` (callers time

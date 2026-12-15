@@ -759,7 +759,10 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         eprintln!("phase breakdown:\n{}", inferram::model::phase_report());
     }
     if std::env::var("INFERRAM_ATTN_PHASES").ok().as_deref() == Some("1") {
-        eprintln!("attention breakdown:\n{}", inferram::model::attn_phase_report());
+        eprintln!(
+            "attention breakdown:\n{}",
+            inferram::model::attn_phase_report()
+        );
     }
     ExitCode::SUCCESS
 }
