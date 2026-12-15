@@ -184,6 +184,15 @@ cell, softmax over the selected set, PV sum over the selected set)
 
 ### C4 - Verify + performance pass
 
+> Status: DONE. 16k golden captured from Strata (two runs agreed) and matched
+> token-for-token (commit 9d1466d); re-verified after the perf pass incl.
+> the order-changing simd::dot (commit f26309f). Long cases are opt-in in
+> both harnesses (INCLUDE_LONG=1 / INFERRAM_INCLUDE_LONG=1) per the user's
+> ~5 min test budget. Perf: attention 9.2 -> 2.5 ms/layer (GQA-shared f16
+> conversion + AVX2 converter + simd dots), selection 3x faster (block-key
+> cache + partial selection); pool default fixed to memoised physical-core
+> count (default decode 5.1-5.7 -> 8.5 tok/s; SMT hurts this workload).
+
 - Correctness: the 16k golden (captured from Strata at 16k per the decisions section, with
   user sign-off) is the primary check - greedy divergence within a few steps pinpoints indexer
   deviations (pooling, tail block, rope position, scale). Unit tests on synthetic keys cover
@@ -196,9 +205,10 @@ cell, softmax over the selected set, PV sum over the selected set)
 
 ### C5 - CLI + server + docs
 
-> Status: PARTIAL. `--ctx` defaults moved to 16384 in forward/generate/serve;
+> Status: DONE. `--ctx` defaults moved to 16384 in forward/generate/serve;
 > caps beyond context_length rejected at Session::new; stale "QSA indexer not
-> implemented" messages removed. README update pending with the final C4 pass.
+> implemented" messages removed; README updated (context/QSA, perf knobs,
+> golden provenance incl. longctx16k, test commands, layout).
 
 - `forward`/`generate`/`serve`: `--ctx` default 16384, up to 1048576; server rejects prompts + generations
   beyond the session cap with a clear error (existing path); README + plan updates.

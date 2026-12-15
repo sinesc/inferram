@@ -1,10 +1,10 @@
 # Inferram
 
 A minimal CPU-only inference engine for **Qwen4-35B-A3B** (`qwen4exp` architecture), written from
-scratch in Rust. Serves an OpenAI-compatible HTTP API with a small embedded web UI. Prototype
-stage: single-threaded scalar kernels (see `dev/plans/` for the milestone history, the
-performance plan, and the
-perf-phase backlog).
+scratch in Rust. Serves an OpenAI-compatible HTTP API with a small embedded web UI. Supports the
+full model context (QSA sparse attention + f16 KV cache), AVX2 kernels, and a physical-core
+thread pool: ~8.5 tok/s decode on the dev machine (Ryzen 7 7800X3D). See `dev/plans/` for the
+milestone history and the performance plans.
 
 ## Model files
 
@@ -53,21 +53,32 @@ inferram generate --weights T [--engram E] (--prompt P | --tokens IDS | --messag
 inferram serve --weights T [--engram E] [--host H] [--port P] [--ctx N] [--model NAME]
 ```
 
-Context cap is 2048 tokens: dense attention is exact within that window (QSA/indexer equivalence);
-longer prompts are rejected with a clear error until the indexer lands.
+Context: default `--ctx 16384`; the full model context length is supported (up to
+`context_length` from the artifact, 1M positions). Full-attention layers use **QSA sparse
+attention** (lightning indexer: blocks of 4 positions pooled/normed/roped, scored per indexer
+head, top-2051 cells selected per step; below ~2051 cached cells the selection covers every
+cell, i.e. dense attention exactly). The KV cache stores **f16** (converted on read), halving
+the long-context footprint. Caps beyond `context_length` are rejected at session creation.
+
+Performance knobs: `INFERRAM_THREADS=N` overrides the pool size (default: physical cores -
+SMT siblings hurt this dequant-bound workload); `INFERRAM_PHASES=1` dumps per-phase forward
+timings on `generate`.
 
 ## Parity vs the Strata reference
 
 The parity standard is a **frozen golden file**: `tests/parity_golden.txt` holds greedy sequences
 captured from the Strata reference binary (`engine-q4lite/strata`, qwen4 pack, `--greedy`,
 `--max-new 8`) for the greeting/CJK/code prompt set, recorded when all three first matched
-token-for-token.
+token-for-token - and re-verified unchanged after the f16-KV + QSA rework. A fourth case,
+`longctx16k` (16384-token prompt, QSA selection actively pruning), was captured from the
+reference after the QSA landed and matches token-for-token as well.
 
 - `scripts/parity.sh` - no GPU needed: regenerates each case with `inferram generate --temp 0`
   and compares against the goldens (`STRATA_VERIFY=1` additionally re-runs the live reference,
-advisory only).
+advisory only). Long cases (prompt > 4096 tokens) run ~40 min at prototype prefill speeds and
+  are opt-in: `INCLUDE_LONG=1 scripts/parity.sh`.
 - `cargo test --test parity_golden` - same check as an integration test; skips when the model
-  artifacts are absent.
+  artifacts are absent. Long cases: `INFERRAM_INCLUDE_LONG=1`.
 
 Why frozen instead of live? **Strata's adaptive expert cache is not bit-exact run to run** (its
 own help text says so). Observed live: the CJK case alternated between two valid greedy
@@ -79,7 +90,8 @@ Known caveats if you extend the prompt set:
   text says so; observed live). The same prompt can produce different valid
   greedy sequences across reference invocations. `parity.sh` re-runs a
   diverging case up to `RETRIES` times (default 3) before failing it.
-- Strata's KV cache defaults to fp16, ours is f32 - near-ties can flip.
+- Strata's KV cache defaults to fp16; ours stores f16 too (verified not to flip any golden),
+  but residual rounding differences can still flip near-ties.
 - Strata prefills GDN chunked, we do it per token - same math, different rounding.
 - Divergence investigation: run `strata ... --dump-logits` and compare against
   `inferram forward --tokens <prefix> --topk 20` on both sides; a top-1/top-2
@@ -88,23 +100,30 @@ Known caveats if you extend the prompt set:
 ## Tests
 
 ```sh
-cargo test                       # 46+ tests; artifact-dependent ones skip when files are absent
+cargo test                       # 57+ tests; artifact-dependent ones skip when files are absent
+cargo test --release             # release: golden parity ~10 s, whole suite < 1 min
 INFERRAM_RUN_FORWARD=1 cargo test --release --test forward_real   # runtime smoke (~3.1 GB RAM)
-cargo test --test parity_golden                          # golden parity (~4 min, debug build)
+INFERRAM_LONG_CTX=1 cargo test --release --test long_ctx          # QSA smoke, 2100 tokens (~5 min)
 ```
 
-Env overrides: `INFERRAM_GGUF`, `INFERRAM_ENGRAM`, `INFERRAM_GOLDEN`.
+Env overrides: `INFERRAM_GGUF`, `INFERRAM_ENGRAM`, `INFERRAM_GOLDEN`, `INFERRAM_THREADS`,
+`INFERRAM_PHASES`, `INFERRAM_LONG_CTX`, `INFERRAM_LONG_TOKENS`, `INFERRAM_INCLUDE_LONG`.
+Synthetic kernel probes (no model files needed): `cargo test --release --test qsa_bench`. 
 
 ## Layout
 
 - `src/gguf.rs` - mmap GGUF v3 reader (this artifact family's type enum; width-lenient getters)
-- `src/dequant.rs` - scalar dequantizers, bit-exact vs Strata's C++ reference
-- `src/arch.rs`, `src/kernels.rs`, `src/model.rs` - config, f32 primitives, weights/session/forward
+- `src/dequant.rs` - scalar dequantizers (bit-exact vs Strata's C++) + f16 conversions
+- `src/simd.rs` - runtime-dispatched AVX2 kernels (bit-identical dequant/conversion paths)
+- `src/pool.rs` - spin-wait thread pool (physical-core default, memoised sizing)
+- `src/arch.rs`, `src/kernels.rs`, `src/model.rs` - config, f32 primitives,
+  weights/session/forward incl. QSA selection (`qsa_score_and_select`)
 - `src/tokenizer.rs`, `src/template.rs`, `src/unicode_tables.rs` - BPE tokenizer + chat template
 - `src/sampler.rs` - SplitMix64 + greedy/top-k/top-p sampling
 - `src/server.rs`, `webui/index.html` - OpenAI-compatible server + chat UI
 - `dev/plans/prototype-plan.md` - the full design document, milestone status, and verified reference facts
 - `dev/plans/cpu-perf-plan.md` - the CPU performance optimization plan (measured baseline, P0-P3)
+- `dev/plans/full-context-plan.md` - QSA/f16-KV full-context plan (C1-C5) + decision log
 
 Design constraint: compute stays in plain functions over slices so a GPU backend can replace the
 kernel layer later without touching graph code.
