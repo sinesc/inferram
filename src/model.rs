@@ -236,6 +236,9 @@ pub struct Model {
     /// ple_conv1d transposed likewise (only when a PLE layer exists)
     ple_conv_w: Vec<f32>,
     theta_scale: f32,
+    /// tokens per prefill chunk (see dev/plans/prefill-batching-plan.md);
+    /// INFERRAM_PREFILL_BATCH overrides, default 256, minimum 1
+    pub prefill_batch: usize,
 }
 
 impl Model {
@@ -272,6 +275,11 @@ impl Model {
             ssm_conv_w: Vec::new(),
             ple_conv_w: Vec::new(),
             theta_scale: 0.0,
+            prefill_batch: std::env::var("INFERRAM_PREFILL_BATCH")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .unwrap_or(256),
         };
         m.theta_scale =
             kernels::rope_theta_scale(m.arch.rope_freq_base as f64, m.arch.rope_dim_count);
@@ -740,11 +748,15 @@ impl Model {
             }
         }
 
-        // per-token pass; only the final token needs the output projection
+        // process the prompt in chunks of prefill_batch tokens; the output
+        // projection runs once, after the final chunk
         let mut mixed = vec![0.0f32; self.arch.n_embd];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let pos = sess.pos + i;
-            self.forward_token(sess, tok, pos, &mut mixed)?;
+        let b = self.prefill_batch;
+        let mut i = 0;
+        while i < tokens.len() {
+            let end = (i + b).min(tokens.len());
+            self.forward_chunk(sess, &tokens[i..end], &mut mixed)?;
+            i = end;
         }
 
         // logits = mixed @ output
@@ -767,8 +779,25 @@ impl Model {
             .map_err(|e| ModelError(format!("output projection: {}", e)))
         })?;
 
-        sess.pos += tokens.len();
         Ok(logits)
+    }
+
+    /// Process one chunk of prompt tokens, advancing the session state by the
+    /// chunk length. The output projection is NOT part of a chunk (the caller
+    /// runs it once after the final chunk).
+    ///
+    /// Batching note (prefill-batching plan P2): the projections inside will
+    /// become batched matmuls over the chunk; every per-token sequential part
+    /// (GDN recurrence, PLE conv, QSA selection, attention) keeps its current
+    /// per-position order, so results stay bit-identical to one token at a
+    /// time.
+    fn forward_chunk(&self, sess: &mut Session, chunk: &[u32], mixed: &mut [f32]) -> R<()> {
+        for (i, &tok) in chunk.iter().enumerate() {
+            let pos = sess.pos + i;
+            self.forward_token(sess, tok, pos, mixed)?;
+        }
+        sess.pos += chunk.len();
+        Ok(())
     }
 
     /// One token through embedding + PLE + all layers + final HC mix.
