@@ -726,6 +726,43 @@ impl Session {
 
 // ---- forward ---------------------------------------------------------------------
 
+/// Per-position attention temporaries, reused across positions (and
+/// across layers within a chunk by the caller). The nh x width scores
+/// buffer crosses glibc's mmap threshold at full QSA width (~131 KB), so
+/// allocating it per position faults fresh pages every time; hoisting it
+/// is the difference between ~2.5 and ~1 ms per layer at width 2051.
+/// Scores use a fixed row stride (max selected cells in the chunk) - the
+/// layout differs from the per-position `h * n_sel + ci` but every
+/// per-head sequence of operations is unchanged, so results are
+/// bit-identical.
+struct AttnPosScratch {
+    qt: Vec<f32>,
+    qh: Vec<f32>,
+    kt: Vec<f32>,
+    kn: Vec<f32>,
+    scores: Vec<f32>,
+    kbuf: Vec<f32>,
+    vbuf: Vec<f32>,
+    selected: Vec<u32>,
+    stride: usize,
+}
+
+impl AttnPosScratch {
+    fn new(hd: usize, nkv: usize, nh: usize, stride: usize) -> Self {
+        AttnPosScratch {
+            qt: vec![0.0; hd],
+            qh: vec![0.0; hd],
+            kt: vec![0.0; hd],
+            kn: vec![0.0; nkv * hd],
+            scores: vec![0.0; nh * stride],
+            kbuf: vec![0.0; nkv * hd],
+            vbuf: vec![0.0; nkv * hd],
+            selected: Vec::new(),
+            stride,
+        }
+    }
+}
+
 impl Model {
     /// Run the model over `tokens`, returning the logits for the LAST token.
     /// State (KV, GDN, PLE) advances across calls; use a fresh `Session` per
@@ -755,7 +792,7 @@ impl Model {
         let mut i = 0;
         while i < tokens.len() {
             let end = (i + b).min(tokens.len());
-            self.forward_chunk(sess, &tokens[i..end], &mut mixed)?;
+            self.forward_chunk(sess, &tokens[i..end], end == tokens.len(), &mut mixed)?;
             i = end;
         }
 
@@ -791,10 +828,108 @@ impl Model {
     /// (GDN recurrence, PLE conv, QSA selection, attention) keeps its current
     /// per-position order, so results stay bit-identical to one token at a
     /// time.
-    fn forward_chunk(&self, sess: &mut Session, chunk: &[u32], mixed: &mut [f32]) -> R<()> {
-        for (i, &tok) in chunk.iter().enumerate() {
-            let pos = sess.pos + i;
-            self.forward_token(sess, tok, pos, mixed)?;
+    fn forward_chunk(
+        &self,
+        sess: &mut Session,
+        chunk: &[u32],
+        final_chunk: bool,
+        mixed: &mut [f32],
+    ) -> R<()> {
+        let a = &self.arch;
+        let b = chunk.len();
+
+        if b == 1 {
+            // Decode: the per-token path measures ~10% faster than the
+            // batched orchestration at B=1, and both are bit-identical
+            // (differential test). A 1-token chunk is always the final one,
+            // so forward_token's built-in final HC mix is correct here.
+            self.forward_token(sess, chunk[0], sess.pos, mixed)?;
+            sess.pos += 1;
+            return Ok(());
+        }
+
+        // per-chunk scratch, reused across layers
+        let mut x_all = vec![0.0f32; b * a.n_embd];
+        let mut res = vec![0.0f32; b * a.hc_dim];
+        let mut xn = vec![0.0f32; b * a.hc_dim];
+        let mut mixed_l = vec![0.0f32; b * a.n_embd];
+        let mut inject = vec![0.0f32; b * a.hc_count];
+        let mut block = vec![0.0f32; b * a.n_embd];
+        let mut contribs = vec![0.0f32; b * a.n_expert_used * a.n_embd];
+
+        // embedding + wide-residual replication
+        let emb = self.tensor("token_embd.weight")?;
+        for (t, &tok) in chunk.iter().enumerate() {
+            kernels::dequant_row(
+                emb.info.dtype,
+                emb.data,
+                tok as usize,
+                &mut x_all[t * a.n_embd..(t + 1) * a.n_embd],
+            )
+            .map_err(|e| ModelError(format!("token_embd row {}: {}", tok, e)))?;
+            for c in 0..a.hc_count {
+                res[t * a.hc_dim + c * a.n_embd..t * a.hc_dim + (c + 1) * a.n_embd]
+                    .copy_from_slice(&x_all[t * a.n_embd..(t + 1) * a.n_embd]);
+            }
+        }
+
+        let mut kv_slot = 0usize;
+        let mut ssm_slot = 0usize;
+        for il in 0..a.n_layer {
+            let bname = format!("blk.{}.", il);
+
+            // PLE runs before the HC mix of its layer (reference: build_forward
+            // loop); per-token because it advances the token ring
+            if a.ple_layers.contains(&il) {
+                for (t, &tok) in chunk.iter().enumerate() {
+                    time_phase::<1>(|| {
+                        self.ple_step(sess, tok, &mut res[t * a.hc_dim..(t + 1) * a.hc_dim])
+                    })?;
+                }
+            }
+
+            // ---- HC mix (token mixer side), batched
+            time_phase::<2>(|| {
+                self.hc_mix_batch(&res, &bname, "attn", b, &mut xn, &mut mixed_l, &mut inject)
+            })?;
+
+            // ---- token mixer: batched projections + per-position core
+            time_phase::<3>(|| {
+                if a.recurrent[il] {
+                    self.ssm_step_batch(sess, ssm_slot, il, &mixed_l, &mut block, b)?;
+                    ssm_slot += 1;
+                } else {
+                    let pos0 = sess.pos;
+                    self.attn_step_batch(sess, kv_slot, il, &mixed_l, &mut block, pos0, b)?;
+                    kv_slot += 1;
+                }
+                Ok(())
+            })?;
+
+            // ---- HC combine, batched
+            self.hc_combine_batch(&mut res, &block, &inject, b);
+
+            // ---- HC mix (FFN side), batched
+            time_phase::<4>(|| {
+                self.hc_mix_batch(&res, &bname, "ffn", b, &mut xn, &mut mixed_l, &mut inject)
+            })?;
+
+            // ---- MoE, batched
+            time_phase::<5>(|| self.moe_step_batch(il, &mixed_l, &mut block, b, &mut contribs))?;
+
+            // ---- HC combine, batched
+            self.hc_combine_batch(&mut res, &block, &inject, b);
+        }
+
+        // ---- final HC mix (no inject): this IS the output norm. Only the
+        // last token of the final chunk feeds the output projection.
+        if final_chunk {
+            let t = b - 1;
+            self.hc_mix_final(
+                &res[t * a.hc_dim..(t + 1) * a.hc_dim],
+                &mut xn[0..a.hc_dim],
+                mixed,
+            )?;
         }
         sess.pos += chunk.len();
         Ok(())
@@ -802,6 +937,11 @@ impl Model {
 
     /// One token through embedding + PLE + all layers + final HC mix.
     /// Writes the [n_embd] "result_norm" vector into `mixed`.
+    ///
+    /// Reference per-token path: kept for the batched-vs-per-token
+    /// differential test (prefill-batching plan P2). The production path is
+    /// forward_chunk.
+    #[allow(dead_code)]
     fn forward_token(&self, sess: &mut Session, tok: u32, pos: usize, mixed: &mut [f32]) -> R<()> {
         let a = &self.arch;
 
@@ -981,6 +1121,99 @@ impl Model {
             let w = 2.0 * kernels::sigmoid(inject[c] * inv_hc);
             for e in 0..a.n_embd {
                 res[c * a.n_embd + e] += block_out[e] * w;
+            }
+        }
+    }
+
+    /// Batched hc_mix: B rows of `res` ([B * hc_dim]) in, per-token
+    /// `xn` ([B * hc_dim]), `mixed` ([B * n_embd]) and `inject`
+    /// ([B * hc_count]) out. The matmuls go through matmul_q (bit-identical
+    /// per row); the elementwise parts keep the per-token loop order.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_batch(
+        &self,
+        res: &[f32],
+        blk: &str,
+        side: &str,
+        b: usize,
+        xn: &mut [f32],
+        mixed: &mut [f32],
+        inject: &mut [f32],
+    ) -> R<()> {
+        let a = &self.arch;
+        let eps = a.rms_eps;
+
+        // grouped rms + gamma (per token)
+        let gamma = self.ef32(&format!("{}hc_{}_norm.weight", blk, side))?;
+        for t in 0..b {
+            let res_t = &res[t * a.hc_dim..(t + 1) * a.hc_dim];
+            let xn_t = &mut xn[t * a.hc_dim..(t + 1) * a.hc_dim];
+            for c in 0..a.hc_count {
+                let s = rms_scale(&res_t[c * a.n_embd..(c + 1) * a.n_embd], eps);
+                for e in 0..a.n_embd {
+                    xn_t[c * a.n_embd + e] = res_t[c * a.n_embd + e] * s * gamma[c * a.n_embd + e];
+                }
+            }
+        }
+
+        // down (first hc_low_rank columns of down_inject)
+        let dn = self.tensor(&format!("{}hc_{}_down_inject.weight", blk, side))?;
+        let col_bytes = Self::col_bytes(dn.info.dtype, a.hc_dim)?;
+        let down = &dn.data[..a.hc_low_rank * col_bytes];
+        let mut lo = vec![0.0f32; b * a.hc_low_rank];
+        kernels::matmul_q(dn.info.dtype, down, xn, &mut lo, b, a.hc_dim, a.hc_low_rank)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let inv_hc = 1.0 / a.hc_count as f32;
+        for v in lo.iter_mut() {
+            *v = kernels::silu(*v * inv_hc);
+        }
+
+        // up
+        let up = self.tensor(&format!("{}hc_{}_up.weight", blk, side))?;
+        let mut gate = vec![0.0f32; b * a.hc_dim];
+        kernels::matmul_q(
+            up.info.dtype,
+            up.data,
+            &lo,
+            &mut gate,
+            b,
+            a.hc_low_rank,
+            a.hc_dim,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        // mixed = mean over streams of xn * sigmoid(gate) (per token)
+        for t in 0..b {
+            for e in 0..a.n_embd {
+                let mut s = 0.0f32;
+                for c in 0..a.hc_count {
+                    s += xn[t * a.hc_dim + c * a.n_embd + e]
+                        * kernels::sigmoid(gate[t * a.hc_dim + c * a.n_embd + e]);
+                }
+                mixed[t * a.n_embd + e] = s * inv_hc;
+            }
+        }
+
+        // inject (last hc_count columns of down_inject)
+        let inj = &dn.data[a.hc_low_rank * col_bytes..(a.hc_low_rank + a.hc_count) * col_bytes];
+        kernels::matmul_q(dn.info.dtype, inj, xn, inject, b, a.hc_dim, a.hc_count)
+            .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Batched hc_combine: per-token `res[t] += block[t] * 2*sigmoid(inject[t]/hc)`.
+    fn hc_combine_batch(&self, res: &mut [f32], block: &[f32], inject: &[f32], b: usize) {
+        let a = &self.arch;
+        let inv_hc = 1.0 / a.hc_count as f32;
+        for t in 0..b {
+            let res_t = &mut res[t * a.hc_dim..(t + 1) * a.hc_dim];
+            let block_t = &block[t * a.n_embd..(t + 1) * a.n_embd];
+            let inject_t = &inject[t * a.hc_count..(t + 1) * a.hc_count];
+            for c in 0..a.hc_count {
+                let w = 2.0 * kernels::sigmoid(inject_t[c] * inv_hc);
+                for e in 0..a.n_embd {
+                    res_t[c * a.n_embd + e] += block_t[e] * w;
+                }
             }
         }
     }
@@ -1185,6 +1418,226 @@ impl Model {
         Ok(())
     }
 
+    /// Batched GDN for a prefill chunk: the qkv/z/beta/alpha projections run
+    /// over all B rows at once (matmul_q, bit-identical per row), then the
+    /// per-token causal conv + recurrence + gated norm run in ascending token
+    /// order (the recurrence is a true sequential dependency), then the
+    /// output projection over all rows.
+    fn ssm_step_batch(
+        &self,
+        sess: &mut Session,
+        slot: usize,
+        il: usize,
+        mixed_all: &[f32],
+        out: &mut [f32],
+        b: usize,
+    ) -> R<()> {
+        let a = &self.arch;
+        let st = a.ssm_state;
+        let kh = a.ssm_k_heads;
+        let vh = a.ssm_v_heads;
+        let bname = format!("blk.{}.", il);
+
+        // batched qkv + z from the merged attn_qkv_gate
+        let qkvg = self.tensor(&format!("{}attn_qkv_gate.weight", bname))?;
+        let qkv_cols = 2 * st * kh + a.ssm_inner;
+        let col_bytes = Self::col_bytes(qkvg.info.dtype, a.n_embd)?;
+        let qkv_w = &qkvg.data[..qkv_cols * col_bytes];
+        let gate_w = &qkvg.data[qkv_cols * col_bytes..(qkv_cols + a.ssm_inner) * col_bytes];
+        let mut qkv_all = vec![0.0f32; b * a.ssm_conv_channels];
+        kernels::matmul_q(
+            qkvg.info.dtype,
+            qkv_w,
+            mixed_all,
+            &mut qkv_all,
+            b,
+            a.n_embd,
+            qkv_cols,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let mut z_all = vec![0.0f32; b * a.ssm_inner];
+        kernels::matmul_q(
+            qkvg.info.dtype,
+            gate_w,
+            mixed_all,
+            &mut z_all,
+            b,
+            a.n_embd,
+            a.ssm_inner,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        // batched beta/alpha from the merged ssm_beta_alpha
+        let ba = self.tensor(&format!("{}ssm_beta_alpha.weight", bname))?;
+        let ba_cols = 2 * vh;
+        let mut ba_out = vec![0.0f32; b * ba_cols];
+        kernels::matmul_q(
+            ba.info.dtype,
+            ba.data,
+            mixed_all,
+            &mut ba_out,
+            b,
+            a.n_embd,
+            ba_cols,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        let ssm_a = self.ef32(&format!("{}ssm_a", bname))?;
+        let dt_bias = self.ef32(&format!("{}ssm_dt.bias", bname))?;
+        let ssm_norm = self.ef32(&format!("{}ssm_norm.weight", bname))?;
+        let eps = a.rms_eps;
+
+        let q_dim = st * kh;
+        let v_dim = st * vh;
+        let kern = a.ssm_conv_kernel;
+        let ch = a.ssm_conv_channels;
+        let w = &self.ssm_conv_w[slot];
+        let qscale = 1.0 / (st as f32).sqrt();
+        assert!(st <= 128);
+
+        let mut o_all = vec![0.0f32; b * a.ssm_inner];
+        // per-token scratch (fully overwritten each iteration)
+        let mut conv_out = vec![0.0f32; ch];
+        let mut qn = vec![0.0f32; q_dim];
+        let mut kn = vec![0.0f32; q_dim];
+        let mut vv = vec![0.0f32; v_dim];
+        let mut beta = vec![0.0f32; vh];
+        let mut g = vec![0.0f32; vh];
+
+        let sl = &mut sess.ssm[slot];
+        let hist_elems = (kern - 1) * ch;
+        for t in 0..b {
+            // beta / alpha / decay
+            let beta_raw = &ba_out[t * ba_cols..t * ba_cols + vh];
+            let alpha_raw = &ba_out[t * ba_cols + vh..(t + 1) * ba_cols];
+            for h in 0..vh {
+                beta[h] = kernels::sigmoid(beta_raw[h]);
+                g[h] = kernels::softplus(alpha_raw[h] + dt_bias[h]) * ssm_a[h];
+            }
+
+            // causal depthwise conv over [hist(3) | qkv], then silu
+            let qkv = &qkv_all[t * ch..(t + 1) * ch];
+            for c in 0..ch {
+                let mut acc = 0.0f32;
+                for k in 0..kern {
+                    let v = if k + 1 < kern {
+                        sl.conv[k * ch + c]
+                    } else {
+                        qkv[c]
+                    };
+                    acc += w[k * ch + c] * v;
+                }
+                conv_out[c] = kernels::silu(acc);
+            }
+            // shift history, append current
+            sl.conv.copy_within(ch..hist_elems, 0);
+            sl.conv[hist_elems - ch..hist_elems].copy_from_slice(qkv);
+
+            // split q | k | v
+            for h in 0..kh {
+                kernels::gdn_l2_norm(
+                    &conv_out[h * st..(h + 1) * st],
+                    eps,
+                    &mut qn[h * st..(h + 1) * st],
+                );
+                kernels::gdn_l2_norm(
+                    &conv_out[q_dim + h * st..q_dim + (h + 1) * st],
+                    eps,
+                    &mut kn[h * st..(h + 1) * st],
+                );
+            }
+            vv.copy_from_slice(&conv_out[q_dim + q_dim..q_dim + q_dim + v_dim]);
+
+            // The recurrence runs per value head; heads touch disjoint state
+            // and output slices, so it parallelises cleanly (chunk = 1 head).
+            // SAFETY: parallel_for hands out disjoint head ranges and blocks
+            // until every callback returned; the per-head scratch `d` stays
+            // inside each closure invocation.
+            struct ParGdn<'x> {
+                state: std::cell::UnsafeCell<&'x mut [f32]>,
+                out: std::cell::UnsafeCell<&'x mut [f32]>,
+            }
+            unsafe impl Sync for ParGdn<'_> {}
+            let o_t = &mut o_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
+            let par_g = ParGdn {
+                state: std::cell::UnsafeCell::new(&mut sl.state[..]),
+                out: std::cell::UnsafeCell::new(&mut o_t[..]),
+            };
+            let pg = &par_g; // force whole-struct capture (edition-2021)
+            crate::pool::parallel_for(vh, 1, &|start, end| {
+                for h in start..end {
+                    let qh = &qn[(h % kh) * st..(h % kh + 1) * st];
+                    let kv_ = &kn[(h % kh) * st..(h % kh + 1) * st];
+                    let vh_ = &vv[h * st..(h + 1) * st];
+                    // SAFETY: head h owns state/out indices
+                    // [h*st*st, (h+1)*st*st) and [h*st, (h+1)*st); ranges are
+                    // disjoint across heads.
+                    let s_all: &mut [f32] = unsafe { &mut *(pg.state.get()) };
+                    let s_slice = &mut s_all[h * st * st..(h + 1) * st * st];
+
+                    // decay
+                    let decay = g[h].exp();
+                    for v in s_slice.iter_mut() {
+                        *v *= decay;
+                    }
+                    // sk_j = sum_i S[i,j] * k_i ; d_j = (v_j - sk_j) * beta_h
+                    let mut d = [0.0f32; 128];
+                    for j in 0..st {
+                        let row = &s_slice[j * st..(j + 1) * st];
+                        let mut sk = 0.0f32;
+                        for i in 0..st {
+                            sk += row[i] * kv_[i];
+                        }
+                        d[j] = (vh_[j] - sk) * beta[h];
+                    }
+                    // rank-1 update: S[i,j] += k_i * d_j
+                    for j in 0..st {
+                        let row = &mut s_slice[j * st..(j + 1) * st];
+                        for i in 0..st {
+                            row[i] += kv_[i] * d[j];
+                        }
+                    }
+                    // o_j = sum_i S[i,j] * q_i (q pre-scaled by 1/sqrt(state))
+                    let o_all_: &mut [f32] = unsafe { &mut *(pg.out.get()) };
+                    let o_row = &mut o_all_[h * st..(h + 1) * st];
+                    for j in 0..st {
+                        let row = &s_slice[j * st..(j + 1) * st];
+                        let mut o_j = 0.0f32;
+                        for i in 0..st {
+                            o_j += row[i] * qh[i];
+                        }
+                        o_row[j] = o_j * qscale;
+                    }
+                }
+            });
+
+            // gated rms norm: rms over the state dim per head, * ssm_norm * sigmoid(z)
+            let z = &z_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
+            let o = &mut o_all[t * a.ssm_inner..(t + 1) * a.ssm_inner];
+            for h in 0..vh {
+                let s = rms_scale(&o[h * st..(h + 1) * st], eps);
+                for dd in 0..st {
+                    o[h * st + dd] =
+                        o[h * st + dd] * s * ssm_norm[dd] * kernels::sigmoid(z[h * st + dd]);
+                }
+            }
+        }
+
+        // batched output projection
+        let so = self.tensor(&format!("{}ssm_out.weight", bname))?;
+        kernels::matmul_q(
+            so.info.dtype,
+            so.data,
+            &o_all,
+            out,
+            b,
+            a.ssm_inner,
+            a.n_embd,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
     // ---- full attention token mixer ------------------------------------------------
 
     fn attn_step(
@@ -1223,74 +1676,262 @@ impl Model {
         kernels::matvec_q(wv.info.dtype, wv.data, mixed, &mut vv, a.n_embd, hd * nkv)
             .map_err(|e| ModelError(e.to_string()))?;
 
+        // indexer projections (raw key + query; per-position norm/rope/store
+        // happen inside attn_position)
+        let ik = self.tensor(&format!("{}indexer.k_proj.weight", b))?;
+        let mut idx_k_raw = vec![0.0f32; a.indexer_dim];
+        kernels::matvec_elem(
+            ik.info.dtype,
+            ik.data,
+            mixed,
+            &mut idx_k_raw,
+            a.n_embd,
+            a.indexer_dim,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let iq = self.tensor(&format!("{}indexer.q_proj.weight", b))?;
+        let mut idx_q = vec![0.0f32; a.indexer_n_heads * a.indexer_dim];
+        kernels::matvec_elem(
+            iq.info.dtype,
+            iq.data,
+            mixed,
+            &mut idx_q,
+            a.n_embd,
+            a.indexer_n_heads * a.indexer_dim,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        let mut attn_gated = vec![0.0f32; hd * nh];
+        let ratio = a.compress_ratios[il];
+        let stride = (pos + 1).min(a.indexer_top_k + ratio.saturating_sub(1));
+        let mut sc = AttnPosScratch::new(hd, nkv, nh, stride.max(1));
+        self.attn_position(
+            sess,
+            slot,
+            il,
+            pos,
+            &mut qg,
+            &kk,
+            &vv,
+            &idx_k_raw,
+            &mut idx_q,
+            &mut attn_gated,
+            &mut sc,
+        )?;
+
+        let wo = self.tensor(&format!("{}attn_output.weight", b))?;
+        kernels::matvec_q(wo.info.dtype, wo.data, &attn_gated, out, hd * nh, a.n_embd)
+            .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Batched attention for a prefill chunk: the q/k/v and indexer
+    /// projections run over all B rows at once (matmul_q - bit-identical per
+    /// row), then the per-position core runs in ascending position order,
+    /// then the output projection over all rows. `pos0` is the absolute
+    /// position of row 0.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_step_batch(
+        &self,
+        sess: &mut Session,
+        slot: usize,
+        il: usize,
+        mixed_all: &[f32],
+        out_all: &mut [f32],
+        pos0: usize,
+        b: usize,
+    ) -> R<()> {
+        let a = &self.arch;
+        let bname = format!("blk.{}.", il);
+        let hd = a.head_dim;
+        let nh = a.n_head;
+        let nkv = a.n_head_kv;
+
+        let wq = self.tensor(&format!("{}attn_q.weight", bname))?;
+        let mut qg_all = vec![0.0f32; b * 2 * hd * nh];
+        kernels::matmul_q(
+            wq.info.dtype,
+            wq.data,
+            mixed_all,
+            &mut qg_all,
+            b,
+            a.n_embd,
+            2 * hd * nh,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let wk = self.tensor(&format!("{}attn_k.weight", bname))?;
+        let mut kk_all = vec![0.0f32; b * hd * nkv];
+        kernels::matmul_q(
+            wk.info.dtype,
+            wk.data,
+            mixed_all,
+            &mut kk_all,
+            b,
+            a.n_embd,
+            hd * nkv,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let wv = self.tensor(&format!("{}attn_v.weight", bname))?;
+        let mut vv_all = vec![0.0f32; b * hd * nkv];
+        kernels::matmul_q(
+            wv.info.dtype,
+            wv.data,
+            mixed_all,
+            &mut vv_all,
+            b,
+            a.n_embd,
+            hd * nkv,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let ik = self.tensor(&format!("{}indexer.k_proj.weight", bname))?;
+        let mut idx_k_all = vec![0.0f32; b * a.indexer_dim];
+        kernels::matmul_q(
+            ik.info.dtype,
+            ik.data,
+            mixed_all,
+            &mut idx_k_all,
+            b,
+            a.n_embd,
+            a.indexer_dim,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let iq = self.tensor(&format!("{}indexer.q_proj.weight", bname))?;
+        let mut idx_q_all = vec![0.0f32; b * a.indexer_n_heads * a.indexer_dim];
+        kernels::matmul_q(
+            iq.info.dtype,
+            iq.data,
+            mixed_all,
+            &mut idx_q_all,
+            b,
+            a.n_embd,
+            a.indexer_n_heads * a.indexer_dim,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        let wq_len = 2 * hd * nh;
+        let kv_len = hd * nkv;
+        let d = a.indexer_dim;
+        let qd = a.indexer_n_heads * a.indexer_dim;
+        let og_len = hd * nh;
+        let mut attn_gated = vec![0.0f32; b * og_len];
+        // max selected cells across the chunk's positions
+        let ratio = a.compress_ratios[il];
+        let stride = (pos0 + b).min(a.indexer_top_k + ratio.saturating_sub(1));
+        let mut sc = AttnPosScratch::new(hd, nkv, nh, stride.max(1));
+        for t in 0..b {
+            self.attn_position(
+                sess,
+                slot,
+                il,
+                pos0 + t,
+                &mut qg_all[t * wq_len..(t + 1) * wq_len],
+                &kk_all[t * kv_len..(t + 1) * kv_len],
+                &vv_all[t * kv_len..(t + 1) * kv_len],
+                &idx_k_all[t * d..(t + 1) * d],
+                &mut idx_q_all[t * qd..(t + 1) * qd],
+                &mut attn_gated[t * og_len..(t + 1) * og_len],
+                &mut sc,
+            )?;
+        }
+
+        let wo = self.tensor(&format!("{}attn_output.weight", bname))?;
+        kernels::matmul_q(
+            wo.info.dtype,
+            wo.data,
+            &attn_gated,
+            out_all,
+            b,
+            og_len,
+            a.n_embd,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Per-position attention core, shared by the reference per-token path
+    /// and the batched prefill path: stores this position's indexer key,
+    /// norms+ropes the indexer query, runs QSA selection, norms+ropes q/k,
+    /// appends k/v to the cache (f16), runs causal GQA attention over the
+    /// selected cells, applies the output gate, and writes the [hd*nh] gated
+    /// result into `attn_gated` (BEFORE the output projection).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_position(
+        &self,
+        sess: &mut Session,
+        slot: usize,
+        il: usize,
+        pos: usize,
+        qg: &mut [f32],
+        kk: &[f32],
+        vv: &[f32],
+        idx_k_raw: &[f32],
+        idx_q: &mut [f32],
+        attn_gated: &mut [f32],
+        sc: &mut AttnPosScratch,
+    ) -> R<()> {
+        let a = &self.arch;
+        let b = format!("blk.{}.", il);
+        let hd = a.head_dim;
+        let nh = a.n_head;
+        let nkv = a.n_head_kv;
+
+        // indexer: store the raw key, norm+rope the query, select cells
+        self.store_indexer_row(sess, slot, il, pos, idx_k_raw)?;
+        self.indexer_q_norm_rope(il, idx_q, pos)?;
+        let n_cached = pos + 1;
+        let ratio = a.compress_ratios[il];
+        let width = n_cached.min(a.indexer_top_k + ratio.saturating_sub(1));
+        sc.selected.clear();
+        if n_cached <= width {
+            // selection covers every causal cell: identical to dense attention
+            sc.selected.extend(0..n_cached as u32);
+        } else {
+            let sel = self.qsa_select_cells(sess, slot, il, n_cached, width, idx_q)?;
+            sc.selected.extend_from_slice(&sel);
+        }
+        let selected = &sc.selected;
+
+        // per-head q norm + rope (qg in place)
         let q_norm = self.ef32(&format!("{}attn_q_norm.weight", b))?;
         let k_norm = self.ef32(&format!("{}attn_k_norm.weight", b))?;
         let eps = a.rms_eps;
         let ts = self.theta_scale;
         let n_rot = a.rope_dim_count;
-
-        // per-head q norm + rope
-        let mut qt = vec![0.0f32; hd];
-        let mut qh = vec![0.0f32; hd];
         for h in 0..nh {
-            qt.copy_from_slice(&qg[h * 2 * hd..h * 2 * hd + hd]);
-            kernels::rms_norm_gamma(&qt, q_norm, eps, &mut qh);
-            kernels::rope_text(&mut qh, pos, ts, n_rot);
-            qg[h * 2 * hd..h * 2 * hd + hd].copy_from_slice(&qh);
+            sc.qt.copy_from_slice(&qg[h * 2 * hd..h * 2 * hd + hd]);
+            kernels::rms_norm_gamma(&sc.qt, q_norm, eps, &mut sc.qh);
+            kernels::rope_text(&mut sc.qh, pos, ts, n_rot);
+            qg[h * 2 * hd..h * 2 * hd + hd].copy_from_slice(&sc.qh);
         }
-        // per-head k norm + rope
-        let mut kt = vec![0.0f32; hd];
+        // per-head k norm + rope (into scratch; kk is only used for the append)
         for h in 0..nkv {
-            kernels::rms_norm_gamma(&kk[h * hd..(h + 1) * hd], k_norm, eps, &mut kt);
-            kernels::rope_text(&mut kt, pos, ts, n_rot);
-            kk[h * hd..(h + 1) * hd].copy_from_slice(&kt);
+            kernels::rms_norm_gamma(&kk[h * hd..(h + 1) * hd], k_norm, eps, &mut sc.kt);
+            kernels::rope_text(&mut sc.kt, pos, ts, n_rot);
+            sc.kn[h * hd..(h + 1) * hd].copy_from_slice(&sc.kt);
         }
 
-        // KV cache append (f16 storage, converted on read). Scoped so the
-        // borrow ends before the indexer writes to sess.indexer.
+        // KV cache append (f16 storage, converted on read)
         let base = pos * nkv * hd;
         {
             let kv = &mut sess.kv[slot];
             for h in 0..nkv {
                 for i in 0..hd {
-                    kv.k[base + h * hd + i] = fp32_to_fp16(kk[h * hd + i]);
+                    kv.k[base + h * hd + i] = fp32_to_fp16(sc.kn[h * hd + i]);
                     kv.v[base + h * hd + i] = fp32_to_fp16(vv[h * hd + i]);
                 }
             }
         }
 
-        let n_cached = pos + 1;
-
-        // QSA selection (lightning indexer): every full-attention layer in this
-        // artifact family is a QSA layer (arch validates ratio > 0). The
-        // indexer scores blocks of `ratio` consecutive positions; attention
-        // then runs over the top-(top_k + ratio - 1) cells plus the tail block.
-        let ratio = a.compress_ratios[il];
-        let width = n_cached.min(a.indexer_top_k + ratio.saturating_sub(1));
-        let selected: Vec<u32> = if n_cached <= width {
-            // selection covers every causal cell: identical to dense attention.
-            // The indexer key still needs storing for future steps.
-            self.store_indexer_key(sess, slot, il, pos, mixed)?;
-            (0..n_cached as u32).collect()
-        } else {
-            self.qsa_select(sess, slot, il, pos, n_cached, width, mixed)?
-        };
-
         // causal GQA attention over the selected cells; scale 1/sqrt(head_dim).
-        // Selected cells are sorted ascending, so with full coverage the
-        // accumulation order matches the old dense loop exactly.
-        //
-        // Two passes with the loop order (cell outer, head inner): each cell's
-        // k/v is converted f16->f32 ONCE per kv head instead of once per query
-        // head. Per-head arithmetic is unchanged - same query, same converted
-        // key, same sequential dot, same ascending-cell v accumulation - so
-        // results are bit-identical to the previous per-head loop.
+        // Two passes, cell outer / head inner: each cell's k/v is converted
+        // f16->f32 once per kv head. Per-head arithmetic order is unchanged.
         let kq_scale = 1.0 / (hd as f32).sqrt();
         let n_sel = selected.len();
+        let stride = sc.stride;
         let group = a.gqa_group;
-        let mut scores = vec![0.0f32; nh * n_sel]; // [h * n_sel + cell]
-        let mut kbuf = vec![0.0f32; nkv * hd];
-        let mut vbuf = vec![0.0f32; nkv * hd];
+        let scores = &mut sc.scores[..]; // [h * stride + cell]
+        let kbuf = &mut sc.kbuf[..];
+        let vbuf = &mut sc.vbuf[..];
         let kv = &sess.kv[slot];
         for (ci, &s) in selected.iter().enumerate() {
             let base = s as usize * nkv * hd;
@@ -1307,14 +1948,13 @@ impl Model {
                     // accepted-near-tie-flip policy as the expert quant path;
                     // frozen goldens re-verified after this change).
                     let dot = crate::simd::dot(q, &kbuf[kvh * hd..(kvh + 1) * hd]);
-                    scores[h * n_sel + ci] = dot * kq_scale;
+                    scores[h * stride + ci] = dot * kq_scale;
                 }
             }
         }
         for h in 0..nh {
-            kernels::softmax(&mut scores[h * n_sel..(h + 1) * n_sel]);
+            kernels::softmax(&mut scores[h * stride..h * stride + n_sel]);
         }
-        let mut attn_out = vec![0.0f32; hd * nh];
         for (ci, &s) in selected.iter().enumerate() {
             let base = s as usize * nkv * hd;
             for kvh in 0..nkv {
@@ -1324,9 +1964,9 @@ impl Model {
                 );
                 for g in 0..group {
                     let h = kvh * group + g;
-                    let p = scores[h * n_sel + ci];
+                    let p = scores[h * stride + ci];
                     for i in 0..hd {
-                        attn_out[h * hd + i] += p * vbuf[kvh * hd + i];
+                        attn_gated[h * hd + i] += p * vbuf[kvh * hd + i];
                     }
                 }
             }
@@ -1335,13 +1975,9 @@ impl Model {
             // gate: second half of the q projection
             let gate = &qg[h * 2 * hd + hd..h * 2 * hd + 2 * hd];
             for i in 0..hd {
-                attn_out[h * hd + i] *= kernels::sigmoid(gate[i]);
+                attn_gated[h * hd + i] *= kernels::sigmoid(gate[i]);
             }
         }
-
-        let wo = self.tensor(&format!("{}attn_output.weight", b))?;
-        kernels::matvec_q(wo.info.dtype, wo.data, &attn_out, out, hd * nh, a.n_embd)
-            .map_err(|e| ModelError(e.to_string()))?;
         Ok(())
     }
 
@@ -1350,6 +1986,9 @@ impl Model {
     /// completes a full block, the block's pooled+normed+roped key is cached
     /// in `blocks` (same math as the tail path's qsa_pool_block, so scoring
     /// from the cache is bit-identical to pooling on the fly).
+    // Reference-path helper (used by forward_token / attn_step, kept for the
+    // differential test); the batched path uses store_indexer_row directly.
+    #[allow(dead_code)]
     fn store_indexer_key(
         &self,
         sess: &mut Session,
@@ -1372,13 +2011,29 @@ impl Model {
             dim,
         )
         .map_err(|e| ModelError(e.to_string()))?;
+        self.store_indexer_row(sess, slot, il, pos, &k_raw)
+    }
+
+    /// Store an already-projected raw indexer key row for `pos` (no norm, no
+    /// rope - the reference caches indexer keys raw) and fill the block cache
+    /// entry when this position completes a full block.
+    fn store_indexer_row(
+        &self,
+        sess: &mut Session,
+        slot: usize,
+        il: usize,
+        pos: usize,
+        k_raw: &[f32],
+    ) -> R<()> {
+        let a = &self.arch;
+        let dim = a.indexer_dim;
         let r = a.compress_ratios[il];
-        let k_norm = self.ef32(&format!("{}indexer.k_norm.weight", b))?;
+        let k_norm = self.ef32(&format!("blk.{}.indexer.k_norm.weight", il))?;
         let eps = a.rms_eps;
         let ts = self.theta_scale;
         let n_rot = a.rope_dim_count;
         let layer = &mut sess.indexer[slot];
-        layer.keys[pos * dim..(pos + 1) * dim].copy_from_slice(&k_raw);
+        layer.keys[pos * dim..(pos + 1) * dim].copy_from_slice(k_raw);
         // block complete? fill its cache entry
         if (pos + 1).is_multiple_of(r) {
             let blk = (pos + 1) / r - 1;
@@ -1398,6 +2053,61 @@ impl Model {
         Ok(())
     }
 
+    /// Per-head rms_norm + rope of an indexer query row, in place.
+    fn indexer_q_norm_rope(&self, il: usize, q_idx: &mut [f32], pos: usize) -> R<()> {
+        let a = &self.arch;
+        let dim = a.indexer_dim;
+        let n_idx_h = a.indexer_n_heads;
+        let q_norm = self.ef32(&format!("blk.{}.indexer.q_norm.weight", il))?;
+        let eps = a.rms_eps;
+        let ts = self.theta_scale;
+        let n_rot = a.rope_dim_count;
+        let mut qt = vec![0.0f32; dim];
+        let mut qo = vec![0.0f32; dim];
+        for h in 0..n_idx_h {
+            qt.copy_from_slice(&q_idx[h * dim..(h + 1) * dim]);
+            kernels::rms_norm_gamma(&qt, q_norm, eps, &mut qo);
+            kernels::rope_text(&mut qo, pos, ts, n_rot);
+            q_idx[h * dim..(h + 1) * dim].copy_from_slice(&qo);
+        }
+        Ok(())
+    }
+
+    /// Selection core: score the cached blocks + partial tail against an
+    /// already normed+roped indexer query and return the selected cells.
+    /// The caller must have stored this position's raw key first.
+    fn qsa_select_cells(
+        &self,
+        sess: &Session,
+        slot: usize,
+        il: usize,
+        n_cached: usize,
+        width: usize,
+        q_idx: &[f32],
+    ) -> R<Vec<u32>> {
+        let a = &self.arch;
+        let r = a.compress_ratios[il];
+        let dim = a.indexer_dim;
+        let n_idx_h = a.indexer_n_heads;
+        let k_norm = self.ef32(&format!("blk.{}.indexer.k_norm.weight", il))?;
+        let idx_keys = &sess.indexer[slot].keys;
+        let blocks = &sess.indexer[slot].blocks;
+        Ok(qsa_score_and_select(
+            idx_keys,
+            blocks,
+            q_idx,
+            k_norm,
+            n_idx_h,
+            dim,
+            r,
+            n_cached,
+            width,
+            a.rms_eps,
+            self.theta_scale,
+            a.rope_dim_count,
+        ))
+    }
+
     /// QSA cell selection for one decode/prefill step (reference:
     /// qwen4exp.cpp::build_qsa_top_k + llama-memory-hybrid-idx.cpp).
     ///
@@ -1408,7 +2118,7 @@ impl Model {
     /// +1e9 tail-block bias, and returns the top-`width` cell indices sorted
     /// ascending. Every cached cell is causal for this token, so no causal
     /// masking is needed here.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn qsa_select(
         &self,
         sess: &mut Session,
@@ -1421,16 +2131,11 @@ impl Model {
     ) -> R<Vec<u32>> {
         let a = &self.arch;
         let b = format!("blk.{}.", il);
-        let r = a.compress_ratios[il];
         let dim = a.indexer_dim;
         let n_idx_h = a.indexer_n_heads;
-        let eps = a.rms_eps;
-        let ts = self.theta_scale;
-        let n_rot = a.rope_dim_count;
 
         // raw key for this position (no norm, no rope at store time)
         self.store_indexer_key(sess, slot, il, pos, mixed)?;
-        let idx_keys = &sess.indexer[slot].keys;
 
         // query: [n_idx_h * dim], per head norm + rope
         let q_proj = self.tensor(&format!("{}indexer.q_proj.weight", b))?;
@@ -1444,21 +2149,8 @@ impl Model {
             n_idx_h * dim,
         )
         .map_err(|e| ModelError(e.to_string()))?;
-        let q_norm = self.ef32(&format!("{}indexer.q_norm.weight", b))?;
-        let mut qt = vec![0.0f32; dim];
-        let mut qo = vec![0.0f32; dim];
-        for h in 0..n_idx_h {
-            qt.copy_from_slice(&q_idx[h * dim..(h + 1) * dim]);
-            kernels::rms_norm_gamma(&qt, q_norm, eps, &mut qo);
-            kernels::rope_text(&mut qo, pos, ts, n_rot);
-            q_idx[h * dim..(h + 1) * dim].copy_from_slice(&qo);
-        }
-
-        let k_norm = self.ef32(&format!("{}indexer.k_norm.weight", b))?;
-        let blocks = &sess.indexer[slot].blocks;
-        Ok(qsa_score_and_select(
-            idx_keys, blocks, &q_idx, k_norm, n_idx_h, dim, r, n_cached, width, eps, ts, n_rot,
-        ))
+        self.indexer_q_norm_rope(il, &mut q_idx, pos)?;
+        self.qsa_select_cells(sess, slot, il, n_cached, width, &q_idx)
     }
 
     // ---- MoE -------------------------------------------------------------------------
@@ -1644,6 +2336,248 @@ impl Model {
         let shgate = kernels::sigmoid(s);
         for j in 0..a.n_embd {
             out[j] += sh[j] * shgate;
+        }
+        Ok(())
+    }
+
+    /// Batched MoE for a prefill chunk: router over all B rows (matmul_q),
+    /// per-token softmax/top-k, then (token, slot) pairs bucketed by expert
+    /// so each expert's weights are dequantised once for all its tokens.
+    /// Per-token arithmetic is unchanged: each (token, slot) contribution is
+    /// the same dot as the per-token matvec, and the per-token sum runs in
+    /// top-k slot order. `contribs` is scratch of
+    /// `b * n_expert_used * n_embd` floats (zeroed here).
+    #[allow(clippy::needless_range_loop)] // `e` indexes both buckets and weight slices
+    fn moe_step_batch(
+        &self,
+        il: usize,
+        mixed: &[f32],
+        out: &mut [f32],
+        b: usize,
+        contribs: &mut [f32],
+    ) -> R<()> {
+        let a = &self.arch;
+        let bname = format!("blk.{}.", il);
+        let n_sel = a.n_expert_used;
+
+        // router logits (F32 [n_embd, n_expert])
+        let gi = self.tensor(&format!("{}ffn_gate_inp.weight", bname))?;
+        let mut logits = vec![0.0f32; b * a.n_expert];
+        kernels::matmul_q(
+            gi.info.dtype,
+            gi.data,
+            mixed,
+            &mut logits,
+            b,
+            a.n_embd,
+            a.n_expert,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+
+        // per-token softmax + top-k + renormalise (same kernels, per row)
+        let mut sels = vec![0usize; b * n_sel];
+        let mut weights = vec![0.0f32; b * n_sel];
+        for t in 0..b {
+            let lt = &mut logits[t * a.n_expert..(t + 1) * a.n_expert];
+            kernels::softmax(lt);
+            let sel = kernels::topk_desc(lt, n_sel);
+            let wsum: f32 = sel.iter().map(|&i| lt[i]).sum();
+            // clamp to the smallest representable f16 value, as the reference does
+            #[allow(clippy::excessive_precision)]
+            let denom = wsum.max(6.103515625e-5);
+            for (ei, &e) in sel.iter().enumerate() {
+                sels[t * n_sel + ei] = e;
+                weights[t * n_sel + ei] = lt[e] / denom;
+            }
+        }
+
+        // expert tensors: [n_embd, n_ff_exp, n_expert] and [n_ff_exp, n_embd, n_expert]
+        let gate_t = self.tensor(&format!("{}ffn_gate_exps.weight", bname))?;
+        let up_t = self.tensor(&format!("{}ffn_up_exps.weight", bname))?;
+        let down_t = self.tensor(&format!("{}ffn_down_exps.weight", bname))?;
+        let gu_elems = a.n_embd * a.n_ff_exp;
+        let (gu_elems_blk, gu_bytes) = crate::gguf::block_geometry(gate_t.info.dtype)
+            .ok_or_else(|| ModelError("expert dtype".to_string()))?;
+        let gu_expert_bytes = gu_elems / gu_elems_blk as usize * gu_bytes as usize;
+        let (dn_elems_blk, dn_bytes) = crate::gguf::block_geometry(down_t.info.dtype)
+            .ok_or_else(|| ModelError("expert dtype".to_string()))?;
+        let dn_expert_bytes = gu_elems / dn_elems_blk as usize * dn_bytes as usize;
+
+        // bucket (token, slot) pairs by expert
+        let mut buckets: Vec<Vec<(u32, usize)>> = vec![Vec::new(); a.n_expert];
+        for t in 0..b {
+            for ei in 0..n_sel {
+                buckets[sels[t * n_sel + ei]].push((t as u32, ei));
+            }
+        }
+
+        // experts run in parallel across the pool: each expert gathers its
+        // tokens' rows, runs the batched gate/up/down matmuls, and writes
+        // its (token, slot) contribution slots - disjoint across experts.
+        contribs.iter_mut().for_each(|v| *v = 0.0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let mix_ref = mixed;
+        let gate_ref = gate_t;
+        let up_ref = up_t;
+        let down_ref = down_t;
+        // SAFETY-invariant wrapper (same pattern as moe_step's ParContribs
+        // and kernels' ParOut): parallel_for partitions the expert range
+        // across workers and blocks until every callback returned; each
+        // (token, slot) contribution region is written by exactly one
+        // expert's callback, so concurrent indexed writes never alias, and
+        // the caller's buffer outlives the region.
+        struct ParContribs(std::cell::UnsafeCell<*mut f32>);
+        unsafe impl Sync for ParContribs {}
+        let pc = ParContribs(std::cell::UnsafeCell::new(contribs.as_mut_ptr()));
+        let contribs_ref = &pc;
+        crate::pool::parallel_for(a.n_expert, 1, &|start, end| {
+            let err = &failed;
+            for e in start..end {
+                let bucket = &buckets[e];
+                if bucket.is_empty() {
+                    continue;
+                }
+                let m = bucket.len();
+                let mut xg = vec![0.0f32; m * a.n_embd];
+                for (i, &(t, _)) in bucket.iter().enumerate() {
+                    let t = t as usize;
+                    xg[i * a.n_embd..(i + 1) * a.n_embd]
+                        .copy_from_slice(&mix_ref[t * a.n_embd..(t + 1) * a.n_embd]);
+                }
+                let gbytes = &gate_ref.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
+                let mut act_g = vec![0.0f32; m * a.n_ff_exp];
+                if kernels::matmul_q(
+                    gate_ref.info.dtype,
+                    gbytes,
+                    &xg,
+                    &mut act_g,
+                    m,
+                    a.n_embd,
+                    a.n_ff_exp,
+                )
+                .is_err()
+                {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                let ubytes = &up_ref.data[e * gu_expert_bytes..(e + 1) * gu_expert_bytes];
+                let mut act_u = vec![0.0f32; m * a.n_ff_exp];
+                if kernels::matmul_q(
+                    up_ref.info.dtype,
+                    ubytes,
+                    &xg,
+                    &mut act_u,
+                    m,
+                    a.n_embd,
+                    a.n_ff_exp,
+                )
+                .is_err()
+                {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                for j in 0..m * a.n_ff_exp {
+                    act_g[j] = kernels::silu(act_g[j]) * act_u[j];
+                }
+                let dbytes = &down_ref.data[e * dn_expert_bytes..(e + 1) * dn_expert_bytes];
+                let mut down_o = vec![0.0f32; m * a.n_embd];
+                if kernels::matmul_q(
+                    down_ref.info.dtype,
+                    dbytes,
+                    &act_g,
+                    &mut down_o,
+                    m,
+                    a.n_ff_exp,
+                    a.n_embd,
+                )
+                .is_err()
+                {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                for (i, &(t, ei)) in bucket.iter().enumerate() {
+                    let t = t as usize;
+                    let w = weights[t * n_sel + ei];
+                    let off = (t * n_sel + ei) * a.n_embd;
+                    // SAFETY: see the ParContribs invariant above - this
+                    // (token, slot) region has a single writer.
+                    let slot = unsafe {
+                        std::slice::from_raw_parts_mut((*contribs_ref.0.get()).add(off), a.n_embd)
+                    };
+                    for j in 0..a.n_embd {
+                        slot[j] = down_o[i * a.n_embd + j] * w;
+                    }
+                }
+            }
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ModelError("expert matmul failed".into()));
+        }
+
+        // per-token accumulation in top-k slot order (unchanged)
+        for t in 0..b {
+            let out_t = &mut out[t * a.n_embd..(t + 1) * a.n_embd];
+            out_t.iter_mut().for_each(|v| *v = 0.0);
+            for ei in 0..n_sel {
+                let c = &contribs[(t * n_sel + ei) * a.n_embd..(t * n_sel + ei + 1) * a.n_embd];
+                for j in 0..a.n_embd {
+                    out_t[j] += c[j];
+                }
+            }
+        }
+
+        // shared expert (batched): silu(gate)*up -> down, times its own sigmoid gate
+        let shg = self.tensor(&format!("{}ffn_gate_shexp.weight", bname))?;
+        let shu = self.tensor(&format!("{}ffn_up_shexp.weight", bname))?;
+        let shd = self.tensor(&format!("{}ffn_down_shexp.weight", bname))?;
+        let mut g = vec![0.0f32; b * a.n_ff_shexp];
+        let mut u = vec![0.0f32; b * a.n_ff_shexp];
+        kernels::matmul_q(
+            shg.info.dtype,
+            shg.data,
+            mixed,
+            &mut g,
+            b,
+            a.n_embd,
+            a.n_ff_shexp,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        kernels::matmul_q(
+            shu.info.dtype,
+            shu.data,
+            mixed,
+            &mut u,
+            b,
+            a.n_embd,
+            a.n_ff_shexp,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        for j in 0..b * a.n_ff_shexp {
+            g[j] = kernels::silu(g[j]) * u[j];
+        }
+        let mut sh = vec![0.0f32; b * a.n_embd];
+        kernels::matmul_q(
+            shd.info.dtype,
+            shd.data,
+            &g,
+            &mut sh,
+            b,
+            a.n_ff_shexp,
+            a.n_embd,
+        )
+        .map_err(|e| ModelError(e.to_string()))?;
+        let shgate_raw = self.ef32(&format!("{}ffn_gate_inp_shexp.weight", bname))?;
+        for t in 0..b {
+            let mut s = 0.0f32;
+            for i in 0..a.n_embd {
+                s += mixed[t * a.n_embd + i] * shgate_raw[i];
+            }
+            let shgate = kernels::sigmoid(s);
+            let out_t = &mut out[t * a.n_embd..(t + 1) * a.n_embd];
+            let sh_t = &sh[t * a.n_embd..(t + 1) * a.n_embd];
+            for j in 0..a.n_embd {
+                out_t[j] += sh_t[j] * shgate;
+            }
         }
         Ok(())
     }
@@ -2040,5 +2974,86 @@ mod qsa_tests {
         // full coverage both ways; the point is it runs and is deterministic
         assert_eq!(s1.len(), 12);
         assert_eq!(s2.len(), 12);
+    }
+}
+
+// ---- batched-vs-per-token differential test (prefill-batching plan P2) ----
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+    use std::path::Path;
+
+    const TRUNK: &str = "/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+    const ENGRAM: &str = "/media/dennis/storage/Models/LLMs/!shared/Qwen4-35B-A3B-engram-Q8_0.gguf";
+
+    /// Reference path: forward_token per token + output head (mirrors the
+    /// pre-batching forward()).
+    fn ref_logits(m: &Model, toks: &[u32], ctx: usize) -> Vec<f32> {
+        let mut sess = Session::new(&m.arch, ctx).expect("session");
+        let mut mixed = vec![0.0f32; m.arch.n_embd];
+        for (i, &tok) in toks.iter().enumerate() {
+            m.forward_token(&mut sess, tok, i, &mut mixed)
+                .expect("forward_token");
+        }
+        let out_name = if m.wmap.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let o = m.tensor(out_name).expect("output tensor");
+        let mut logits = vec![0.0f32; m.arch.vocab];
+        kernels::matvec_q(
+            o.info.dtype,
+            o.data,
+            &mixed,
+            &mut logits,
+            m.arch.n_embd,
+            m.arch.vocab,
+        )
+        .expect("output head");
+        logits
+    }
+
+    #[test]
+    fn batched_prefill_bit_identical() {
+        // opt-in: ~3 min in release on the dev machine (two per-token runs)
+        if std::env::var("INFERRAM_DIFF_TEST").ok().as_deref() != Some("1") {
+            eprintln!("SKIP: set INFERRAM_DIFF_TEST=1 (slow differential run)");
+            return;
+        }
+        let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+        if !Path::new(&trunk).exists() {
+            eprintln!("SKIP: {} not found", trunk);
+            return;
+        }
+        let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+        let mut m = Model::open(Path::new(&trunk), Some(Path::new(&engram))).expect("model");
+
+        // 550 tokens: > 256 so the default batch size spans multiple chunks
+        let toks: Vec<u32> = (0..550).map(|i| 1000 + (i * 37 % 100000) as u32).collect();
+        let ctx = 1024;
+
+        let want = ref_logits(&m, &toks, ctx);
+        eprintln!("reference run done");
+
+        for &b in &[1usize, 64, 512] {
+            m.prefill_batch = b;
+            let mut sess = Session::new(&m.arch, ctx).expect("session");
+            let got = m.forward(&mut sess, &toks).expect("forward");
+            assert_eq!(got.len(), want.len());
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "prefill_batch={}: logit {} differs (got {:?}, want {:?})",
+                    b,
+                    i,
+                    g,
+                    w
+                );
+            }
+            eprintln!("prefill_batch={}: bit-identical ✓", b);
+        }
     }
 }

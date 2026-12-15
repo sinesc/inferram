@@ -26,9 +26,9 @@ fn main() -> ExitCode {
             eprintln!("  inferram gguf-debug <file.gguf> <key> [key ...]");
             eprintln!("  inferram dq-blocks <file.gguf> <tensor> <first_elem> <n_elems> <raw.bin> <f32.bin>");
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
-            eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N]");
-            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--quiet]");
-            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--host H] [--port P] [--ctx N] [--model NAME]");
+            eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N] [--prefill-batch N]");
+            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--quiet]");
+            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--model NAME]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -229,6 +229,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut tokens_arg: Option<String> = None;
     let mut prompt: Option<String> = None;
     let mut ctx: usize = 16384;
+    let mut prefill_batch: Option<usize> = None;
     let mut topk: usize = 10;
 
     let mut i = 0;
@@ -247,6 +248,13 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                 Some(n) => ctx = n,
                 None => {
                     eprintln!("ERROR: --ctx expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--prefill-batch" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => prefill_batch = Some(n),
+                None => {
+                    eprintln!("ERROR: --prefill-batch expects an integer");
                     return ExitCode::FAILURE;
                 }
             },
@@ -281,7 +289,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let model =
+    let mut model =
         match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
             Ok(m) => m,
             Err(e) => {
@@ -289,6 +297,9 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+    if let Some(n) = prefill_batch {
+        model.prefill_batch = n.max(1);
+    }
 
     // token ids
     let ids: Vec<u32> = if let Some(t) = tokens_arg {
@@ -395,6 +406,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut top_p: f32 = 1.0;
     let mut seed: u64 = 0;
     let mut ctx: usize = 16384;
+    let mut prefill_batch: Option<usize> = None;
     let mut quiet = false;
 
     let mut i = 0;
@@ -476,6 +488,13 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--prefill-batch" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => prefill_batch = Some(n),
+                None => {
+                    eprintln!("ERROR: --prefill-batch expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--quiet" => quiet = true,
             _ => {
                 eprintln!("generate: unknown argument {}", a);
@@ -512,7 +531,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         eprintln!("generate: --parse-special applies to --messages content; it has no effect with --prompt");
     }
 
-    let model =
+    let mut model =
         match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
             Ok(m) => m,
             Err(e) => {
@@ -520,6 +539,9 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+    if let Some(n) = prefill_batch {
+        model.prefill_batch = n.max(1);
+    }
     let arch = model.arch.clone();
     let vocab = arch.vocab;
 
@@ -746,6 +768,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut ctx: usize = 16384;
+    let mut prefill_batch: Option<usize> = None;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
 
     let mut i = 0;
@@ -773,6 +796,13 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--prefill-batch" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => prefill_batch = Some(n),
+                None => {
+                    eprintln!("ERROR: --prefill-batch expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--model" => model_name = next(&mut i).unwrap_or_else(|| model_name.clone()),
             _ => {
                 eprintln!("serve: unknown argument {}", a);
@@ -790,7 +820,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }
     };
 
-    let model =
+    let mut model =
         match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
             Ok(m) => m,
             Err(e) => {
@@ -798,6 +828,9 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+    if let Some(n) = prefill_batch {
+        model.prefill_batch = n.max(1);
+    }
 
     let g = match GgufFile::open(Path::new(&weights)) {
         Ok(g) => g,
