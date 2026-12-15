@@ -1817,21 +1817,115 @@ impl Model {
         // max selected cells across the chunk's positions
         let ratio = a.compress_ratios[il];
         let stride = (pos0 + b).min(a.indexer_top_k + ratio.saturating_sub(1));
-        let mut sc = AttnPosScratch::new(hd, nkv, nh, stride.max(1));
+
+        // ---- phase A: per-position stores, norm+rope, KV append (sequential).
+        // Sequential because block-cache fills read a block's raw keys, which
+        // are written by adjacent positions of the same chunk. After this loop
+        // sess.kv and sess.indexer are read-only for this layer.
+        let q_norm = self.ef32(&format!("{}attn_q_norm.weight", bname))?;
+        let k_norm = self.ef32(&format!("{}attn_k_norm.weight", bname))?;
+        let eps = a.rms_eps;
+        let ts = self.theta_scale;
+        let n_rot = a.rope_dim_count;
+        let mut sc_a = AttnPosScratch::new(hd, nkv, nh, stride.max(1));
         for t in 0..b {
-            self.attn_position(
-                sess,
-                slot,
-                il,
-                pos0 + t,
-                &mut qg_all[t * wq_len..(t + 1) * wq_len],
-                &kk_all[t * kv_len..(t + 1) * kv_len],
-                &vv_all[t * kv_len..(t + 1) * kv_len],
-                &idx_k_all[t * d..(t + 1) * d],
-                &mut idx_q_all[t * qd..(t + 1) * qd],
-                &mut attn_gated[t * og_len..(t + 1) * og_len],
-                &mut sc,
-            )?;
+            let pos = pos0 + t;
+            self.store_indexer_row(sess, slot, il, pos, &idx_k_all[t * d..(t + 1) * d])?;
+            self.indexer_q_norm_rope(il, &mut idx_q_all[t * qd..(t + 1) * qd], pos)?;
+            for h in 0..nh {
+                let q0 = t * wq_len + h * 2 * hd;
+                sc_a.qt.copy_from_slice(&qg_all[q0..q0 + hd]);
+                kernels::rms_norm_gamma(&sc_a.qt, q_norm, eps, &mut sc_a.qh);
+                kernels::rope_text(&mut sc_a.qh, pos, ts, n_rot);
+                qg_all[q0..q0 + hd].copy_from_slice(&sc_a.qh);
+            }
+            for h in 0..nkv {
+                kernels::rms_norm_gamma(
+                    &kk_all[t * kv_len + h * hd..t * kv_len + (h + 1) * hd],
+                    k_norm,
+                    eps,
+                    &mut sc_a.kt,
+                );
+                kernels::rope_text(&mut sc_a.kt, pos, ts, n_rot);
+                sc_a.kn[h * hd..(h + 1) * hd].copy_from_slice(&sc_a.kt);
+            }
+            let base = pos * nkv * hd;
+            let kv = &mut sess.kv[slot];
+            for h in 0..nkv {
+                for i in 0..hd {
+                    kv.k[base + h * hd + i] = fp32_to_fp16(sc_a.kn[h * hd + i]);
+                    kv.v[base + h * hd + i] = fp32_to_fp16(vv_all[t * kv_len + h * hd + i]);
+                }
+            }
+        }
+
+        // ---- phase B: QSA selection + attention, parallel over positions.
+        // Selection is a pure causal function (position t reads only blocks
+        // and cells completed by positions <= t, all stored in phase A) and
+        // per-position arithmetic is unchanged, so running positions
+        // concurrently is bit-identical to the sequential loop. The
+        // attn_gated rows are disjoint per position (ParContribs pattern).
+        struct ParContribs(std::cell::UnsafeCell<*mut f32>);
+        unsafe impl Sync for ParContribs {}
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let sess_ref = &*sess;
+        let pc = ParContribs(std::cell::UnsafeCell::new(attn_gated.as_mut_ptr()));
+        let pc_ref = &pc;
+        let qg_ref = &qg_all;
+        let idxq_ref = &idx_q_all;
+        crate::pool::parallel_for(b, 4, &|start, end| {
+            let err = &failed;
+            let mut sc = AttnPosScratch::new(hd, nkv, nh, stride.max(1));
+            for t in start..end {
+                if err.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let pos = pos0 + t;
+                let n_cached = pos + 1;
+                let width = n_cached.min(a.indexer_top_k + ratio.saturating_sub(1));
+                sc.selected.clear();
+                if n_cached <= width {
+                    // selection covers every causal cell: identical to dense
+                    sc.selected.extend(0..n_cached as u32);
+                } else {
+                    match self.qsa_select_cells(
+                        sess_ref,
+                        slot,
+                        il,
+                        n_cached,
+                        width,
+                        &idxq_ref[t * qd..(t + 1) * qd],
+                    ) {
+                        Ok(sel) => sc.selected.extend_from_slice(&sel),
+                        Err(_) => {
+                            err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                // take: the helper needs &mut sc AND the selection slice
+                let selected = std::mem::take(&mut sc.selected);
+                let row = unsafe {
+                    let base = (*pc_ref.0.get()).add(t * og_len);
+                    std::slice::from_raw_parts_mut(base, og_len)
+                };
+                if self
+                    .attn_attend_cells(
+                        sess_ref,
+                        slot,
+                        &qg_ref[t * wq_len..(t + 1) * wq_len],
+                        &selected,
+                        row,
+                        &mut sc,
+                    )
+                    .is_err()
+                {
+                    err.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ModelError("attention position failed".into()));
         }
 
         let wo = self.tensor(&format!("{}attn_output.weight", bname))?;
@@ -1889,7 +1983,6 @@ impl Model {
             let sel = self.qsa_select_cells(sess, slot, il, n_cached, width, idx_q)?;
             sc.selected.extend_from_slice(&sel);
         }
-        let selected = &sc.selected;
 
         // per-head q norm + rope (qg in place)
         let q_norm = self.ef32(&format!("{}attn_q_norm.weight", b))?;
@@ -1922,9 +2015,31 @@ impl Model {
             }
         }
 
-        // causal GQA attention over the selected cells; scale 1/sqrt(head_dim).
-        // Two passes, cell outer / head inner: each cell's k/v is converted
-        // f16->f32 once per kv head. Per-head arithmetic order is unchanged.
+        // selection slice is moved out of the scratch (the helper needs
+        // &mut sc and the selection separately); sc is done with afterwards.
+        let selected = std::mem::take(&mut sc.selected);
+        self.attn_attend_cells(sess, slot, qg, &selected, attn_gated, sc)
+    }
+
+    /// Causal GQA attention over already-selected cells: scores (per kv head
+    /// k converted f16->f32 once, `simd::dot` against every q head of the
+    /// group), per-head softmax, v accumulation, output gate. Read-only on
+    /// the KV cache and `qg` (which must already be normed+roped); writes the
+    /// [hd*nh] gated row. Shared by the reference per-position path and the
+    /// batched prefill path (identical arithmetic order on both).
+    fn attn_attend_cells(
+        &self,
+        sess: &Session,
+        slot: usize,
+        qg: &[f32],
+        selected: &[u32],
+        attn_gated: &mut [f32],
+        sc: &mut AttnPosScratch,
+    ) -> R<()> {
+        let a = &self.arch;
+        let hd = a.head_dim;
+        let nh = a.n_head;
+        let nkv = a.n_head_kv;
         let kq_scale = 1.0 / (hd as f32).sqrt();
         let n_sel = selected.len();
         let stride = sc.stride;

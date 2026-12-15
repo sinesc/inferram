@@ -3,7 +3,9 @@
 A minimal CPU-only inference engine for **Qwen4-35B-A3B** (`qwen4exp` architecture), written from
 scratch in Rust. Serves an OpenAI-compatible HTTP API with a small embedded web UI. Supports the
 full model context (QSA sparse attention + f16 KV cache), AVX2 kernels, and a physical-core
-thread pool: ~8.5 tok/s decode on the dev machine (Ryzen 7 7800X3D). See `dev/plans/` for the
+thread pool: ~8.5 tok/s decode on the dev machine (Ryzen 7 7800X3D); batched prefill
+(chunked forward, batched projections, parallel QSA selection + attention) runs a 2100-token
+prompt in ~154 s (~13.6 tok/s), ~2x faster than the per-token path. See `dev/plans/` for the
 milestone history and the performance plans.
 
 ## Model files
@@ -75,8 +77,8 @@ reference after the QSA landed and matches token-for-token as well.
 
 - `scripts/parity.sh` - no GPU needed: regenerates each case with `inferram generate --temp 0`
   and compares against the goldens (`STRATA_VERIFY=1` additionally re-runs the live reference,
-advisory only). Long cases (prompt > 4096 tokens) run ~40 min at prototype prefill speeds and
-  are opt-in: `INCLUDE_LONG=1 scripts/parity.sh`.
+advisory only). Long cases (prompt > 4096 tokens) run for tens of minutes at prototype
+  prefill speeds and are opt-in: `INCLUDE_LONG=1 scripts/parity.sh`.
 - `cargo test --test parity_golden` - same check as an integration test; skips when the model
   artifacts are absent. Long cases: `INFERRAM_INCLUDE_LONG=1`.
 
