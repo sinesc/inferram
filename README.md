@@ -4,8 +4,9 @@ A minimal CPU-only inference engine for **Qwen4-35B-A3B** (`qwen4exp` architectu
 scratch in Rust. Serves an OpenAI-compatible HTTP API with a small embedded web UI. Supports the
 full model context (QSA sparse attention + f16 KV cache), AVX2 kernels, and a physical-core
 thread pool: ~8.5 tok/s decode on the dev machine (Ryzen 7 7800X3D); batched prefill
-(chunked forward, batched projections, parallel QSA selection + attention) runs a 2100-token
-prompt in ~130 s (~16.2 tok/s), ~2.4x faster than the per-token path. See `dev/plans/` for the
+(chunked forward, batched projections, parallel QSA selection + attention, SIMD
+batched matmul kernels) runs a 2100-token prompt in ~111 s (~18.9 tok/s), ~2.8x
+faster than the per-token path. See `dev/plans/` for the
 milestone history and the performance plans.
 
 ## Model files

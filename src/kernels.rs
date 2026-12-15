@@ -492,16 +492,15 @@ fn column_dot_rows(
 ) -> Result<(), ()> {
     acc.iter_mut().for_each(|a| *a = 0.0);
     if dtype == 8 && crate::simd::have_avx2() {
-        // fused Q8_0: block layout is f16 scale + 32 signed bytes
+        // fused Q8_0: block layout is f16 scale + 32 signed bytes. The batched
+        // kernel converts each block once for all rows instead of once per row;
+        // bit-identical to the per-row q8_block_dot loop it replaces (see
+        // simd::q8_column_blocks).
         debug_assert_eq!((elems, bytes), (32, 34));
-        for blk in 0..nb {
-            let src = &col[blk * bytes..(blk + 1) * bytes];
-            let d = fp16_to_fp32(u16::from_le_bytes(src[0..2].try_into().unwrap()));
-            for r in 0..b {
-                let xs = &x[r * n_in + blk * elems..r * n_in + (blk + 1) * elems];
-                acc[r] += crate::simd::q8_block_dot(d, &src[2..34], xs);
-            }
-        }
+        // SAFETY: AVX2+FMA detected above. `col` is exactly nb*34 bytes (the
+        // caller checked w holds n_out*col_bytes), `x` has b rows of stride
+        // n_in, and `acc` has b elements (zeroed above).
+        unsafe { crate::simd::q8_column_blocks(col, x, b, n_in, acc) };
         return Ok(());
     }
     for blk in 0..nb {

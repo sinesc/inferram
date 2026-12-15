@@ -147,6 +147,61 @@ unsafe fn q8_block_dot_avx(d: f32, qs: &[u8], x: &[f32]) -> f32 {
     d * qsum
 }
 
+/// Batched Q8_0 column: for one output column, add every block's contribution
+/// to all `b` rows at once:
+/// `acc[r] += sum_blk d_blk * sum_j q_blk[j] * x[r][blk*32 + j]`.
+///
+/// This is the batched twin of `q8_block_dot`, restructured for the case where
+/// the same block serves many rows (prefill b=256, shared experts, attention
+/// and GDN projections). Two changes:
+///
+/// - the block's 32 i8 weights are converted to f32 **once** and reused for
+///   every row (the per-row version re-ran `_mm256_cvtepi8_epi32` +
+///   `_mm256_cvtepi32_ps` + reload for each row: 16 of its ~20 uops);
+/// - four independent row accumulator chains are interleaved, so the 4-deep
+///   dependent-FMA chain is no longer latency-bound.
+///
+/// BIT-IDENTICAL to calling `q8_block_dot` per row: each row's sum is built
+/// from the same four `_mm256_fmadd_ps` in the same chunk order, reduced by the
+/// same `hsum256`, scaled by the same `d`, and accumulated into `acc[r]` in
+/// ascending block order. Only *when* the shared conversion happens moved.
+///
+/// # Safety
+/// Requires AVX2 + FMA (gate on `have_avx2()`). `w` must hold `n_in/32`
+/// blocks of 34 bytes, `x` must hold `b` rows of stride `n_in` floats, and
+/// `acc` must have at least `b` elements.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn q8_column_blocks(w: &[u8], x: &[f32], b: usize, n_in: usize, acc: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let nb = n_in / 32;
+    for blk in 0..nb {
+        let src = &w[blk * 34..blk * 34 + 34];
+        let d = crate::dequant::fp16_to_fp32(u16::from_le_bytes([src[0], src[1]]));
+        // one i8 -> f32 conversion per weight, shared by all rows below
+        let mut q = [_mm256_setzero_ps(); 4];
+        for (c, wv) in q.iter_mut().enumerate() {
+            let bytes = _mm_loadl_epi64(src.as_ptr().add(2 + c * 8) as *const __m128i);
+            *wv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+        }
+        let base = blk * 32;
+        let mut r = 0usize;
+        while r < b {
+            let k = (b - r).min(4);
+            let mut a = [_mm256_setzero_ps(); 4];
+            for (j, av) in a.iter_mut().enumerate().take(k) {
+                let xs = &x[(r + j) * n_in + base..(r + j) * n_in + base + 32];
+                for (c, qv) in q.iter().enumerate() {
+                    *av = _mm256_fmadd_ps(*qv, _mm256_loadu_ps(xs.as_ptr().add(c * 8)), *av);
+                }
+            }
+            for j in 0..k {
+                acc[r + j] += d * hsum256(a[j]);
+            }
+            r += k;
+        }
+    }
+}
+
 // ---- fast dequant paths (elementwise, BIT-IDENTICAL to dequant.rs) ----------------
 
 /// f16 bits -> f32, BIT-IDENTICAL to `dequant::fp16_to_fp32` for every one of
