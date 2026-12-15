@@ -379,6 +379,208 @@ pub fn matvec_q(
     Ok(())
 }
 
+/// y[b][o] = dot(x[b], W[:, o]) for b in 0..B - a batched matvec for chunked
+/// prefill. W stored `[n_in, n_out]` with the input axis contiguous; `x` is
+/// `[B * n_in]`, `y` is `[B * n_out]`, both row-major.
+///
+/// BIT-IDENTICAL CONTRACT: every (b, o) uses the same per-column kernel and
+/// block accumulation order as `matvec_q`, so matmul_q over B rows equals B
+/// independent matvec_q calls exactly (f32 bit-for-bit; verified by the
+/// synthetic tests below and tests/matmul_real.rs against real tensors).
+/// Weight bytes are dequantised once per column and reused across all B rows
+/// - that amortisation is the whole point of batching.
+pub fn matmul_q(
+    dtype: u32,
+    w: &[u8],
+    x: &[f32],
+    y: &mut [f32],
+    b: usize,
+    n_in: usize,
+    n_out: usize,
+) -> Result<(), String> {
+    let need_x = b.checked_mul(n_in).ok_or("matmul_q: x size overflow")?;
+    if x.len() < need_x {
+        return Err(format!("matmul_q: x has {} < {} floats", x.len(), need_x));
+    }
+    let need_y = b.checked_mul(n_out).ok_or("matmul_q: y size overflow")?;
+    if y.len() < need_y {
+        return Err(format!("matmul_q: y has {} < {} floats", y.len(), need_y));
+    }
+    if matches!(dtype, 0 | 1 | 30) {
+        return matmul_elem(dtype, w, x, y, b, n_in, n_out);
+    }
+    let (elems, bytes) = block_geometry(dtype).ok_or_else(|| format!("unknown dtype {}", dtype))?;
+    let elems = elems as usize;
+    let bytes = bytes as usize;
+    if !n_in.is_multiple_of(elems) {
+        return Err(format!(
+            "n_in {} not a multiple of block size {}",
+            n_in, elems
+        ));
+    }
+    let nb = n_in / elems;
+    let col_bytes = nb * bytes;
+    let need_w = n_out
+        .checked_mul(col_bytes)
+        .ok_or("matmul_q: weight size overflow")?;
+    if w.len() < need_w {
+        return Err(format!(
+            "matmul_q: weight data shorter than n_in*n_out ({} < {})",
+            w.len(),
+            need_w
+        ));
+    }
+    // Same parallel shape as matvec_q: split OUTPUT COLUMNS, each worker
+    // loops over all B rows for its columns. Per-(row, column) accumulation
+    // order is untouched, so results are independent of thread count.
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    if parallel_enough(n_out * col_bytes) {
+        let out = ParOut(std::cell::UnsafeCell::new(y));
+        let cc = chunk_cols(col_bytes);
+        let err = &failed;
+        crate::pool::parallel_for(n_out, cc, &|start, end| {
+            let mut scr = vec![0f32; elems];
+            let mut acc = vec![0f32; b];
+            for o in start..end {
+                let col = &w[o * col_bytes..(o + 1) * col_bytes];
+                match column_dot_rows(dtype, col, x, b, n_in, nb, elems, bytes, &mut scr, &mut acc)
+                {
+                    Ok(()) => {
+                        for (r, &v) in acc.iter().enumerate() {
+                            out.set(r * n_out + o, v);
+                        }
+                    }
+                    Err(()) => err.store(true, std::sync::atomic::Ordering::Relaxed),
+                }
+            }
+        });
+    } else {
+        let mut scr = vec![0f32; elems];
+        let mut acc = vec![0f32; b];
+        for o in 0..n_out {
+            let col = &w[o * col_bytes..(o + 1) * col_bytes];
+            column_dot_rows(dtype, col, x, b, n_in, nb, elems, bytes, &mut scr, &mut acc)
+                .map_err(|_| "dequant failed during matmul")?;
+            for r in 0..b {
+                y[r * n_out + o] = acc[r];
+            }
+        }
+    }
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("dequant failed during parallel matmul".into());
+    }
+    Ok(())
+}
+
+/// Batched column dot for block-quantised dtypes: dequantise each quant block
+/// into `scr` ONCE, then accumulate it against every row's x segment. The
+/// per-row accumulation sequence (blocks in order, same per-block kernel)
+/// matches `column_dot` exactly, so acc[r] is bit-identical to matvec_q's
+/// output for row r. `acc` (len b) is zeroed here.
+#[allow(clippy::too_many_arguments)]
+fn column_dot_rows(
+    dtype: u32,
+    col: &[u8],
+    x: &[f32],
+    b: usize,
+    n_in: usize,
+    nb: usize,
+    elems: usize,
+    bytes: usize,
+    scr: &mut [f32],
+    acc: &mut [f32],
+) -> Result<(), ()> {
+    acc.iter_mut().for_each(|a| *a = 0.0);
+    if dtype == 8 && crate::simd::have_avx2() {
+        // fused Q8_0: block layout is f16 scale + 32 signed bytes
+        debug_assert_eq!((elems, bytes), (32, 34));
+        for blk in 0..nb {
+            let src = &col[blk * bytes..(blk + 1) * bytes];
+            let d = fp16_to_fp32(u16::from_le_bytes(src[0..2].try_into().unwrap()));
+            for r in 0..b {
+                let xs = &x[r * n_in + blk * elems..r * n_in + (blk + 1) * elems];
+                acc[r] += crate::simd::q8_block_dot(d, &src[2..34], xs);
+            }
+        }
+        return Ok(());
+    }
+    for blk in 0..nb {
+        let src = &col[blk * bytes..(blk + 1) * bytes];
+        if !crate::simd::dequant_block_fast(dtype, src, scr) {
+            dequant_block(dtype, src, scr).map_err(|_| ())?;
+        }
+        for r in 0..b {
+            let xs = &x[r * n_in + blk * elems..r * n_in + (blk + 1) * elems];
+            acc[r] += crate::simd::dot(&scr[..elems], xs);
+        }
+    }
+    Ok(())
+}
+
+/// Batched matvec for elementwise dtypes (F32/F16/BF16). The per-element
+/// weight conversion is amortised across rows; each row's accumulation order
+/// matches `elem_col` exactly (acc += x[i] * v, i ascending).
+fn matmul_elem(
+    dtype: u32,
+    w: &[u8],
+    x: &[f32],
+    y: &mut [f32],
+    b: usize,
+    n_in: usize,
+    n_out: usize,
+) -> Result<(), String> {
+    let esize = if dtype == 0 { 4 } else { 2 };
+    let col_bytes = n_in * esize;
+    let need = n_out
+        .checked_mul(col_bytes)
+        .ok_or("matmul_elem: size overflow")?;
+    if w.len() < need {
+        return Err("matmul_elem: weight data shorter than n_in*n_out".to_string());
+    }
+    if parallel_enough(n_out * col_bytes) {
+        let out = ParOut(std::cell::UnsafeCell::new(y));
+        let cc = chunk_cols(col_bytes);
+        crate::pool::parallel_for(n_out, cc, &|start, end| {
+            let mut acc = vec![0f32; b];
+            for o in start..end {
+                let col = &w[o * col_bytes..(o + 1) * col_bytes];
+                elem_col_rows(dtype, col, x, b, n_in, &mut acc);
+                for (r, &v) in acc.iter().enumerate() {
+                    out.set(r * n_out + o, v);
+                }
+            }
+        });
+    } else {
+        let mut acc = vec![0f32; b];
+        for o in 0..n_out {
+            let col = &w[o * col_bytes..(o + 1) * col_bytes];
+            elem_col_rows(dtype, col, x, b, n_in, &mut acc);
+            for r in 0..b {
+                y[r * n_out + o] = acc[r];
+            }
+        }
+    }
+    Ok(())
+}
+
+fn elem_col_rows(dtype: u32, col: &[u8], x: &[f32], b: usize, n_in: usize, acc: &mut [f32]) {
+    acc.iter_mut().for_each(|a| *a = 0.0);
+    for i in 0..n_in {
+        let v = match dtype {
+            0 => f32::from_le_bytes(col[i * 4..i * 4 + 4].try_into().unwrap()),
+            1 => fp16_to_fp32(u16::from_le_bytes(
+                col[i * 2..i * 2 + 2].try_into().unwrap(),
+            )),
+            _ => bf16_to_fp32(u16::from_le_bytes(
+                col[i * 2..i * 2 + 2].try_into().unwrap(),
+            )),
+        };
+        for r in 0..b {
+            acc[r] += x[r * n_in + i] * v;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,8 +650,122 @@ mod tests {
     const F16_HALF: u16 = 0x3800;
     const F16_ONE: u16 = 0x3c00;
 
+    /// Deterministic f32 stream in [-2, 2) for bit-identity tests.
+    fn prand(seed: u64) -> crate::sampler::SplitMix64 {
+        crate::sampler::SplitMix64::new(seed)
+    }
+
     #[test]
-    fn matvec_matches_dequant_then_dot() {
+    fn matmul_q8_bit_identical_to_matvec() {
+        // synthetic Q8_0 weights [n_in=512, n_out]: valid f16 scales,
+        // pseudo-random i8 values; every matmul row must equal the matching
+        // per-row matvec_q bit-for-bit. Two sizes: below (sequential) and
+        // above PARALLEL_MIN_BYTES (thread-pool) thresholds.
+        for &(n_out, b) in &[(16usize, 8usize), (1024, 3)] {
+            let n_in = 512usize;
+            let col_bytes = (n_in / 32) * 34;
+            let mut w = vec![0u8; n_out * col_bytes];
+            let mut rng = prand(7 + n_out as u64);
+            for o in 0..n_out {
+                for blk in 0..n_in / 32 {
+                    let off = o * col_bytes + blk * 34;
+                    // scale: pick from a few sane f16 values (never NaN/inf)
+                    let scale = [F16_HALF, F16_ONE, 0x3EAA][((rng.next_u64() >> 3) % 3) as usize];
+                    w[off..off + 2].copy_from_slice(&scale.to_le_bytes());
+                    for i in 0..32 {
+                        let q = ((rng.next_u64() >> 17) & 0xFF) as i8;
+                        w[off + 2 + i] = q.to_le_bytes()[0];
+                    }
+                }
+            }
+            let mut x = vec![0.0f32; b * n_in];
+            for v in x.iter_mut() {
+                *v = ((rng.next_f64() - 0.5) * 4.0) as f32;
+            }
+            let mut y = vec![0.0f32; b * n_out];
+            matmul_q(8, &w, &x, &mut y, b, n_in, n_out).expect("matmul_q");
+            for r in 0..b {
+                let mut want = vec![0.0f32; n_out];
+                matvec_q(8, &w, &x[r * n_in..(r + 1) * n_in], &mut want, n_in, n_out)
+                    .expect("matvec_q");
+                for o in 0..n_out {
+                    assert_eq!(
+                        y[r * n_out + o].to_bits(),
+                        want[o].to_bits(),
+                        "n_out {} row {} col {}",
+                        n_out,
+                        r,
+                        o
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_elem_bit_identical_to_matvec() {
+        // F32, F16 and BF16: random weights encoded per dtype; matmul rows
+        // must match per-row matvec_q (which routes to matvec_elem) exactly
+        for &dtype in &[0u32, 1, 30] {
+            let (n_in, n_out, b) = (128usize, 7usize, 5usize);
+            let esize = if dtype == 0 { 4 } else { 2 };
+            let col_bytes = n_in * esize;
+            let mut rng = prand(dtype as u64 + 11);
+            let mut w = vec![0u8; n_out * col_bytes];
+            for o in 0..n_out {
+                for i in 0..n_in {
+                    let v = (rng.next_f64() - 0.5) * 2.0;
+                    match dtype {
+                        0 => w[o * col_bytes + i * 4..o * col_bytes + i * 4 + 4]
+                            .copy_from_slice(&(v as f32).to_le_bytes()),
+                        1 => {
+                            let h = crate::dequant::fp32_to_fp16(v as f32);
+                            w[o * col_bytes + i * 2..o * col_bytes + i * 2 + 2]
+                                .copy_from_slice(&h.to_le_bytes());
+                        }
+                        _ => {
+                            // bf16: high 16 bits of the f32
+                            let bits = (v as f32).to_bits() >> 16;
+                            let u = bits as u16;
+                            w[o * col_bytes + i * 2..o * col_bytes + i * 2 + 2]
+                                .copy_from_slice(&u.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let mut x = vec![0.0f32; b * n_in];
+            for v in x.iter_mut() {
+                *v = ((rng.next_f64() - 0.5) * 4.0) as f32;
+            }
+            let mut y = vec![0.0f32; b * n_out];
+            matmul_q(dtype, &w, &x, &mut y, b, n_in, n_out).expect("matmul_q elem");
+            for r in 0..b {
+                let mut want = vec![0.0f32; n_out];
+                matvec_q(
+                    dtype,
+                    &w,
+                    &x[r * n_in..(r + 1) * n_in],
+                    &mut want,
+                    n_in,
+                    n_out,
+                )
+                .expect("matvec_q elem");
+                for o in 0..n_out {
+                    assert_eq!(
+                        y[r * n_out + o].to_bits(),
+                        want[o].to_bits(),
+                        "dtype {} row {} col {}",
+                        dtype,
+                        r,
+                        o
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_matches_dequant_then_dot() {
         // synthetic Q8_0 block: scale 0.5, values 0..31
         let mut w = vec![0u8; 34];
         w[0..2].copy_from_slice(&F16_HALF.to_le_bytes());
