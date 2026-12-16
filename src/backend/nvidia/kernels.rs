@@ -7,6 +7,10 @@
 //! never needs cuda-oxide or nvcc at build time - only a CUDA driver at
 //! runtime. PTX is JIT-compiled by the driver for the local arch; the
 //! checked-in artifact targets sm_89 (rebuild for other arches).
+//!
+//! Parameter marshalling mirrors each kernel's PTX `.param` list: every
+//! slice scalarizes to a (ptr, len) pair of u64 slots, scalars follow in
+//! declaration order. Host-side bounds checks mirror the kernel guards.
 
 use std::os::raw::c_void;
 use std::sync::Arc;
@@ -17,13 +21,20 @@ use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::R;
 
-/// Q8_0 dequant gemv PTX (sm_89). Rebuild via scripts/build-nv-kernels.sh.
-const Q8_GEMV_PTX: &[u8] = include_bytes!("../../../nv-kernels/artifact/qwen4_sm89.ptx");
+/// Q8_0 dequant gemv + elementwise/norm/rope PTX (sm_89). Rebuild via
+/// scripts/build-nv-kernels.sh.
+const KERNELS_PTX: &[u8] = include_bytes!("../../../nv-kernels/artifact/qwen4_sm89.ptx");
+
+const BLOCK: u32 = 256;
 
 pub struct NvKernels {
     #[allow(dead_code)]
     module: Arc<Module>,
     q8_gemv: Function,
+    silu: Function,
+    rms_norm: Function,
+    gdn_l2_norm: Function,
+    rope: Function,
 }
 
 impl NvKernels {
@@ -33,12 +44,41 @@ impl NvKernels {
             .map_err(|e| ModelError(format!("cuda bind: {e:?}")))?;
         let module = gpu
             .ctx
-            .load_module_from_image(Q8_GEMV_PTX)
-            .map_err(|e| ModelError(format!("load q8_gemv module: {e:?}")))?;
-        let q8_gemv = module
-            .load_function("q8_gemv")
-            .map_err(|e| ModelError(format!("resolve q8_gemv: {e:?}")))?;
-        Ok(NvKernels { module, q8_gemv })
+            .load_module_from_image(KERNELS_PTX)
+            .map_err(|e| ModelError(format!("load kernels module: {e:?}")))?;
+        let resolve = |name: &str| {
+            module
+                .load_function(name)
+                .map_err(|e| ModelError(format!("resolve {name}: {e:?}")))
+        };
+        Ok(NvKernels {
+            q8_gemv: resolve("q8_gemv")?,
+            silu: resolve("silu")?,
+            rms_norm: resolve("rms_norm")?,
+            gdn_l2_norm: resolve("gdn_l2_norm")?,
+            rope: resolve("rope")?,
+            module,
+        })
+    }
+
+    /// Launch `f` with `blocks` x 256 threads on the compute stream.
+    fn launch(&self, gpu: &Gpu, f: &Function, blocks: u32, params: &mut [*mut c_void]) -> R<()> {
+        gpu.ctx
+            .bind_to_thread()
+            .map_err(|e| ModelError(format!("cuda bind: {e:?}")))?;
+        let fc = unsafe { f.cu_function() };
+        unsafe {
+            cuda_core::launch_kernel(
+                fc,
+                (blocks.max(1), 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                gpu.stream.cu_stream(),
+                params,
+            )
+        }
+        .map_err(|e| ModelError(format!("kernel launch: {e:?}")))?;
+        Ok(())
     }
 
     /// `out[r] = dot(dequant(w[r, :]), x)` for Q8_0 rows of `nb` 32-element
@@ -67,11 +107,7 @@ impl NvKernels {
                 nb as usize * 32
             )));
         }
-        let threads = out_len * 32;
-        let blocks = (threads.div_ceil(256)) as u32;
-
-        // cuLaunchKernel marshalling: each slice scalarizes to (ptr, len),
-        // then the u32 scalar - matches the PTX .param list exactly.
+        let blocks = (out_len * 32).div_ceil(256) as u32;
         let mut p_w = w.cu_deviceptr();
         let mut p_wl = w_len;
         let mut p_x = x.cu_deviceptr();
@@ -88,22 +124,127 @@ impl NvKernels {
             (&mut p_ol as *mut usize).cast(),
             (&mut p_nb as *mut u32).cast(),
         ];
+        self.launch(gpu, &self.q8_gemv, blocks, &mut params)
+    }
 
-        gpu.ctx
-            .bind_to_thread()
-            .map_err(|e| ModelError(format!("cuda bind: {e:?}")))?;
-        let f = unsafe { self.q8_gemv.cu_function() };
-        unsafe {
-            cuda_core::launch_kernel(
-                f,
-                (blocks, 1, 1),
-                (256, 1, 1),
-                0,
-                gpu.stream.cu_stream(),
-                &mut params,
-            )
+    /// Elementwise SiLU over the whole buffer (one thread per element).
+    pub fn silu(&self, gpu: &Gpu, x: &DeviceBuffer<f32>, out: &mut DeviceBuffer<f32>) -> R<()> {
+        if x.len() < out.len() {
+            return Err(ModelError("silu: x shorter than out".into()));
         }
-        .map_err(|e| ModelError(format!("q8_gemv launch: {e:?}")))?;
-        Ok(())
+        let blocks = out.len().div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.silu, blocks, &mut params)
+    }
+
+    /// RMS-norm each row of `n` elements: `out = x * rms_scale(x) * gamma`.
+    /// One 256-thread block per row.
+    pub fn rms_norm(
+        &self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        gamma: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n: u32,
+        eps: f32,
+    ) -> R<()> {
+        let n = n as usize;
+        if n == 0 || !x.len().is_multiple_of(n) || gamma.len() < n || out.len() < x.len() {
+            return Err(ModelError("rms_norm: bad shapes".into()));
+        }
+        let rows = (x.len() / n) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_g = gamma.cu_deviceptr();
+        let mut p_gl = gamma.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_n = n as u32;
+        let mut p_eps = eps;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.rms_norm, rows, &mut params)
+    }
+
+    /// GDN two-step L2 norm per row of `n` elements (mirrors cpu
+    /// `gdn_l2_norm`). One 256-thread block per row.
+    pub fn gdn_l2_norm(
+        &self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n: u32,
+        eps: f32,
+    ) -> R<()> {
+        let n = n as usize;
+        if n == 0 || !x.len().is_multiple_of(n) || out.len() < x.len() {
+            return Err(ModelError("gdn_l2_norm: bad shapes".into()));
+        }
+        let rows = (x.len() / n) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_n = n as u32;
+        let mut p_eps = eps;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_l2_norm, rows, &mut params)
+    }
+
+    /// Rotate every `head_dim`-wide head in place (NEOX pairs over the first
+    /// `n_rot` dims). One thread per head.
+    pub fn rope(
+        &self,
+        gpu: &Gpu,
+        x: &mut DeviceBuffer<f32>,
+        head_dim: u32,
+        n_rot: u32,
+        pos: u32,
+        theta_scale: f32,
+    ) -> R<()> {
+        if head_dim == 0 || !x.len().is_multiple_of(head_dim as usize) {
+            return Err(ModelError("rope: bad head_dim".into()));
+        }
+        let heads = x.len() / head_dim as usize;
+        let blocks = heads.div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_hd = head_dim;
+        let mut p_nr = n_rot;
+        let mut p_pos = pos;
+        let mut p_ts = theta_scale;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_hd as *mut u32).cast(),
+            (&mut p_nr as *mut u32).cast(),
+            (&mut p_pos as *mut u32).cast(),
+            (&mut p_ts as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.rope, blocks, &mut params)
     }
 }

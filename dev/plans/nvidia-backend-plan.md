@@ -175,6 +175,20 @@ GDN -> MoE -> HC -> PLE -> output head. Production-quality kernel shapes
 (shared-memory x staging, coalescing, occupancy) come with the layer work;
 the slice kernel intentionally stays naive.
 
+**Batch 1 DONE (2026-12-16): elementwise/norm/rope.** Four kernels added
+to nv-kernels (`silu`, `rms_norm`, `gdn_l2_norm`, `rope`) + host launchers
+in `backend/nvidia/kernels.rs` + differential test `elementwise_norm_rope_match_cpu`
+vs the CPU `kernels` functions on synthetic data: silu 2.3e-7, rms_norm
+3.0e-7, gdn_l2_norm 2.6e-7, rope 0..1.8e-6 (pos 0/5/2051). Norm kernels
+accumulate in f32 (CPU uses f64 for the square sum) - within tolerance by
+design; revisit only if a golden ever flips on a norm. cuda-oxide gotcha
+hit: `#[device]` helpers that call `thread::index_1d` need the attribute;
+block-wide reductions need two barriers (warp butterfly -> thread 0 folds
+8 partials -> barrier -> broadcast via shared slot).
+
+Remaining after batch 1: batched matmuls (the perf-critical ones) ->
+attention/QSA -> GDN -> MoE -> HC -> PLE -> head.
+
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 
