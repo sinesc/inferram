@@ -276,6 +276,23 @@ thresholds relaxed to 1e-4 with that justification in the test.
 Remaining after batch 5: HC -> PLE -> embedding/output head -> QSA
 selection (long contexts), then wire the decode forward (P3).
 
+**Batch 6 DONE (2026-12-16): HC mixers.** Kernels: `hc_grouped_norm`
+(per-stream rms + gamma, one block per stream), `silu_scaled`,
+`hc_mix_mean` (stream mean of xn*sigmoid(gate)), `hc_combine`
+(res += block_out * 2*sigmoid(inject*inv_hc)); plus `q8_gemv_ptr` - a
+pointer-based gemv variant so the forward can address column slices of
+wider resident buffers (the down/inject columns of `hc_*_down_inject`,
+[8192, 260] Q8_0, 8704 B/column) without copying. Real HC dtypes
+verified from the GGUF: down_inject/up Q8_0, norms F32.
+
+Verified on GPU1: hc_grouped_norm BIT-EXACT vs the CPU (f32 square-sum
+happened to match the f64 reference here), silu_scaled 2.2e-7, sliced
+q8_gemv_ptr 1.2e-6..4.4e-5, hc_mix_mean 2.6e-5 / hc_combine 9.6e-5
+(libdevice sigmoid ULPs + FMA contraction, within the near-tie policy).
+
+Remaining after batch 6: PLE -> embedding/output head -> QSA selection
+(long contexts), then wire the decode forward (P3).
+
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 

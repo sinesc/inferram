@@ -913,3 +913,90 @@ pub fn shared_add(out: &mut [f32], sh: &[f32], shgate: &[f32]) {
         unsafe { out[j] = unsafe { out[j] } + unsafe { sh[j] } * g };
     }
 }
+
+// ---- hyper-connection (HC) mixers ------------------------------------------------
+
+/// Grouped rms-norm + gamma over the HC streams: one block (256 threads) per
+/// stream c; `xn[c*n + e] = res[c*n + e] * rms_scale(res[c*n..]) * gamma[c*n
+/// + e]`. n = 2048 (8 elements per thread). Mirrors the grouped-norm section
+/// of the CPU `hc_mix` / `hc_mix_final`.
+#[kernel]
+pub fn hc_grouped_norm(res: &[f32], gamma: &[f32], xn: &mut [f32], n: u32, hc_count: u32, eps: f32) {
+    let gid = thread::index_1d().get();
+    let c = (gid / 256) as u32;
+    let tid = gid % 256;
+    if c < hc_count {
+        let n = n as usize;
+        let base = c as usize * n;
+        let mut acc = 0.0f32;
+        let mut i = tid;
+        while i < n {
+            // SAFETY: base + i < (c+1)*n <= res length
+            let v = unsafe { res[base + i] };
+            acc += v * v;
+            i += 256;
+        }
+        let sum = block_sum_256(acc);
+        let scale = 1.0 / ((sum / n as f32) + eps).sqrt();
+        i = tid;
+        while i < n {
+            // SAFETY: bounds as above
+            unsafe {
+                xn[base + i] = res[base + i] * scale * gamma[base + i];
+            }
+            i += 256;
+        }
+    }
+}
+
+/// In-place `x[i] = silu(x[i] * scale)` (the HC down-projection activation).
+#[kernel]
+pub fn silu_scaled(x: &mut [f32], scale: f32) {
+    let i = thread::index_1d().get();
+    if i < x.len() {
+        // SAFETY: bounds checked
+        let v = unsafe { x[i] } * scale;
+        // SAFETY: bounds checked
+        unsafe { x[i] = v * (1.0 / (1.0 + (-v).exp())) };
+    }
+}
+
+/// `mixed[e] = (sum_c xn[c*n + e] * sigmoid(gate[c*n + e])) * inv_hc`, one
+/// thread per embedding element.
+#[kernel]
+pub fn hc_mix_mean(xn: &[f32], gate: &[f32], mixed: &mut [f32], n: u32, hc_count: u32, inv_hc: f32) {
+    let e = thread::index_1d().get();
+    if e < n as usize {
+        let n = n as usize;
+        let mut s = 0.0f32;
+        let mut c = 0;
+        while c < hc_count as usize {
+            // SAFETY: c*n + e < hc_count*n = buffer length
+            let g = unsafe { gate[c * n + e] };
+            // SAFETY: as above
+            s += unsafe { xn[c * n + e] } * (1.0 / (1.0 + (-g).exp()));
+            c += 1;
+        }
+        // SAFETY: e < n = mixed length
+        unsafe { mixed[e] = s * inv_hc };
+    }
+}
+
+/// HC combine: `res[c*n + e] += block_out[e] * 2*sigmoid(inject[c] * inv_hc)`.
+/// One thread per (stream, element).
+#[kernel]
+pub fn hc_combine(res: &mut [f32], block_out: &[f32], inject: &[f32], n: u32, hc_count: u32, inv_hc: f32) {
+    let i = thread::index_1d().get();
+    let total = hc_count as usize * n as usize;
+    if i < total {
+        let n = n as usize;
+        let c = i / n;
+        let e = i % n;
+        // SAFETY: c < hc_count (i < total); e < n
+        let w = 2.0 * (1.0 / (1.0 + (-unsafe { inject[c] } * inv_hc).exp()));
+        // SAFETY: e < n = block_out length
+        let bo = unsafe { block_out[e] };
+        // SAFETY: i < total = res length
+        unsafe { res[i] = unsafe { res[i] } + bo * w };
+    }
+}

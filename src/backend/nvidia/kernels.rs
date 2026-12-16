@@ -52,6 +52,10 @@ pub struct NvKernels {
     vec_dot: Function,
     weighted_add: Function,
     shared_add: Function,
+    hc_grouped_norm: Function,
+    silu_scaled: Function,
+    hc_mix_mean: Function,
+    hc_combine: Function,
 }
 
 impl NvKernels {
@@ -91,6 +95,10 @@ impl NvKernels {
             vec_dot: resolve("vec_dot")?,
             weighted_add: resolve("weighted_add")?,
             shared_add: resolve("shared_add")?,
+            hc_grouped_norm: resolve("hc_grouped_norm")?,
+            silu_scaled: resolve("silu_scaled")?,
+            hc_mix_mean: resolve("hc_mix_mean")?,
+            hc_combine: resolve("hc_combine")?,
             module,
         })
     }
@@ -969,5 +977,182 @@ impl NvKernels {
             (&mut p_gl as *mut usize).cast(),
         ];
         self.launch(gpu, &self.shared_add, blocks, &mut params)
+    }
+
+    /// Grouped rms-norm + gamma over the HC streams (one block per stream).
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn hc_grouped_norm(
+        &self,
+        gpu: &Gpu,
+        res: &DeviceBuffer<f32>,
+        gamma: &DeviceBuffer<f32>,
+        xn: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        eps: f32,
+    ) -> R<()> {
+        let total = (hc_count * n) as usize;
+        if res.len() < total || gamma.len() < total || xn.len() < total {
+            return Err(ModelError("hc_grouped_norm: bad shapes".into()));
+        }
+        let mut p_r = res.cu_deviceptr();
+        let mut p_rl = res.len();
+        let mut p_g = gamma.cu_deviceptr();
+        let mut p_gl = gamma.len();
+        let mut p_x = xn.cu_deviceptr();
+        let mut p_xl = xn.len();
+        let mut p_n = n;
+        let mut p_c = hc_count;
+        let mut p_eps = eps;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_c as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.hc_grouped_norm, hc_count, &mut params)
+    }
+
+    /// In-place `x[i] = silu(x[i] * scale)`.
+    pub fn silu_scaled(&self, gpu: &Gpu, x: &mut DeviceBuffer<f32>, scale: f32) -> R<()> {
+        let blocks = x.len().div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_s = scale;
+        let mut params: [*mut c_void; 3] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_s as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.silu_scaled, blocks, &mut params)
+    }
+
+    /// `mixed[e] = (sum_c xn[c*n+e] * sigmoid(gate[c*n+e])) * inv_hc`.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn hc_mix_mean(
+        &self,
+        gpu: &Gpu,
+        xn: &DeviceBuffer<f32>,
+        gate: &DeviceBuffer<f32>,
+        mixed: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        inv_hc: f32,
+    ) -> R<()> {
+        let total = (hc_count * n) as usize;
+        if xn.len() < total || gate.len() < total || mixed.len() < n as usize {
+            return Err(ModelError("hc_mix_mean: bad shapes".into()));
+        }
+        let blocks = n.div_ceil(256);
+        let mut p_x = xn.cu_deviceptr();
+        let mut p_xl = xn.len();
+        let mut p_g = gate.cu_deviceptr();
+        let mut p_gl = gate.len();
+        let mut p_m = mixed.cu_deviceptr();
+        let mut p_ml = mixed.len();
+        let mut p_n = n;
+        let mut p_c = hc_count;
+        let mut p_ihc = inv_hc;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_m as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ml as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_c as *mut u32).cast(),
+            (&mut p_ihc as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.hc_mix_mean, blocks, &mut params)
+    }
+
+    /// `res[c*n+e] += block_out[e] * 2*sigmoid(inject[c]*inv_hc)`.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn hc_combine(
+        &self,
+        gpu: &Gpu,
+        res: &mut DeviceBuffer<f32>,
+        block_out: &DeviceBuffer<f32>,
+        inject: &DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        inv_hc: f32,
+    ) -> R<()> {
+        let total = (hc_count * n) as usize;
+        if res.len() < total || block_out.len() < n as usize || inject.len() < hc_count as usize {
+            return Err(ModelError("hc_combine: bad shapes".into()));
+        }
+        let blocks = total.div_ceil(256) as u32;
+        let mut p_r = res.cu_deviceptr();
+        let mut p_rl = res.len();
+        let mut p_b = block_out.cu_deviceptr();
+        let mut p_bl = block_out.len();
+        let mut p_i = inject.cu_deviceptr();
+        let mut p_il = inject.len();
+        let mut p_n = n;
+        let mut p_c = hc_count;
+        let mut p_ihc = inv_hc;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_i as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_il as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_c as *mut u32).cast(),
+            (&mut p_ihc as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.hc_combine, blocks, &mut params)
+    }
+
+    /// Pointer-based Q8_0 gemv: same as `q8_gemv` but the weight matrix is a
+    /// raw device pointer + length, so callers can address column slices of
+    /// a larger resident buffer (e.g. the down/inject columns of
+    /// `hc_*_down_inject`) without copying.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn q8_gemv_ptr(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        let (x_len, out_len) = (x.len(), out.len());
+        if w_len < out_len * nb as usize * 34 {
+            return Err(ModelError(format!(
+                "q8_gemv_ptr: w has {w_len} bytes, need {}",
+                out_len * nb as usize * 34
+            )));
+        }
+        if x_len < nb as usize * 32 {
+            return Err(ModelError("q8_gemv_ptr: x too short".into()));
+        }
+        let blocks = (out_len * 32).div_ceil(256) as u32;
+        let mut p_w = w;
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x_len;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out_len;
+        let mut p_nb = nb;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv, blocks, &mut params)
     }
 }

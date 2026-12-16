@@ -994,3 +994,216 @@ fn moe_step_matches_cpu() {
 
     eprintln!("PASS moe_step_matches_cpu");
 }
+
+#[test]
+fn hc_step_matches_cpu() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::cpu::kernels::{matvec_q, rms_scale, sigmoid, silu};
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    const N: usize = 2048; // n_embd
+    const HC: usize = 4; // hc_count
+    const LR: usize = 256; // hc_low_rank
+    const INV_HC: f32 = 0.25;
+    const EPS: f32 = 1e-5;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let rand = |n: usize, seed: u32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    };
+    let max_rel = |cpu: &[f32], gpu: &[f32]| -> f32 {
+        let mut m = 0.0f32;
+        for (&g, &c) in gpu.iter().zip(cpu) {
+            m = m.max((g - c).abs() / c.abs().max(1e-3));
+        }
+        m
+    };
+
+    // ---- 1. grouped norm (CPU sums squares in f64; kernel in f32)
+    let res = rand(HC * N, 11);
+    let gamma = rand(HC * N, 22);
+    let mut xn_cpu = vec![0.0f32; HC * N];
+    for c in 0..HC {
+        let s = rms_scale(&res[c * N..(c + 1) * N], EPS);
+        for e in 0..N {
+            xn_cpu[c * N + e] = res[c * N + e] * s * gamma[c * N + e];
+        }
+    }
+    let res_dev = DeviceBuffer::from_host(&gpu.stream, &res).expect("h2d");
+    let gamma_dev = DeviceBuffer::from_host(&gpu.stream, &gamma).expect("h2d");
+    let mut xn_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, HC * N).expect("alloc");
+    kernels
+        .hc_grouped_norm(
+            &gpu,
+            &res_dev,
+            &gamma_dev,
+            &mut xn_dev,
+            N as u32,
+            HC as u32,
+            EPS,
+        )
+        .expect("hc_grouped_norm");
+    let xn_gpu = xn_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&xn_cpu, &xn_gpu);
+    eprintln!("hc_grouped_norm max rel err: {e:.3e}");
+    assert!(e < 1e-5, "hc_grouped_norm diverges: {e}");
+
+    // ---- 2. silu_scaled
+    let x = rand(LR, 33);
+    let mut x_cpu = x.clone();
+    for v in x_cpu.iter_mut() {
+        *v = silu(*v * INV_HC);
+    }
+    let mut x_dev = DeviceBuffer::from_host(&gpu.stream, &x).expect("h2d");
+    kernels
+        .silu_scaled(&gpu, &mut x_dev, INV_HC)
+        .expect("silu_scaled");
+    let x_gpu = x_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&x_cpu, &x_gpu);
+    eprintln!("silu_scaled max rel err: {e:.3e}");
+    assert!(e < 1e-6, "silu_scaled diverges: {e}");
+
+    // ---- 3. q8_gemv_ptr on a column slice of a wider buffer
+    //   synthetic hc_down_inject: 260 cols x 8192 elems, Q8_0 (34B blocks)
+    let cols = 260usize;
+    let col_elems = LR * 32; // 8192
+    let nb = (col_elems / 32) as u32; // 256
+    let col_bytes = col_elems / 32 * 34; // 8704
+    let d_bits: u16 = 0x2400;
+    let mut w: Vec<u8> = Vec::with_capacity(cols * col_bytes);
+    for col in 0..cols {
+        for b in 0..nb as usize {
+            w.extend_from_slice(&d_bits.to_le_bytes());
+            for j in 0..32 {
+                let v = ((col as u32)
+                    .wrapping_mul(1103515245)
+                    .wrapping_add((b * 32 + j) as u32 * 12345)
+                    % 251) as f32
+                    / 125.0
+                    - 1.0;
+                let q = (v / 0.015625).round().clamp(-127.0, 127.0) as i8;
+                w.push(q as u8);
+            }
+        }
+    }
+    let xn = rand(col_elems, 44);
+    let mut y_cpu = vec![0.0f32; LR];
+    matvec_q(8, &w[..LR * col_bytes], &xn, &mut y_cpu, col_elems, LR).expect("cpu down");
+    let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("h2d");
+    let xn_dev = DeviceBuffer::from_host(&gpu.stream, &xn).expect("h2d");
+    // (a) down columns 0..256 via q8_gemv_ptr on the full buffer base
+    let mut y_gpu = DeviceBuffer::<f32>::zeroed(&gpu.stream, LR).expect("alloc");
+    kernels
+        .q8_gemv_ptr(
+            &gpu,
+            w_dev.cu_deviceptr(),
+            LR * col_bytes,
+            &xn_dev,
+            &mut y_gpu,
+            nb,
+        )
+        .expect("q8_gemv_ptr down");
+    let y_gpu_v = y_gpu.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&y_cpu, &y_gpu_v);
+    eprintln!("q8_gemv_ptr down max rel err: {e:.3e}");
+    assert!(e < 1e-4, "q8_gemv_ptr down diverges: {e}");
+
+    // (b) inject columns 256..260 via an offset pointer (4 rows)
+    let mut y_cpu_slice = vec![0.0f32; 4];
+    matvec_q(
+        8,
+        &w[LR * col_bytes..(LR + 4) * col_bytes],
+        &xn,
+        &mut y_cpu_slice,
+        col_elems,
+        4,
+    )
+    .expect("cpu slice");
+    let mut y_slice_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, 4).expect("alloc");
+    kernels
+        .q8_gemv_ptr(
+            &gpu,
+            w_dev.cu_deviceptr() + (LR as u64) * col_bytes as u64,
+            (cols - LR) * col_bytes,
+            &xn_dev,
+            &mut y_slice_dev,
+            nb,
+        )
+        .expect("q8_gemv_ptr slice");
+    let y_slice_gpu = y_slice_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&y_cpu_slice, &y_slice_gpu);
+    eprintln!("q8_gemv_ptr slice max rel err: {e:.3e}");
+    assert!(e < 1e-4, "q8_gemv_ptr slice diverges: {e}");
+
+    // ---- 4. hc_mix_mean
+    let gate = rand(HC * N, 55);
+    let mut mixed_cpu = vec![0.0f32; N];
+    for e_i in 0..N {
+        let mut s = 0.0f32;
+        for c in 0..HC {
+            s += xn[c * N + e_i] * sigmoid(gate[c * N + e_i]);
+        }
+        mixed_cpu[e_i] = s * INV_HC;
+    }
+    let xn2_dev = DeviceBuffer::from_host(&gpu.stream, &xn).expect("h2d");
+    let gate_dev = DeviceBuffer::from_host(&gpu.stream, &gate).expect("h2d");
+    let mut mixed_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, N).expect("alloc");
+    kernels
+        .hc_mix_mean(
+            &gpu,
+            &xn2_dev,
+            &gate_dev,
+            &mut mixed_dev,
+            N as u32,
+            HC as u32,
+            INV_HC,
+        )
+        .expect("hc_mix_mean");
+    let mixed_gpu = mixed_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&mixed_cpu, &mixed_gpu);
+    eprintln!("hc_mix_mean max rel err: {e:.3e}");
+    // libdevice sigmoid ULPs + possible FMA contraction of the mean's
+    // mul-add; near-zero means amplify under the floor metric
+    assert!(e < 1e-4, "hc_mix_mean diverges: {e}");
+
+    // ---- 5. hc_combine (FMA contraction on device => small tolerance)
+    let block_out = rand(N, 66);
+    let inject = rand(HC, 77);
+    let mut res2_cpu = res.clone();
+    for c in 0..HC {
+        let w_c = 2.0 * sigmoid(inject[c] * INV_HC);
+        for e_i in 0..N {
+            res2_cpu[c * N + e_i] += block_out[e_i] * w_c;
+        }
+    }
+    let mut res2_dev = DeviceBuffer::from_host(&gpu.stream, &res).expect("h2d");
+    let bo_dev = DeviceBuffer::from_host(&gpu.stream, &block_out).expect("h2d");
+    let inj_dev = DeviceBuffer::from_host(&gpu.stream, &inject).expect("h2d");
+    kernels
+        .hc_combine(
+            &gpu,
+            &mut res2_dev,
+            &bo_dev,
+            &inj_dev,
+            N as u32,
+            HC as u32,
+            INV_HC,
+        )
+        .expect("hc_combine");
+    let res2_gpu = res2_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&res2_cpu, &res2_gpu);
+    eprintln!("hc_combine max rel err: {e:.3e}");
+    assert!(e < 1e-4, "hc_combine diverges: {e}");
+
+    eprintln!("PASS hc_step_matches_cpu");
+}
