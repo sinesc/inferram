@@ -591,3 +591,229 @@ fn attention_dense_matches_cpu() {
 
     eprintln!("PASS attention_dense_matches_cpu");
 }
+
+#[test]
+fn gdn_step_matches_cpu() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::cpu::kernels::softplus;
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    // model GDN geometry
+    const ST: usize = 128;
+    const KH: usize = 16;
+    const VH: usize = 32;
+    const CH: usize = 8192; // q 2048 | k 2048 | v 4096
+    const KERN: usize = 4;
+    const EPS: f32 = 1e-5;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let rand = |n: usize, seed: u32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    };
+    let max_rel = |cpu: &[f32], gpu: &[f32]| -> f32 {
+        let mut m = 0.0f32;
+        for (&g, &c) in gpu.iter().zip(cpu) {
+            m = m.max((g - c).abs() / c.abs().max(1e-3));
+        }
+        m
+    };
+
+    // ---- 1. conv + silu
+    let hist0: Vec<f32> = rand((KERN - 1) * CH, 11);
+    let qkv = rand(CH, 22);
+    let w = rand(KERN * CH, 33);
+    let mut conv_cpu = vec![0.0f32; CH];
+    for c in 0..CH {
+        let mut acc = 0.0f32;
+        for k in 0..KERN {
+            let v = if k + 1 < KERN {
+                hist0[k * CH + c]
+            } else {
+                qkv[c]
+            };
+            acc += w[k * CH + c] * v;
+        }
+        conv_cpu[c] = acc * (1.0 / (1.0 + (-acc).exp()));
+    }
+    let mut hist_dev = DeviceBuffer::from_host(&gpu.stream, &hist0).expect("h2d");
+    let qkv_dev = DeviceBuffer::from_host(&gpu.stream, &qkv).expect("h2d");
+    let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("h2d");
+    let mut conv_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, CH).expect("alloc");
+    kernels
+        .gdn_conv(
+            &gpu,
+            &mut conv_dev,
+            &mut hist_dev,
+            &qkv_dev,
+            &w_dev,
+            CH as u32,
+            KERN as u32,
+        )
+        .expect("gdn_conv");
+    let conv_gpu = conv_dev.to_host_vec(&gpu.stream).expect("d2h");
+    // conv output is O(1-4): judge by ABSOLUTE error (the |y|-relative metric
+    // over-amplifies near-zero silu outputs; libdevice exp is ULP-level)
+    let e_abs = conv_cpu
+        .iter()
+        .zip(&conv_gpu)
+        .map(|(&c, &g)| (g - c).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("gdn_conv max abs err: {e_abs:.3e}");
+    assert!(e_abs < 1e-5, "gdn_conv diverges: {e_abs}");
+
+    // ---- 2. fused history shift must be an exact copy
+    let hist_gpu = hist_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let mut hist_cpu = hist0.clone();
+    hist_cpu.copy_within(CH..(KERN - 1) * CH, 0);
+    hist_cpu[(KERN - 1) * CH - CH..(KERN - 1) * CH].copy_from_slice(&qkv);
+    assert_eq!(hist_cpu, hist_gpu, "fused hist shift not exact");
+    eprintln!("fused hist shift: exact");
+
+    // ---- 3. beta / g
+    let beta_raw = rand(VH, 44);
+    let alpha_raw = rand(VH, 55);
+    let dt_bias = rand(VH, 66);
+    let ssm_a = rand(VH, 77);
+    let mut beta_cpu = vec![0.0f32; VH];
+    let mut g_cpu = vec![0.0f32; VH];
+    for h in 0..VH {
+        beta_cpu[h] = 1.0 / (1.0 + (-beta_raw[h]).exp());
+        g_cpu[h] = softplus(alpha_raw[h] + dt_bias[h]) * ssm_a[h];
+    }
+    let br_dev = DeviceBuffer::from_host(&gpu.stream, &beta_raw).expect("h2d");
+    let ar_dev = DeviceBuffer::from_host(&gpu.stream, &alpha_raw).expect("h2d");
+    let db_dev = DeviceBuffer::from_host(&gpu.stream, &dt_bias).expect("h2d");
+    let sa_dev = DeviceBuffer::from_host(&gpu.stream, &ssm_a).expect("h2d");
+    let mut beta_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, VH).expect("alloc");
+    let mut g_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, VH).expect("alloc");
+    kernels
+        .gdn_beta_g(
+            &gpu,
+            &br_dev,
+            &ar_dev,
+            &db_dev,
+            &sa_dev,
+            &mut beta_dev,
+            &mut g_dev,
+            VH as u32,
+        )
+        .expect("gdn_beta_g");
+    let beta_gpu = beta_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let g_gpu = g_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&beta_cpu, &beta_gpu).max(max_rel(&g_cpu, &g_gpu));
+    eprintln!("gdn_beta_g max rel err: {e:.3e}");
+    assert!(e < 1e-6, "gdn_beta_g diverges: {e}");
+
+    // ---- 4. recurrence (the core; same op order as the CPU, exp aside)
+    let mut state_cpu: Vec<f32> = rand(VH * ST * ST, 88);
+    let qn = rand(KH * ST, 99);
+    let kn = rand(KH * ST, 111);
+    let vv = rand(VH * ST, 122);
+    let beta = beta_cpu.clone();
+    let g = g_cpu.clone();
+    let qscale = 1.0 / (ST as f32).sqrt();
+    let mut out_cpu = vec![0.0f32; VH * ST];
+    for h in 0..VH {
+        let qh = &qn[(h % KH) * ST..(h % KH + 1) * ST];
+        let kv_ = &kn[(h % KH) * ST..(h % KH + 1) * ST];
+        let vh_ = &vv[h * ST..(h + 1) * ST];
+        let s = &mut state_cpu[h * ST * ST..(h + 1) * ST * ST];
+        let decay = g[h].exp();
+        for v in s.iter_mut() {
+            *v *= decay;
+        }
+        let mut d = [0.0f32; ST];
+        for j in 0..ST {
+            let row = &s[j * ST..(j + 1) * ST];
+            let mut sk = 0.0f32;
+            for i in 0..ST {
+                sk += row[i] * kv_[i];
+            }
+            d[j] = (vh_[j] - sk) * beta[h];
+        }
+        for j in 0..ST {
+            let row = &mut s[j * ST..(j + 1) * ST];
+            for i in 0..ST {
+                row[i] += kv_[i] * d[j];
+            }
+        }
+        for j in 0..ST {
+            let row = &s[j * ST..(j + 1) * ST];
+            let mut o = 0.0f32;
+            for i in 0..ST {
+                o += row[i] * qh[i];
+            }
+            out_cpu[h * ST + j] = o * qscale;
+        }
+    }
+    // NOTE: state_cpu was mutated by the reference loop above - upload a
+    // pristine copy so the kernel applies exactly one step
+    let state_init: Vec<f32> = rand(VH * ST * ST, 88);
+    let mut state_dev = DeviceBuffer::from_host(&gpu.stream, &state_init).expect("h2d");
+    let qn_dev = DeviceBuffer::from_host(&gpu.stream, &qn).expect("h2d");
+    let kn_dev = DeviceBuffer::from_host(&gpu.stream, &kn).expect("h2d");
+    let vv_dev = DeviceBuffer::from_host(&gpu.stream, &vv).expect("h2d");
+    let beta_dev = DeviceBuffer::from_host(&gpu.stream, &beta).expect("h2d");
+    let g_dev = DeviceBuffer::from_host(&gpu.stream, &g).expect("h2d");
+    let mut out_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, VH * ST).expect("alloc");
+    kernels
+        .gdn_recurrence(
+            &gpu,
+            &mut state_dev,
+            &qn_dev,
+            &kn_dev,
+            &vv_dev,
+            &beta_dev,
+            &g_dev,
+            &mut out_dev,
+            ST as u32,
+            KH as u32,
+            VH as u32,
+        )
+        .expect("gdn_recurrence");
+    let out_gpu = out_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let state_gpu = state_dev.to_host_vec(&gpu.stream).expect("d2h");
+    // absolute error: state/out magnitudes are O(10-50) and the only numeric
+    // difference is exp(g) (libdevice vs glibc, ~1 ULP -> decay ~1e-7 rel);
+    // the |y|-relative metric over-amplifies near-zero elements.
+    let max_abs = |cpu: &[f32], gpu: &[f32]| -> f32 {
+        cpu.iter()
+            .zip(gpu)
+            .map(|(&c, &g)| (g - c).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let e_out = max_abs(&out_cpu, &out_gpu);
+    let e_state = max_abs(&state_cpu, &state_gpu);
+    eprintln!("gdn_recurrence max abs err: out {e_out:.3e} state {e_state:.3e}");
+    assert!(e_out < 1e-4 && e_state < 1e-4, "gdn_recurrence diverges");
+
+    // ---- 5. sigmoid_mul (gated-norm tail)
+    let x = rand(VH * ST, 133);
+    let z = rand(VH * ST, 144);
+    let mut x_cpu = x.clone();
+    for (xi, &zi) in x_cpu.iter_mut().zip(&z) {
+        *xi *= 1.0 / (1.0 + (-zi).exp());
+    }
+    let mut x_dev = DeviceBuffer::from_host(&gpu.stream, &x).expect("h2d");
+    let z_dev = DeviceBuffer::from_host(&gpu.stream, &z).expect("h2d");
+    kernels
+        .sigmoid_mul(&gpu, &mut x_dev, &z_dev)
+        .expect("sigmoid_mul");
+    let x_gpu = x_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&x_cpu, &x_gpu);
+    eprintln!("sigmoid_mul max rel err: {e:.3e}");
+    assert!(e < 1e-6, "sigmoid_mul diverges: {e}");
+
+    let _ = EPS;
+    eprintln!("PASS gdn_step_matches_cpu");
+}

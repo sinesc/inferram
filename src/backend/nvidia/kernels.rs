@@ -42,6 +42,10 @@ pub struct NvKernels {
     qk_prep: Function,
     kv_append: Function,
     attend_dense: Function,
+    gdn_conv: Function,
+    gdn_beta_g: Function,
+    gdn_recurrence: Function,
+    sigmoid_mul: Function,
 }
 
 impl NvKernels {
@@ -71,6 +75,10 @@ impl NvKernels {
             qk_prep: resolve("qk_prep")?,
             kv_append: resolve("kv_append")?,
             attend_dense: resolve("attend_dense")?,
+            gdn_conv: resolve("gdn_conv")?,
+            gdn_beta_g: resolve("gdn_beta_g")?,
+            gdn_recurrence: resolve("gdn_recurrence")?,
+            sigmoid_mul: resolve("sigmoid_mul")?,
             module,
         })
     }
@@ -583,5 +591,203 @@ impl NvKernels {
             (&mut p_grp as *mut u32).cast(),
         ];
         self.launch(gpu, &self.attend_dense, n_head, &mut params)
+    }
+
+    /// Causal depthwise conv + silu over [hist | qkv], fused with the
+    /// history shift (one thread per channel; race-free by column ownership).
+    /// Mirrors the conv section of the CPU `ssm_step` plus its shift.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn gdn_conv(
+        &self,
+        gpu: &Gpu,
+        conv_out: &mut DeviceBuffer<f32>,
+        hist: &mut DeviceBuffer<f32>,
+        qkv: &DeviceBuffer<f32>,
+        w: &DeviceBuffer<f32>,
+        ch: u32,
+        kern: u32,
+    ) -> R<()> {
+        let hist_elems = (kern - 1) * ch;
+        if conv_out.len() < ch as usize
+            || hist.len() < hist_elems as usize
+            || qkv.len() < ch as usize
+            || w.len() < (kern * ch) as usize
+        {
+            return Err(ModelError("gdn_conv: bad shapes".into()));
+        }
+        let blocks = ch.div_ceil(256);
+        let mut p_co = conv_out.cu_deviceptr();
+        let mut p_col = conv_out.len();
+        let mut p_h = hist.cu_deviceptr();
+        let mut p_hl = hist.len();
+        let mut p_q = qkv.cu_deviceptr();
+        let mut p_ql = qkv.len();
+        let mut p_w = w.cu_deviceptr();
+        let mut p_wl = w.len();
+        let mut p_ch = ch;
+        let mut p_k = kern;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_co as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_col as *mut usize).cast(),
+            (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_hl as *mut usize).cast(),
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_ch as *mut u32).cast(),
+            (&mut p_k as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_conv, blocks, &mut params)
+    }
+
+    /// beta = sigmoid(beta_raw), g = softplus(alpha + dt_bias) * ssm_a.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn gdn_beta_g(
+        &self,
+        gpu: &Gpu,
+        beta_raw: &DeviceBuffer<f32>,
+        alpha_raw: &DeviceBuffer<f32>,
+        dt_bias: &DeviceBuffer<f32>,
+        ssm_a: &DeviceBuffer<f32>,
+        beta: &mut DeviceBuffer<f32>,
+        g: &mut DeviceBuffer<f32>,
+        vh: u32,
+    ) -> R<()> {
+        let n = vh as usize;
+        if beta_raw.len() < n
+            || alpha_raw.len() < n
+            || dt_bias.len() < n
+            || ssm_a.len() < n
+            || beta.len() < n
+            || g.len() < n
+        {
+            return Err(ModelError("gdn_beta_g: bad shapes".into()));
+        }
+        let blocks = n.div_ceil(256) as u32;
+        let mut p_br = beta_raw.cu_deviceptr();
+        let mut p_brl = beta_raw.len();
+        let mut p_ar = alpha_raw.cu_deviceptr();
+        let mut p_arl = alpha_raw.len();
+        let mut p_db = dt_bias.cu_deviceptr();
+        let mut p_dbl = dt_bias.len();
+        let mut p_sa = ssm_a.cu_deviceptr();
+        let mut p_sal = ssm_a.len();
+        let mut p_b = beta.cu_deviceptr();
+        let mut p_bl = beta.len();
+        let mut p_g = g.cu_deviceptr();
+        let mut p_gl = g.len();
+        let mut p_vh = vh;
+        let mut params: [*mut c_void; 13] = [
+            (&mut p_br as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_brl as *mut usize).cast(),
+            (&mut p_ar as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_arl as *mut usize).cast(),
+            (&mut p_db as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_dbl as *mut usize).cast(),
+            (&mut p_sa as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sal as *mut usize).cast(),
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_vh as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_beta_g, blocks, &mut params)
+    }
+
+    /// The delta-rule recurrence for one decode token (two v-heads per
+    /// block). Updates `state` in place and writes the [vh * st] output.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn gdn_recurrence(
+        &self,
+        gpu: &Gpu,
+        state: &mut DeviceBuffer<f32>,
+        qn: &DeviceBuffer<f32>,
+        kn: &DeviceBuffer<f32>,
+        vv: &DeviceBuffer<f32>,
+        beta: &DeviceBuffer<f32>,
+        g: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        st: u32,
+        kh: u32,
+        vh: u32,
+    ) -> R<()> {
+        if st != 128 {
+            return Err(ModelError("gdn_recurrence: st must be 128".into()));
+        }
+        let (st, kh, vh) = (st as usize, kh as usize, vh as usize);
+        if state.len() < vh * st * st
+            || qn.len() < kh * st
+            || kn.len() < kh * st
+            || vv.len() < vh * st
+            || beta.len() < vh
+            || g.len() < vh
+            || out.len() < vh * st
+        {
+            return Err(ModelError("gdn_recurrence: bad shapes".into()));
+        }
+        let blocks = (vh / 2) as u32;
+        let mut p_s = state.cu_deviceptr();
+        let mut p_sl = state.len();
+        let mut p_qn = qn.cu_deviceptr();
+        let mut p_qnl = qn.len();
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_knl = kn.len();
+        let mut p_vv = vv.cu_deviceptr();
+        let mut p_vvl = vv.len();
+        let mut p_b = beta.cu_deviceptr();
+        let mut p_bl = beta.len();
+        let mut p_g = g.cu_deviceptr();
+        let mut p_gl = g.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_st = st as u32;
+        let mut p_kh = kh as u32;
+        let mut p_vh = vh as u32;
+        let mut params: [*mut c_void; 17] = [
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_qn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qnl as *mut usize).cast(),
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_knl as *mut usize).cast(),
+            (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vvl as *mut usize).cast(),
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_st as *mut u32).cast(),
+            (&mut p_kh as *mut u32).cast(),
+            (&mut p_vh as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_recurrence, blocks, &mut params)
+    }
+
+    /// In-place `x[i] *= sigmoid(z[i])`.
+    pub fn sigmoid_mul(
+        &self,
+        gpu: &Gpu,
+        x: &mut DeviceBuffer<f32>,
+        z: &DeviceBuffer<f32>,
+    ) -> R<()> {
+        if x.len() > z.len() {
+            return Err(ModelError("sigmoid_mul: z shorter than x".into()));
+        }
+        let blocks = x.len().div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_z = z.cu_deviceptr();
+        let mut p_zl = z.len();
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_z as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_zl as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.sigmoid_mul, blocks, &mut params)
     }
 }

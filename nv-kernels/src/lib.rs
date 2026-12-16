@@ -522,7 +522,7 @@ pub fn attend_dense(
         while j < 8 {
             let d = lane * 8 + j;
             // SAFETY: c < n_cells; d < 256 = head_dim
-            let kb = unsafe { kv_k[c * n_kv as usize * HD + kvh as usize * HD + d] };
+            let kb = kv_k[c * n_kv as usize * HD + kvh as usize * HD + d];
             let kf = cuda_device::convert::cvt_f32_f16x2_lo(kb as u32);
             // SAFETY: d < HD = shared size
             partial += unsafe { SQ[d] } * kf;
@@ -583,4 +583,181 @@ pub fn attend_dense(
     let gate = qg[h * 2 * HD + HD + tid];
     // SAFETY: out has n_head * HD elements; h < n_head
     out[h * HD + tid] = acc * (1.0 / (1.0 + (-gate).exp()));
+}
+
+// ---- GDN (delta-rule SSM) decode step ------------------------------------------
+
+/// Causal depthwise conv + silu over [hist | qkv], fused with the history
+/// shift: one thread per channel. The thread loads ALL of its channel's
+/// history rows first (into registers), computes the conv, then writes the
+/// shifted history - each thread owns its channel column across every row,
+/// so the in-place shift is race-free by construction. `w` is the transposed
+/// conv weight [kern][ch]; `hist` holds the last (kern-1) rows, oldest
+/// first, and becomes [hist[1..], qkv] on return. Mirrors the conv section
+/// of the CPU `ssm_step` plus its history shift. kern must be <= 8.
+#[kernel]
+pub fn gdn_conv(conv_out: &mut [f32], hist: &mut [f32], qkv: &[f32], w: &[f32], ch: u32, kern: u32) {
+    let c = thread::index_1d().get();
+    if c < ch as usize {
+        let kern = kern as usize;
+        let ch = ch as usize;
+        // load this channel's history rows first (shift overwrites them)
+        let mut hv = [0.0f32; 8];
+        let mut k = 0;
+        while k < kern - 1 {
+            // SAFETY: c < ch; hist has (kern-1)*ch elements
+            hv[k] = unsafe { hist[k * ch + c] };
+            k += 1;
+        }
+        let mut acc = 0.0f32;
+        k = 0;
+        while k < kern {
+            // SAFETY: k < kern <= 8; w is [kern][ch]
+            let v = if k + 1 < kern { hv[k] } else { unsafe { qkv[c] } };
+            acc += unsafe { w[k * ch + c] } * v;
+            k += 1;
+        }
+        let x = acc;
+        // SAFETY: c < ch = conv_out length
+        conv_out[c] = x * (1.0 / (1.0 + (-x).exp()));
+        // shift: hist' = [hist[1..], qkv]
+        k = 0;
+        while k < kern - 1 {
+            // SAFETY: c < ch; bounds as above
+            if k + 1 < kern - 1 {
+                unsafe { hist[k * ch + c] = hv[k + 1] };
+            } else {
+                unsafe { hist[k * ch + c] = unsafe { qkv[c] } };
+            }
+            k += 1;
+        }
+    }
+}
+
+/// beta = sigmoid(beta_raw); g = softplus(alpha + dt_bias) * ssm_a (softplus
+/// threshold 20, as the CPU). One thread per v-head.
+#[kernel]
+pub fn gdn_beta_g(
+    beta_raw: &[f32],
+    alpha_raw: &[f32],
+    dt_bias: &[f32],
+    ssm_a: &[f32],
+    beta: &mut [f32],
+    g: &mut [f32],
+    vh: u32,
+) {
+    let h = thread::index_1d().get();
+    if h < vh as usize {
+        // SAFETY: h < vh <= each buffer's length
+        let b = unsafe { beta_raw[h] };
+        let a = unsafe { alpha_raw[h] + unsafe { dt_bias[h] } };
+        let sp = if a > 20.0 { a } else { (1.0 + a.exp()).ln() };
+        let ssm_a_h = unsafe { ssm_a[h] };
+        unsafe {
+            beta[h] = 1.0 / (1.0 + (-b).exp());
+            g[h] = sp * ssm_a_h;
+        }
+    }
+}
+
+/// The delta-rule recurrence for one decode token, two v-heads per 256-thread
+/// block (128 rows each). Per row j of head h's state (layout
+/// S[h*st*st + j*st + i], i contiguous):
+///   decay: S *= exp(g[h]);  sk_j = dot(row_j, k);  d_j = (v_j - sk_j)*beta
+///   S[j] += k * d_j;  o_j = dot(S[j], q) * (1/sqrt(st))
+/// Rows are disjoint per thread, so the fused passes match the CPU's op
+/// order (only exp differs by ~1 ULP). qn/kn are indexed by h % kh (GDN
+/// head sharing); vv/beta/g by h. st must be 128.
+#[kernel]
+pub fn gdn_recurrence(
+    state: &mut [f32],
+    qn: &[f32],
+    kn: &[f32],
+    vv: &[f32],
+    beta: &[f32],
+    g: &[f32],
+    out: &mut [f32],
+    st: u32,
+    kh: u32,
+    vh: u32,
+) {
+    const ST: usize = 128;
+    let gid = thread::index_1d().get();
+    let block = gid / 256;
+    let tid = gid % 256;
+    let hl = tid / ST; // which of the two heads in this block
+    let j = tid % ST; // the row this thread owns
+    let h = (block * 2 + hl) as u32;
+    if h < vh {
+        let khead = (h % kh) as usize;
+        // stage q/k/v for both heads in this block: every thread stages its
+        // own head's slice (thread tid -> head hl = tid/128, dim j = tid%128)
+        static mut SK: SharedArray<f32, { 2 * ST }> = SharedArray::UNINIT;
+        static mut SQ: SharedArray<f32, { 2 * ST }> = SharedArray::UNINIT;
+        static mut SV: SharedArray<f32, { 2 * ST }> = SharedArray::UNINIT;
+        static mut SC: SharedArray<f32, 4> = SharedArray::UNINIT; // [beta0,g0,beta1,g1]
+        // SAFETY: kn/qn have kh*st, vv vh*st elements; h < vh checked above
+        unsafe {
+            SK[hl * ST + j] = kn[khead * ST + j];
+            SQ[hl * ST + j] = qn[khead * ST + j];
+            SV[hl * ST + j] = vv[h as usize * ST + j];
+        }
+        if tid < 2 {
+            let hh = (block * 2 + tid) as u32;
+            // SAFETY: hh < vh (host rejects odd vh); beta/g have vh elements
+            unsafe {
+                SC[tid * 2] = beta[hh as usize];
+                SC[tid * 2 + 1] = g[hh as usize].exp();
+            }
+        }
+        thread::sync_threads();
+        let decay = unsafe { SC[hl * 2 + 1] };
+        let beta_h = unsafe { SC[hl * 2] };
+        let k_base = hl * ST;
+        let q_base = hl * ST;
+        let v_base = hl * ST;
+        // SAFETY: h < vh; state slice for head h is st*st elements
+        let s_base = unsafe { h as usize * ST * ST + j * ST };
+        // decay + sk_j in one pass (row j only depends on itself)
+        let mut sk = 0.0f32;
+        let mut i = 0;
+        while i < ST {
+            // SAFETY: i < ST; s_base in bounds
+            let sv = unsafe { state[s_base + i] } * decay;
+            // SAFETY: as above
+            unsafe { state[s_base + i] = sv };
+            // SAFETY: i < ST = staged k length
+            sk += sv * unsafe { SK[k_base + i] };
+            i += 1;
+        }
+        let vj = unsafe { SV[v_base + j] };
+        let d_j = (vj - sk) * beta_h;
+        // rank-1 update + o_j in one pass
+        let mut o_j = 0.0f32;
+        let mut i = 0;
+        while i < ST {
+            // SAFETY: i < ST
+            let sv = unsafe { state[s_base + i] } + unsafe { SK[k_base + i] } * d_j;
+            // SAFETY: as above
+            unsafe { state[s_base + i] = sv };
+            o_j += sv * unsafe { SQ[q_base + i] };
+            i += 1;
+        }
+        let qscale = 1.0 / (st as f32).sqrt();
+        // SAFETY: out has vh*st elements; h < vh
+        out[h as usize * ST + j] = o_j * qscale;
+    }
+}
+
+/// In-place `x[i] *= sigmoid(z[i])` (the gated-norm tail). One thread per
+/// element.
+#[kernel]
+pub fn sigmoid_mul(x: &mut [f32], z: &[f32]) {
+    let i = thread::index_1d().get();
+    if i < x.len() && i < z.len() {
+        // SAFETY: bounds checked
+        let zi = unsafe { z[i] };
+        // SAFETY: bounds checked
+        x[i] = unsafe { x[i] } * (1.0 / (1.0 + (-zi).exp()));
+    }
 }

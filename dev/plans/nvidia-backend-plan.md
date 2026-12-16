@@ -234,6 +234,29 @@ attn_position/attn_attend_cells.
 Remaining after batch 3: QSA selection (blocks past 2051) -> GDN -> MoE
 -> HC -> PLE -> embedding/output head, then wire the decode forward (P3).
 
+**Batch 4 DONE (2026-12-16): GDN decode step.** Kernels: `gdn_conv`
+(causal depthwise conv + silu, FUSED with the history shift - one thread
+per channel loads all its history rows into registers first, so the
+in-place shift is race-free by column ownership; a separate shift kernel
+had a cross-block race and wrong indexing for kern>3), `gdn_beta_g`
+(sigmoid + softplus-threshold-20 gating), `gdn_recurrence` (delta rule:
+decay + sk + rank-1 update + output in fused per-row passes, two v-heads
+per 256-thread block, rows disjoint per thread so the op order matches
+the CPU), `sigmoid_mul` (gated-norm tail). qn/kn reuse the existing
+`gdn_l2_norm` kernel; projections reuse the matvec kernels.
+
+Verified on GPU1 vs host references mirroring ssm_step: conv 3.6e-7 abs,
+shift exact, beta_g 1.7e-7, recurrence 9.5e-7 (out) / 2.9e-6 (state) abs
+- the residual is exp(g) ULP noise (libdevice vs glibc), as predicted by
+the fused-op-order argument. Test-bug lessons: upload a PRISTINE state
+(the reference loop mutates in place); near-zero elements make the
+|y|-relative metric over-amplify - judge state/conv by absolute error.
+A unit-vector probe (q=k=v=e_0, beta=1, g=0) confirmed head pairing and
+state indexing before the full-case debugging.
+
+Remaining after batch 4: MoE -> HC -> PLE -> embedding/output head ->
+QSA selection (long contexts), then wire the decode forward (P3).
+
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 
