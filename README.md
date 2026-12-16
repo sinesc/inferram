@@ -83,7 +83,8 @@ the long-context footprint. Caps beyond `context_length` are rejected at session
 
 Performance knobs: `INFERRAM_THREADS=N` overrides the pool size (default: physical cores -
 SMT siblings hurt this dequant-bound workload); `INFERRAM_PHASES=1` dumps per-phase forward
-timings on `generate`.
+timings on `generate`. Idle pool workers park after ~2 ms (a server between requests uses no
+CPU); wake-up costs a few microseconds.
 
 ## Parity vs the Strata reference
 

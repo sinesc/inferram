@@ -69,6 +69,24 @@ Conclusions:
 > (bit-identity held as designed). Race caught during development: a "done" flag meaning
 > "queue exhausted" let the caller return while a straggler was inside the callback - fixed
 > by counting COMPLETED chunks (caller waits for `chunks` completions).
+>
+> Fix (2026-12-16, "CPU never drops after the first response"): the workers never slept -
+> after 64 spins they called `thread::yield_now()` in a tight loop, and `sched_yield` returns
+> immediately when nothing else is runnable, so one served request pinned every core for the
+> life of the process (measured: 7 worker threads at 99.9% while idle). Workers now spin ~0.75
+> ms, yield until ~2 ms, then PARK on a condvar; publication stores the job pointer and
+> `notify_all`s under the same mutex, and a worker re-checks for work under that lock before
+> waiting, so no publication can be missed (a 50 ms wait timeout is a safety net that re-parks
+> instead of burning a spin cycle). Measured: idle pool = 0.00 cores; 100 parallel regions after
+> 200 ms idle in 242 us; decode throughput unchanged (A/B on the same prompt: 4.97/5.36 tok/s
+> before, 5.55/5.63 after). Guarded by `tests/pool_idle.rs` (per-thread CPU from
+> /proc/self/task, filtered to `inferram-worker` so parallel test threads don't pollute it).
+> Same change also fixed a genuine leak next to it: `moe_step` leaked its per-expert
+> contribution scratch (Box::leak with only a re-borrow at the join, ~2.6 MB per token -
+> gigabytes per minute in the server); it is reclaimed with Box::from_raw now. Measured server
+> growth dropped from ~96 MB to ~5 MB per 48-token request. The remaining ~58 KB/token is the
+> pool's leaked Job per submission (documented in pool.rs; freeing it needs deferred
+> reclamation). `no_per_token_memory_leak` in tests/forward_real.rs guards the MoE path.
 
 New `src/pool.rs`, std-only, ~150 lines:
 
@@ -82,8 +100,9 @@ pub fn parallel_for(n: usize, chunk: usize, f: &(dyn Fn(usize, usize) + Sync));
 
 Design points:
 - Workers spin on an `AtomicUsize` job generation with `_mm_pause`-style spin
-  (`std::hint::spin_loop`), falling back to `thread::yield_now` after ~10k spins; the job
-  completion is an `AtomicBool` the last finisher sets. No condvars in the hot path.
+  (`std::hint::spin_loop`), yield briefly, then park on a condvar (see the 2026-12-16 fix
+  above) - an idle process uses no CPU. The mutex guards sleep/wake only; chunk claiming
+  stays lock-free.
 - Nested `parallel_for` on a worker thread executes sequentially (thread-local depth guard)
   so a parallel matvec inside a parallel head loop can't deadlock or oversubscribe.
 - Pool size 1 (or `INFERRAM_THREADS=1`) short-circuits to a direct sequential call.

@@ -2753,8 +2753,9 @@ impl Model {
         // Leak the contributions box for the duration of the parallel region:
         // SAFETY: parallel_for hands out disjoint (start, end) ranges over
         // expert indices and blocks until every claimed callback returned,
-        // so per-expert slot writes never alias; the leak is reclaimed right
-        // after the join below.
+        // so per-expert slot writes never alias; the box is reclaimed right
+        // after the join below (Box::from_raw, NOT just a reborrow - see the
+        // comment there).
         let leaked: *mut [Vec<f32>] = Box::leak(contribs_vec.into_boxed_slice()) as *mut [_];
         struct ParContribs(std::cell::UnsafeCell<&'static mut [Vec<f32>]>);
         unsafe impl Sync for ParContribs {}
@@ -2834,13 +2835,17 @@ impl Model {
         }
         out.iter_mut().for_each(|v| *v = 0.0);
         // SAFETY: reclaim the leaked slice now that all workers finished
-        // (parallel_for waited for every callback).
-        let contribs: &[Vec<f32>] = unsafe { &*leaked };
-        for slot in contribs {
+        // (parallel_for waited for every callback). This must be from_raw: an
+        // earlier version only re-borrowed it, so every token leaked
+        // n_sel x n_embd f32 per MoE layer - ~2.6 MB/token, i.e. gigabytes per
+        // minute in a running server.
+        let contribs: Box<[Vec<f32>]> = unsafe { Box::from_raw(leaked) };
+        for slot in contribs.iter() {
             for j in 0..a.n_embd {
                 out[j] += slot[j];
             }
         }
+        drop(contribs);
 
         // shared expert: silu(gate)*up -> down, times its own sigmoid gate
         let shg = self.tensor(&format!("{}ffn_gate_shexp.weight", b))?;

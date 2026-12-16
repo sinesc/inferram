@@ -64,3 +64,62 @@ fn forward_small_prompt() {
     assert!(logits2.iter().all(|l| l.is_finite()));
     assert_eq!(s.pos, ids.len() + 1);
 }
+
+/// Anonymous resident memory (kB) of this process, or 0 when unavailable.
+fn rss_anon_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("RssAnon:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Per-token memory growth guard.
+///
+/// The MoE step used to hand its expert-contribution scratch to the pool via
+/// Box::leak and only *re-borrow* it afterwards, so every token leaked
+/// n_expert_used x n_embd f32 per layer - measured ~2.6 MB/token, gigabytes per
+/// minute in a running server. The box is reclaimed now; this asserts the
+/// forward path stays roughly allocation-neutral per token.
+#[test]
+fn no_per_token_memory_leak() {
+    if std::env::var("INFERRAM_RUN_FORWARD").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_RUN_FORWARD=1");
+        return;
+    }
+    let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+    let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+    assert!(Path::new(&trunk).exists(), "trunk GGUF missing");
+    assert!(Path::new(&engram).exists(), "engram GGUF missing");
+
+    let m = Model::open(Path::new(&trunk), Some(Path::new(&engram))).expect("model open");
+    let mut s = Session::new(&m.arch, 2048).expect("session");
+    let ids: Vec<u32> = vec![248045, 8678, 198, 3313, 670, 498, 198, 248068];
+    let mut logits = m.forward(&mut s, &ids).expect("prefill");
+
+    // warm the allocator so first-touch arena growth is not counted
+    for _ in 0..3 {
+        logits = m.forward(&mut s, &[707]).expect("decode");
+    }
+    let n = 8;
+    let before = rss_anon_kb();
+    for _ in 0..n {
+        logits = m.forward(&mut s, &[707]).expect("decode");
+    }
+    let after = rss_anon_kb();
+    let per_token = (after.saturating_sub(before)) as f64 / n as f64;
+    eprintln!(
+        "RssAnon {} -> {} kB over {} tokens = {:.0} kB/token",
+        before, after, n, per_token
+    );
+    assert!(
+        per_token < 256.0,
+        "{:.0} kB of anonymous memory grows per token (leak?)",
+        per_token
+    );
+    assert!(logits.iter().all(|l| l.is_finite()));
+}
