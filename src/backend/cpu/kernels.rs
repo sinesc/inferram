@@ -152,22 +152,26 @@ fn column_dot(
     scr: &mut [f32],
 ) -> Result<f32, ()> {
     let mut acc = 0.0f32;
-    if dtype == 8 && crate::simd::have_avx2() {
+    if dtype == 8 && crate::backend::cpu::simd::have_avx2() {
         // fused Q8_0: block layout is f16 scale + 32 signed bytes
         debug_assert_eq!((elems, bytes), (32, 34));
         for b in 0..nb {
             let src = &col[b * bytes..(b + 1) * bytes];
             let d = fp16_to_fp32(u16::from_le_bytes(src[0..2].try_into().unwrap()));
-            acc += crate::simd::q8_block_dot(d, &src[2..34], &x[b * elems..(b + 1) * elems]);
+            acc += crate::backend::cpu::simd::q8_block_dot(
+                d,
+                &src[2..34],
+                &x[b * elems..(b + 1) * elems],
+            );
         }
         return Ok(acc);
     }
     for b in 0..nb {
         let src = &col[b * bytes..(b + 1) * bytes];
-        if !crate::simd::dequant_block_fast(dtype, src, scr) {
+        if !crate::backend::cpu::simd::dequant_block_fast(dtype, src, scr) {
             dequant_block(dtype, src, scr).map_err(|_| ())?;
         }
-        acc += crate::simd::dot(&scr[..elems], &x[b * elems..(b + 1) * elems]);
+        acc += crate::backend::cpu::simd::dot(&scr[..elems], &x[b * elems..(b + 1) * elems]);
     }
     Ok(acc)
 }
@@ -491,7 +495,7 @@ fn column_dot_rows(
     acc: &mut [f32],
 ) -> Result<(), ()> {
     acc.iter_mut().for_each(|a| *a = 0.0);
-    if dtype == 8 && crate::simd::have_avx2() {
+    if dtype == 8 && crate::backend::cpu::simd::have_avx2() {
         // fused Q8_0: block layout is f16 scale + 32 signed bytes. The batched
         // kernel converts each block once for all rows instead of once per row;
         // bit-identical to the per-row q8_block_dot loop it replaces (see
@@ -500,17 +504,17 @@ fn column_dot_rows(
         // SAFETY: AVX2+FMA detected above. `col` is exactly nb*34 bytes (the
         // caller checked w holds n_out*col_bytes), `x` has b rows of stride
         // n_in, and `acc` has b elements (zeroed above).
-        unsafe { crate::simd::q8_column_blocks(col, x, b, n_in, acc) };
+        unsafe { crate::backend::cpu::simd::q8_column_blocks(col, x, b, n_in, acc) };
         return Ok(());
     }
     for blk in 0..nb {
         let src = &col[blk * bytes..(blk + 1) * bytes];
-        if !crate::simd::dequant_block_fast(dtype, src, scr) {
+        if !crate::backend::cpu::simd::dequant_block_fast(dtype, src, scr) {
             dequant_block(dtype, src, scr).map_err(|_| ())?;
         }
         for r in 0..b {
             let xs = &x[r * n_in + blk * elems..r * n_in + (blk + 1) * elems];
-            acc[r] += crate::simd::dot(&scr[..elems], xs);
+            acc[r] += crate::backend::cpu::simd::dot(&scr[..elems], xs);
         }
     }
     Ok(())
@@ -630,7 +634,8 @@ pub fn matmul_f32(
         assert!(!ta, "matmul_f32: ta with tb not supported");
         for i in 0..m {
             for j in 0..n {
-                c[i * n + j] = crate::simd::dot(&a[i * k..i * k + k], &b[j * k..j * k + k]);
+                c[i * n + j] =
+                    crate::backend::cpu::simd::dot(&a[i * k..i * k + k], &b[j * k..j * k + k]);
             }
         }
     } else {

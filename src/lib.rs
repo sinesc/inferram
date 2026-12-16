@@ -1,15 +1,12 @@
-//! Inferram library: GGUF reading, dequant, model forward, tokenizer, server.
+//! Inferram - Qwen4-35B-A3B (qwen4exp) inference engine.
 
 pub mod arch;
+pub mod backend;
 pub mod dequant;
-pub mod gdn_wy;
 pub mod gguf;
-pub mod kernels;
-pub mod model;
 pub mod pool;
 pub mod sampler;
 pub mod server;
-pub mod simd;
 pub mod template;
 pub mod tokenizer;
 pub mod unicode_tables;

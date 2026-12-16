@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::arch::Arch;
+use crate::backend::cpu::kernels::{self, rms_scale};
 use crate::dequant::{dequant_tensor, fp32_to_fp16};
 use crate::gguf::{GgufFile, TensorInfo};
-use crate::kernels::{self, rms_scale};
 
 /// Pool one block's raw keys (mean -> rms_norm(indexer.k_norm) -> rope at the
 /// block's first position) into `out`. Single implementation shared by the
@@ -863,6 +863,44 @@ impl Session {
         self.ple_hist.iter_mut().for_each(|x| *x = 0.0);
         self.ple_toks.clear();
         self.pos = 0;
+    }
+}
+
+impl crate::backend::BackendSession for Session {
+    fn reset(&mut self) {
+        Session::reset(self)
+    }
+}
+
+impl crate::backend::Backend for Model {
+    fn kind(&self) -> crate::backend::BackendKind {
+        crate::backend::BackendKind::Cpu
+    }
+    fn arch(&self) -> &Arch {
+        &self.arch
+    }
+    fn prefill_batch(&self) -> usize {
+        self.prefill_batch
+    }
+    fn set_prefill_batch(&mut self, n: usize) {
+        self.prefill_batch = n.max(1);
+    }
+    fn new_session(
+        &self,
+        cap: usize,
+    ) -> crate::backend::R<Box<dyn crate::backend::BackendSession>> {
+        Ok(Box::new(Session::new(&self.arch, cap)?))
+    }
+    fn forward(
+        &self,
+        sess: &mut dyn crate::backend::BackendSession,
+        tokens: &[u32],
+    ) -> R<Vec<f32>> {
+        let any: &mut dyn std::any::Any = sess;
+        let s = any
+            .downcast_mut::<Session>()
+            .ok_or_else(|| ModelError("cpu backend: wrong session type".into()))?;
+        Model::forward(self, s, tokens)
     }
 }
 
@@ -1938,13 +1976,13 @@ impl Model {
         // 4. WY prep + scan over full sub-chunks
         let n_full = b / WY_C;
         {
-            let mut sc = crate::gdn_wy::WyScratch::new(n_full, WY_C, kh, vh, st);
-            crate::gdn_wy::gdn_wy_prep_all(
+            let mut sc = crate::backend::cpu::gdn_wy::WyScratch::new(n_full, WY_C, kh, vh, st);
+            crate::backend::cpu::gdn_wy::gdn_wy_prep_all(
                 &kn_all, &qn_all, &beta_all, &g_all, &mut sc, n_full, WY_C, kh, vh, st,
             );
             let sl = &mut sess.ssm[slot];
             for si in 0..n_full {
-                crate::gdn_wy::gdn_wy_scan_step(
+                crate::backend::cpu::gdn_wy::gdn_wy_scan_step(
                     &mut sl.state,
                     &mut o_all[si * WY_C * a.ssm_inner..(si + 1) * WY_C * a.ssm_inner],
                     &conv_out_all,
@@ -2487,7 +2525,7 @@ impl Model {
         for (ci, &s) in selected.iter().enumerate() {
             let base = s as usize * nkv * hd;
             for kvh in 0..nkv {
-                crate::simd::fp16_to_fp32_slice(
+                crate::backend::cpu::simd::fp16_to_fp32_slice(
                     &kv.k[base + kvh * hd..base + (kvh + 1) * hd],
                     &mut kbuf[kvh * hd..(kvh + 1) * hd],
                 );
@@ -2498,7 +2536,7 @@ impl Model {
                     // f32 summation order than the old scalar loop (same
                     // accepted-near-tie-flip policy as the expert quant path;
                     // frozen goldens re-verified after this change).
-                    let dot = crate::simd::dot(q, &kbuf[kvh * hd..(kvh + 1) * hd]);
+                    let dot = crate::backend::cpu::simd::dot(q, &kbuf[kvh * hd..(kvh + 1) * hd]);
                     scores[h * stride + ci] = dot * kq_scale;
                 }
             }
@@ -2509,7 +2547,7 @@ impl Model {
         for (ci, &s) in selected.iter().enumerate() {
             let base = s as usize * nkv * hd;
             for kvh in 0..nkv {
-                crate::simd::fp16_to_fp32_slice(
+                crate::backend::cpu::simd::fp16_to_fp32_slice(
                     &kv.v[base + kvh * hd..base + (kvh + 1) * hd],
                     &mut vbuf[kvh * hd..(kvh + 1) * hd],
                 );

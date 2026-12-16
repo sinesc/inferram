@@ -79,13 +79,13 @@ fn matmul_axpy(
 
     let mut wcol = vec![0.0f32; n_in];
     let mut acc = vec![0.0f32; b_pad];
-    let avx = inferram::simd::have_avx2();
+    let avx = inferram::backend::cpu::simd::have_avx2();
     for o in 0..n_out {
         let col = &w[o * col_bytes..(o + 1) * col_bytes];
         for blk in 0..nb {
             let src = &col[blk * bytes..(blk + 1) * bytes];
             let dst = &mut wcol[blk * elems..(blk + 1) * elems];
-            if !inferram::simd::dequant_block_fast(dtype, src, dst) {
+            if !inferram::backend::cpu::simd::dequant_block_fast(dtype, src, dst) {
                 inferram::dequant::dequant_block(dtype, src, dst).unwrap();
             }
         }
@@ -195,7 +195,8 @@ fn axpy_vs_current() {
             for s in 0..ns {
                 let ws =
                     &all[((rep * ns + s) % nwin) * cbytes..(((rep * ns + s) % nwin) + 1) * cbytes];
-                inferram::kernels::matmul_q(dtype, ws, &x, &mut y1, b, n_in, n_out).unwrap();
+                inferram::backend::cpu::kernels::matmul_q(dtype, ws, &x, &mut y1, b, n_in, n_out)
+                    .unwrap();
             }
             t_cur = t_cur.min(t.elapsed().as_secs_f64() / ns as f64);
             let t = Instant::now();

@@ -1,7 +1,7 @@
 //! Synthetic perf probes for the QSA decode path (no model weights).
 //! Run: cargo test --release --test qsa_bench -- --nocapture
 
-use inferram::model::{qsa_pool_block, qsa_score_and_select};
+use inferram::backend::cpu::model::{qsa_pool_block, qsa_score_and_select};
 
 fn fill_blocks(
     keys: &[f32],
@@ -99,25 +99,25 @@ fn attention_loop_production_shape() {
         for (ci, &s) in selected.iter().enumerate() {
             let base = s as usize * nkv * hd;
             for kvh in 0..nkv {
-                inferram::simd::fp16_to_fp32_slice(
+                inferram::backend::cpu::simd::fp16_to_fp32_slice(
                     &kvk[base + kvh * hd..base + (kvh + 1) * hd],
                     &mut kbuf[kvh * hd..(kvh + 1) * hd],
                 );
                 for g in 0..group {
                     let h = kvh * group + g;
                     let q = &qg[h * 2 * hd..h * 2 * hd + hd];
-                    let dot = inferram::simd::dot(q, &kbuf[kvh * hd..(kvh + 1) * hd]);
+                    let dot = inferram::backend::cpu::simd::dot(q, &kbuf[kvh * hd..(kvh + 1) * hd]);
                     scores[h * n + ci] = dot * kq_scale;
                 }
             }
         }
         for h in 0..nh {
-            inferram::kernels::softmax(&mut scores[h * n..(h + 1) * n]);
+            inferram::backend::cpu::kernels::softmax(&mut scores[h * n..(h + 1) * n]);
         }
         for (ci, &s) in selected.iter().enumerate() {
             let base = s as usize * nkv * hd;
             for kvh in 0..nkv {
-                inferram::simd::fp16_to_fp32_slice(
+                inferram::backend::cpu::simd::fp16_to_fp32_slice(
                     &kvv[base + kvh * hd..base + (kvh + 1) * hd],
                     &mut vbuf[kvh * hd..(kvh + 1) * hd],
                 );
@@ -145,7 +145,7 @@ fn fp16_conversion_cost() {
     let reps = 2000;
     let t = std::time::Instant::now();
     for _ in 0..reps {
-        inferram::simd::fp16_to_fp32_slice(&src, &mut out);
+        inferram::backend::cpu::simd::fp16_to_fp32_slice(&src, &mut out);
     }
     eprintln!(
         "fp16->f32 512 elems: {:.1} us",

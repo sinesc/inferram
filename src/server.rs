@@ -21,7 +21,7 @@ use std::thread;
 
 use serde_json::{json, Value};
 
-use crate::model::{Model, Session};
+use crate::backend::{Backend, BackendSession};
 use crate::sampler::SplitMix64;
 use crate::template::{self, ChatOpts, Message};
 use crate::tokenizer::Tokenizer;
@@ -108,7 +108,7 @@ fn floor_char_boundary(s: &str, i: usize) -> usize {
 /// Stop strings clip the answer: the trailing `len(stop) - 1` bytes are held
 /// back from the stream so a match is never split across two deltas, and the
 /// matched string itself is never sent.
-fn generate_job(model: &Model, sess: &mut Session, tok: &Tokenizer, job: &Job) {
+fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokenizer, job: &Job) {
     let out = &job.out;
     let p = &job.params;
     let stop_ids = tok.stop_ids();
@@ -697,7 +697,7 @@ fn serve_connection(
 
 // ---- entry point ---------------------------------------------------------------------------------
 
-pub fn run(cfg: ServerConfig, model: Model, tok: Tokenizer) -> std::io::Result<()> {
+pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::io::Result<()> {
     let tok = Arc::new(tok);
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     eprintln!(
@@ -710,7 +710,7 @@ pub fn run(cfg: ServerConfig, model: Model, tok: Tokenizer) -> std::io::Result<(
     // worker: owns the model + session, runs generation jobs serially
     let tok_worker = tok.clone();
     thread::spawn(move || {
-        let mut sess = match Session::new(&model.arch, cfg.ctx) {
+        let mut sess = match model.new_session(cfg.ctx) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("FATAL: session alloc: {}", e);
@@ -718,7 +718,7 @@ pub fn run(cfg: ServerConfig, model: Model, tok: Tokenizer) -> std::io::Result<(
             }
         };
         while let Ok(job) = job_rx.recv() {
-            generate_job(&model, &mut sess, &tok_worker, &job);
+            generate_job(&*model, sess.as_mut(), &tok_worker, &job);
         }
     });
 

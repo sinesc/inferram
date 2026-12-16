@@ -6,8 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use inferram::backend::cpu::model::{Model, Session};
 use inferram::gguf::GgufFile;
-use inferram::model::{Model, Session};
 
 const TRUNK: &str = "/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
 const ENGRAM: &str = "/media/dennis/storage/Models/LLMs/!shared/Qwen4-35B-A3B-engram-Q8_0.gguf";

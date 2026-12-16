@@ -65,11 +65,14 @@ inferram gguf-info [--tensors] <file.gguf>          # parse + validate a GGUF
 inferram gguf-debug <file.gguf> <key...>            # raw metadata values
 inferram dq-blocks <file.gguf> <tensor> ...         # dump dequantized element ranges
 inferram tokenize --weights T (--prompt P | --messages J [--tools J2]) [opts]
-inferram forward --weights T [--engram E] (--tokens IDS | --prompt P) [--ctx N] [--topk N]
-inferram generate --weights T [--engram E] (--prompt P | --tokens IDS | --messages J) \
+inferram forward --weights T [--engram E] [--backend cpu|nvidia] (--tokens IDS | --prompt P) [--ctx N] [--topk N]
+inferram generate --weights T [--engram E] [--backend cpu|nvidia] (--prompt P | --tokens IDS | --messages J) \
     [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--quiet]
-inferram serve --weights T [--engram E] [--host H] [--port P] [--ctx N] [--model NAME]
+inferram serve --weights T [--engram E] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--model NAME]
 ```
+
+`--backend` selects the compute backend (default `cpu`; `nvidia` is a stub that exits with a
+clear error). One backend per process - there is no live backend switching.
 
 `generate` prints `ids:` (the sampled stream, stop token excluded), `reasoning:` when the model
 emitted a think block, `text:` (the answer) and a `finished: stop|length` line on stderr.
@@ -136,10 +139,14 @@ Synthetic kernel probes (no model files needed): `cargo test --release --test qs
 
 - `src/gguf.rs` - mmap GGUF v3 reader (this artifact family's type enum; width-lenient getters)
 - `src/dequant.rs` - scalar dequantizers (bit-exact vs Strata's C++) + f16 conversions
-- `src/simd.rs` - runtime-dispatched AVX2 kernels (bit-identical dequant/conversion paths)
 - `src/pool.rs` - spin-wait thread pool (physical-core default, memoised sizing)
-- `src/arch.rs`, `src/kernels.rs`, `src/model.rs` - config, f32 primitives,
-  weights/session/forward incl. QSA selection (`qsa_score_and_select`)
+- `src/backend/mod.rs` - the `Backend`/`BackendSession` trait + `load()` factory; one backend
+  per process, selected via `--backend`
+- `src/backend/cpu/` - the CPU backend: `model.rs` (weights/session/forward incl. QSA
+  selection, `qsa_score_and_select`), `kernels.rs` (f32 primitives), `simd.rs` (runtime-dispatched
+  AVX2 kernels), `gdn_wy.rs` (WY-form chunked GDN)
+- `src/backend/nvidia/` - CUDA backend stub (tracks NVIDIA/cuda-rust; `open` errors until implemented)
+- `src/arch.rs` - model config from GGUF metadata
 - `src/tokenizer.rs`, `src/template.rs`, `src/unicode_tables.rs` - BPE tokenizer + chat template
   (`StreamEncoder` for prefix-stable streaming text, `AnswerStream` for the reasoning split)
 - `src/sampler.rs` - SplitMix64 + greedy/top-k/top-p sampling, `sample_step` (stop rule)
@@ -147,6 +154,7 @@ Synthetic kernel probes (no model files needed): `cargo test --release --test qs
 - `dev/plans/prototype-plan.md` - the full design document, milestone status, and verified reference facts
 - `dev/plans/cpu-perf-plan.md` - the CPU performance optimization plan (measured baseline, P0-P3)
 - `dev/plans/full-context-plan.md` - QSA/f16-KV full-context plan (C1-C5) + decision log
+- `dev/plans/backend-gpu-plan.md` - the backend split plan + cuda-rust research findings
 
-Design constraint: compute stays in plain functions over slices so a GPU backend can replace the
-kernel layer later without touching graph code.
+Design constraint: all compute sits behind the `Backend` trait, so a GPU backend can replace the
+kernel layer without touching graph, sampling, or server code.

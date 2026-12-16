@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
+use inferram::backend::cpu::model::{Model, Session};
 use inferram::gguf::GgufFile;
-use inferram::model::{Model, Session};
 use inferram::tokenizer::Tokenizer;
 
 const TRUNK: &str = "/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";

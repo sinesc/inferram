@@ -4,9 +4,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use inferram::backend::BackendKind;
 use inferram::gguf::{self, GgufFile};
 use inferram::template::{self, ChatOpts, Message};
 use inferram::tokenizer::Tokenizer;
+
+fn parse_backend(value: Option<String>) -> Result<BackendKind, String> {
+    match value {
+        Some(s) => BackendKind::parse(&s).map_err(|e| e.0),
+        None => Err("--backend expects 'cpu' or 'nvidia'".to_string()),
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,9 +34,9 @@ fn main() -> ExitCode {
             eprintln!("  inferram gguf-debug <file.gguf> <key> [key ...]");
             eprintln!("  inferram dq-blocks <file.gguf> <tensor> <first_elem> <n_elems> <raw.bin> <f32.bin>");
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
-            eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N] [--prefill-batch N]");
-            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--quiet]");
-            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--model NAME]");
+            eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N] [--prefill-batch N]");
+            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--quiet]");
+            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--model NAME]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -56,6 +64,9 @@ fn main() -> ExitCode {
             eprintln!("              with optional --tools, same options as tokenize");
             eprintln!("  serve       OpenAI-compatible HTTP server + embedded web UI at /");
             eprintln!("              (/v1/models, /v1/chat/completions, /v1/completions, /health)");
+            eprintln!();
+            eprintln!("  --backend selects the compute backend (default cpu; nvidia is a stub);");
+            eprintln!("  one backend per process - no live switching.");
             ExitCode::FAILURE
         }
     }
@@ -231,6 +242,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut ctx: usize = 16384;
     let mut prefill_batch: Option<usize> = None;
     let mut topk: usize = 10;
+    let mut backend_kind = BackendKind::Cpu;
 
     let mut i = 0;
     while i < args.len() {
@@ -255,6 +267,13 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                 Some(n) => prefill_batch = Some(n),
                 None => {
                     eprintln!("ERROR: --prefill-batch expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--backend" => match parse_backend(next(&mut i)) {
+                Ok(k) => backend_kind = k,
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
                     return ExitCode::FAILURE;
                 }
             },
@@ -289,16 +308,19 @@ fn cmd_forward(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut model =
-        match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
+    let mut model = match inferram::backend::load(
+        backend_kind,
+        Path::new(&weights),
+        engram.as_deref().map(Path::new),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
     if let Some(n) = prefill_batch {
-        model.prefill_batch = n.max(1);
+        model.set_prefill_batch(n);
     }
 
     // token ids
@@ -347,7 +369,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut sess = match inferram::model::Session::new(&model.arch, ctx) {
+    let mut sess = match model.new_session(ctx) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("ERROR: {}", e);
@@ -356,7 +378,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     };
 
     let t0 = std::time::Instant::now();
-    let logits = match model.forward(&mut sess, &ids) {
+    let logits = match model.forward(sess.as_mut(), &ids) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("ERROR: {}", e);
@@ -408,6 +430,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut ctx: usize = 16384;
     let mut prefill_batch: Option<usize> = None;
     let mut quiet = false;
+    let mut backend_kind = BackendKind::Cpu;
 
     let mut i = 0;
     while i < args.len() {
@@ -495,6 +518,13 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--backend" => match parse_backend(next(&mut i)) {
+                Ok(k) => backend_kind = k,
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
             "--quiet" => quiet = true,
             _ => {
                 eprintln!("generate: unknown argument {}", a);
@@ -531,18 +561,21 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         eprintln!("generate: --parse-special applies to --messages content; it has no effect with --prompt");
     }
 
-    let mut model =
-        match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
+    let mut model = match inferram::backend::load(
+        backend_kind,
+        Path::new(&weights),
+        engram.as_deref().map(Path::new),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
     if let Some(n) = prefill_batch {
-        model.prefill_batch = n.max(1);
+        model.set_prefill_batch(n);
     }
-    let arch = model.arch.clone();
+    let arch = model.arch().clone();
     let vocab = arch.vocab;
 
     // one tokenizer for the input encoding, the stop ids and the final decode
@@ -653,7 +686,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     }
 
     // generation loop
-    let mut sess = match inferram::model::Session::new(&arch, ctx) {
+    let mut sess = match model.new_session(ctx) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("ERROR: {}", e);
@@ -665,7 +698,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     // them samplable - this loop is what turns them into a stop.
     let stop_ids = tok.stop_ids();
 
-    let logits = match model.forward(&mut sess, &ids) {
+    let logits = match model.forward(sess.as_mut(), &ids) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("ERROR: {}", e);
@@ -708,7 +741,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             break;
         }
         // decode step on a single-token slice
-        match model.forward(&mut sess, &[next]) {
+        match model.forward(sess.as_mut(), &[next]) {
             Ok(l) => cur_logits = l,
             Err(e) => {
                 eprintln!("ERROR: {}", e);
@@ -738,16 +771,22 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         vocab
     );
     if std::env::var("INFERRAM_PHASES").ok().as_deref() == Some("1") {
-        eprintln!("phase breakdown:\n{}", inferram::model::phase_report());
+        eprintln!(
+            "phase breakdown:\n{}",
+            inferram::backend::cpu::model::phase_report()
+        );
     }
     if std::env::var("INFERRAM_ATTN_PHASES").ok().as_deref() == Some("1") {
         eprintln!(
             "attention breakdown:\n{}",
-            inferram::model::attn_phase_report()
+            inferram::backend::cpu::model::attn_phase_report()
         );
     }
     if std::env::var("INFERRAM_MOE_PHASES").ok().as_deref() == Some("1") {
-        eprintln!("moe breakdown:\n{}", inferram::model::moe_phase_report());
+        eprintln!(
+            "moe breakdown:\n{}",
+            inferram::backend::cpu::model::moe_phase_report()
+        );
     }
     ExitCode::SUCCESS
 }
@@ -760,6 +799,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut port: u16 = 8080;
     let mut ctx: usize = 16384;
     let mut prefill_batch: Option<usize> = None;
+    let mut backend_kind = BackendKind::Cpu;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
 
     let mut i = 0;
@@ -794,6 +834,13 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--backend" => match parse_backend(next(&mut i)) {
+                Ok(k) => backend_kind = k,
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
             "--model" => model_name = next(&mut i).unwrap_or_else(|| model_name.clone()),
             _ => {
                 eprintln!("serve: unknown argument {}", a);
@@ -811,16 +858,19 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut model =
-        match inferram::model::Model::open(Path::new(&weights), engram.as_deref().map(Path::new)) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
+    let mut model = match inferram::backend::load(
+        backend_kind,
+        Path::new(&weights),
+        engram.as_deref().map(Path::new),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
     if let Some(n) = prefill_batch {
-        model.prefill_batch = n.max(1);
+        model.set_prefill_batch(n);
     }
 
     let g = match GgufFile::open(Path::new(&weights)) {

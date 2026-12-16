@@ -116,8 +116,8 @@ pub fn gdn_wy_prep_all(
             let (kk, qk) = kkqk.split_at_mut(c * c);
             let kg_h = &sc.kg[(si * kh + khi) * c * st..(si * kh + khi + 1) * c * st];
             let qg_h = &sc.qg[(si * kh + khi) * c * st..(si * kh + khi + 1) * c * st];
-            crate::kernels::matmul_f32(kg_h, kg_h, kk, c, c, st, false, true);
-            crate::kernels::matmul_f32(qg_h, kg_h, qk, c, c, st, false, true);
+            crate::backend::cpu::kernels::matmul_f32(kg_h, kg_h, kk, c, c, st, false, true);
+            crate::backend::cpu::kernels::matmul_f32(qg_h, kg_h, qk, c, c, st, false, true);
             // v-heads mapping to this k-head: h % kh == khi
             for h in (khi..vh).step_by(kh) {
                 // gamma: inclusive cumsum of the pre-exp gate
@@ -136,7 +136,7 @@ pub fn gdn_wy_prep_all(
                         ti[t * c + i] = bt * (gt - gi).exp() * kk[t * c + i];
                     }
                 }
-                crate::kernels::tri_inv_unit_lower(ti, c);
+                crate::backend::cpu::kernels::tri_inv_unit_lower(ti, c);
                 // P (lower incl. diagonal)
                 let pm = &mut sc.pmat[si * vh * c * c + h * c * c..(si * vh + h + 1) * c * c];
                 for t in 0..c {
@@ -210,7 +210,7 @@ pub fn gdn_wy_scan_step(
             let (d, rest) = rest.split_at_mut(c * st);
             let (o, tmp) = rest.split_at_mut(c * st);
             // SK = S0 . K^T  ([st, c]: SK[j*c + t])
-            crate::kernels::matmul_f32(s, kg_h, sk, st, c, st, false, true);
+            crate::backend::cpu::kernels::matmul_f32(s, kg_h, sk, st, c, st, false, true);
             // Y[t,j] = beta_t (v_t[j] - exp(gamma_t) SK[j,t])
             for t in 0..c {
                 let bt = beta[(si * c + t) * vh + h];
@@ -222,11 +222,11 @@ pub fn gdn_wy_scan_step(
                 }
             }
             // D = T . Y
-            crate::kernels::matmul_f32(ti, y, d, c, st, c, false, false);
+            crate::backend::cpu::kernels::matmul_f32(ti, y, d, c, st, c, false, false);
             // QS = S0 . Q^T
-            crate::kernels::matmul_f32(s, qg_h, qs, st, c, st, false, true);
+            crate::backend::cpu::kernels::matmul_f32(s, qg_h, qs, st, c, st, false, true);
             // O = P . D
-            crate::kernels::matmul_f32(pm, d, o, c, st, c, false, false);
+            crate::backend::cpu::kernels::matmul_f32(pm, d, o, c, st, c, false, false);
             // o_t = (O + exp(gamma_t) QS) * qscale
             for t in 0..c {
                 let eg = gam[t].exp();
@@ -244,7 +244,7 @@ pub fn gdn_wy_scan_step(
                     y[t * st + j] = w * d[t * st + j];
                 }
             }
-            crate::kernels::matmul_f32(y, kg_h, tmp, st, st, c, true, false);
+            crate::backend::cpu::kernels::matmul_f32(y, kg_h, tmp, st, st, c, true, false);
             for (sv, tv) in s.iter_mut().zip(tmp.iter()) {
                 *sv = es * *sv + *tv;
             }

@@ -20,11 +20,11 @@ fn matvec_q_throughput() {
     let x = vec![0.01f32; n_in];
     let mut y = vec![0.0f32; n_out];
 
-    inferram::kernels::matvec_q(8, &w, &x, &mut y, n_in, n_out).unwrap();
+    inferram::backend::cpu::kernels::matvec_q(8, &w, &x, &mut y, n_in, n_out).unwrap();
     let reps = 20;
     let t = Instant::now();
     for _ in 0..reps {
-        inferram::kernels::matvec_q(8, &w, &x, &mut y, n_in, n_out).unwrap();
+        inferram::backend::cpu::kernels::matvec_q(8, &w, &x, &mut y, n_in, n_out).unwrap();
     }
     let dt = t.elapsed().as_secs_f64() / reps as f64;
     let bytes = (n_out * col_bytes) as f64;
@@ -42,11 +42,11 @@ fn matvec_q_throughput() {
         *b = (i as u8).wrapping_mul(13).wrapping_add(3);
     }
     let mut y2 = vec![0.0f32; n_out2];
-    inferram::kernels::matvec_q(23, &w2, &x, &mut y2, n_in, n_out2).unwrap();
+    inferram::backend::cpu::kernels::matvec_q(23, &w2, &x, &mut y2, n_in, n_out2).unwrap();
     let reps = 200;
     let t = Instant::now();
     for _ in 0..reps {
-        inferram::kernels::matvec_q(23, &w2, &x, &mut y2, n_in, n_out2).unwrap();
+        inferram::backend::cpu::kernels::matvec_q(23, &w2, &x, &mut y2, n_in, n_out2).unwrap();
     }
     let dt = t.elapsed().as_secs_f64() / reps as f64;
     let bytes = (n_out2 * col2) as f64;
@@ -62,10 +62,10 @@ fn matvec_q_throughput() {
         *b = (i as u8).wrapping_mul(17).wrapping_add(11);
     }
     let mut y3 = vec![0.0f32; n_out2];
-    inferram::kernels::matvec_q(13, &w3, &x, &mut y3, n_in, n_out2).unwrap();
+    inferram::backend::cpu::kernels::matvec_q(13, &w3, &x, &mut y3, n_in, n_out2).unwrap();
     let t = Instant::now();
     for _ in 0..reps {
-        inferram::kernels::matvec_q(13, &w3, &x, &mut y3, n_in, n_out2).unwrap();
+        inferram::backend::cpu::kernels::matvec_q(13, &w3, &x, &mut y3, n_in, n_out2).unwrap();
     }
     let dt = t.elapsed().as_secs_f64() / reps as f64;
     let bytes = (n_out2 * (n_in / 256 * 176)) as f64;
@@ -116,11 +116,12 @@ fn proj_real_dtypes() {
 
     let bench = |name: &str, dtype: u32, w: &[u8], n_out: usize, n_in: usize| {
         let mut y = vec![0.0f32; b * n_out];
-        inferram::kernels::matmul_q(dtype, w, &x, &mut y, b, n_in, n_out).unwrap();
+        inferram::backend::cpu::kernels::matmul_q(dtype, w, &x, &mut y, b, n_in, n_out).unwrap();
         let reps = if n_out >= 4096 { 5 } else { 20 };
         let t = Instant::now();
         for _ in 0..reps {
-            inferram::kernels::matmul_q(dtype, w, &x, &mut y, b, n_in, n_out).unwrap();
+            inferram::backend::cpu::kernels::matmul_q(dtype, w, &x, &mut y, b, n_in, n_out)
+                .unwrap();
         }
         let dt = t.elapsed().as_secs_f64() / reps as f64;
         let gfl = 2.0 * b as f64 * n_in as f64 * n_out as f64 / dt / 1e9;
@@ -150,10 +151,10 @@ fn proj_real_dtypes() {
     let x2 = vec![0.01f32; b * 4096];
     let mut y = vec![0.0f32; b * 2048];
     let w = q8_w(2048, 4096);
-    inferram::kernels::matmul_q(8, &w, &x2, &mut y, b, 4096, 2048).unwrap();
+    inferram::backend::cpu::kernels::matmul_q(8, &w, &x2, &mut y, b, 4096, 2048).unwrap();
     let t = Instant::now();
     for _ in 0..5 {
-        inferram::kernels::matmul_q(8, &w, &x2, &mut y, b, 4096, 2048).unwrap();
+        inferram::backend::cpu::kernels::matmul_q(8, &w, &x2, &mut y, b, 4096, 2048).unwrap();
     }
     eprintln!(
         "proj_out Q8 4096x2048: {:.2} ms   [production: 48.8 ms]",
@@ -229,20 +230,23 @@ fn moe_expert_shapes() {
         let reps = if m <= 16 { 20 } else { 5 };
 
         // gate (and up is identical geometry) on real IQ4_XS bytes
-        inferram::kernels::matmul_q(23, gw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
-        inferram::kernels::matmul_q(23, uw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+        inferram::backend::cpu::kernels::matmul_q(23, gw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+        inferram::backend::cpu::kernels::matmul_q(23, uw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
         let t0 = Instant::now();
         for _ in 0..reps {
-            inferram::kernels::matmul_q(23, gw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
-            inferram::kernels::matmul_q(23, uw, &xg, &mut yg, m, n_embd, n_ff).unwrap();
+            inferram::backend::cpu::kernels::matmul_q(23, gw, &xg, &mut yg, m, n_embd, n_ff)
+                .unwrap();
+            inferram::backend::cpu::kernels::matmul_q(23, uw, &xg, &mut yg, m, n_embd, n_ff)
+                .unwrap();
         }
         let dt_gu = t0.elapsed().as_secs_f64() / reps as f64 / 2.0;
 
         // down on real Q5_K bytes
-        inferram::kernels::matmul_q(13, dw, &xd, &mut yd, m, n_ff, n_embd).unwrap();
+        inferram::backend::cpu::kernels::matmul_q(13, dw, &xd, &mut yd, m, n_ff, n_embd).unwrap();
         let t1 = Instant::now();
         for _ in 0..reps {
-            inferram::kernels::matmul_q(13, dw, &xd, &mut yd, m, n_ff, n_embd).unwrap();
+            inferram::backend::cpu::kernels::matmul_q(13, dw, &xd, &mut yd, m, n_ff, n_embd)
+                .unwrap();
         }
         let dt_dn = t1.elapsed().as_secs_f64() / reps as f64;
 
@@ -336,9 +340,12 @@ fn moe_layer_chunk_repro() {
                 let gs = &g_all[e * gu_bytes..(e + 1) * gu_bytes];
                 let us = &u_all[e * gu_bytes..(e + 1) * gu_bytes];
                 let ds = &d_all[e * dn_bytes..(e + 1) * dn_bytes];
-                inferram::kernels::matmul_q(23, gs, &xg, &mut yg, m, n_embd, n_ff).unwrap();
-                inferram::kernels::matmul_q(23, us, &xg, &mut yg, m, n_embd, n_ff).unwrap();
-                inferram::kernels::matmul_q(13, ds, &xd, &mut yd, m, n_ff, n_embd).unwrap();
+                inferram::backend::cpu::kernels::matmul_q(23, gs, &xg, &mut yg, m, n_embd, n_ff)
+                    .unwrap();
+                inferram::backend::cpu::kernels::matmul_q(23, us, &xg, &mut yg, m, n_embd, n_ff)
+                    .unwrap();
+                inferram::backend::cpu::kernels::matmul_q(13, ds, &xd, &mut yd, m, n_ff, n_embd)
+                    .unwrap();
             }
             best = best.min(t.elapsed().as_secs_f64());
         }

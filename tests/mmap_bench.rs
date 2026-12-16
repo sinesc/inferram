@@ -106,11 +106,11 @@ fn run(
 ) {
     // Warm the mapping (touches every page) and the branch predictor.
     for _ in 0..3 {
-        inferram::kernels::matvec_q(dtype, w, x, y, n_in, n_out).unwrap();
+        inferram::backend::cpu::kernels::matvec_q(dtype, w, x, y, n_in, n_out).unwrap();
     }
     let t = Instant::now();
     for _ in 0..reps {
-        inferram::kernels::matvec_q(dtype, w, x, y, n_in, n_out).unwrap();
+        inferram::backend::cpu::kernels::matvec_q(dtype, w, x, y, n_in, n_out).unwrap();
     }
     let dt = t.elapsed().as_secs_f64() / reps as f64;
     let bytes = w.len() as f64;
@@ -171,7 +171,7 @@ fn weight_backing_effect() {
     // warm passes below this gives the first-touch cost (and, if the window is
     // not already in the page cache, the read + dm-crypt decrypt cost).
     let t = Instant::now();
-    inferram::kernels::matvec_q(8, mmap_slice, &x, &mut y, n_in, n_out).unwrap();
+    inferram::backend::cpu::kernels::matvec_q(8, mmap_slice, &x, &mut y, n_in, n_out).unwrap();
     let cold = t.elapsed().as_secs_f64();
     println!(
         "  {:<12} {:9.3} ms/rep  {:6.2} GB/s   (first touch)",
@@ -201,18 +201,21 @@ fn weight_backing_effect() {
     let xb: Vec<f32> = vec![0.01f32; n_in * b];
     let mut yb: Vec<f32> = vec![0.0f32; cols * b];
     println!("matmul_q Q8_0 b={b}, cols={cols}:");
-    inferram::kernels::matmul_q(8, mmap_slice, &xb[..], &mut yb[..], b, n_in, cols).unwrap();
+    inferram::backend::cpu::kernels::matmul_q(8, mmap_slice, &xb[..], &mut yb[..], b, n_in, cols)
+        .unwrap();
     for (lbl, w) in [
         ("mmap 4K", mmap_slice),
         ("anon 4K", &anon[..]),
         ("anon huge", hslice),
     ] {
         for _ in 0..2 {
-            inferram::kernels::matmul_q(8, w, &xb[..], &mut yb[..], b, n_in, cols).unwrap();
+            inferram::backend::cpu::kernels::matmul_q(8, w, &xb[..], &mut yb[..], b, n_in, cols)
+                .unwrap();
         }
         let t = Instant::now();
         for _ in 0..reps {
-            inferram::kernels::matmul_q(8, w, &xb[..], &mut yb[..], b, n_in, cols).unwrap();
+            inferram::backend::cpu::kernels::matmul_q(8, w, &xb[..], &mut yb[..], b, n_in, cols)
+                .unwrap();
         }
         let dt = t.elapsed().as_secs_f64() / reps as f64;
         // Each of the b rows streams the whole column set, so traffic is b *

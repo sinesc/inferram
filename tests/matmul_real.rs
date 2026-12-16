@@ -42,11 +42,11 @@ fn matmul_bit_identical_on_real_tensors() {
             *v = ((rng.next_f64() - 0.5) * 4.0) as f32;
         }
         let mut y = vec![0.0f32; b * n_out];
-        inferram::kernels::matmul_q(dtype, data, &x, &mut y, b, n_in, n_out)
+        inferram::backend::cpu::kernels::matmul_q(dtype, data, &x, &mut y, b, n_in, n_out)
             .unwrap_or_else(|e| panic!("matmul_q dtype {}: {}", dtype, e));
         for r in 0..b {
             let mut want = vec![0.0f32; n_out];
-            inferram::kernels::matvec_q(
+            inferram::backend::cpu::kernels::matvec_q(
                 dtype,
                 data,
                 &x[r * n_in..(r + 1) * n_in],
