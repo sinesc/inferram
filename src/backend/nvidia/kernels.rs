@@ -46,6 +46,12 @@ pub struct NvKernels {
     gdn_beta_g: Function,
     gdn_recurrence: Function,
     sigmoid_mul: Function,
+    softmax_1d: Function,
+    moe_router_topk: Function,
+    silu_mul: Function,
+    vec_dot: Function,
+    weighted_add: Function,
+    shared_add: Function,
 }
 
 impl NvKernels {
@@ -79,6 +85,12 @@ impl NvKernels {
             gdn_beta_g: resolve("gdn_beta_g")?,
             gdn_recurrence: resolve("gdn_recurrence")?,
             sigmoid_mul: resolve("sigmoid_mul")?,
+            softmax_1d: resolve("softmax_1d")?,
+            moe_router_topk: resolve("moe_router_topk")?,
+            silu_mul: resolve("silu_mul")?,
+            vec_dot: resolve("vec_dot")?,
+            weighted_add: resolve("weighted_add")?,
+            shared_add: resolve("shared_add")?,
             module,
         })
     }
@@ -789,5 +801,173 @@ impl NvKernels {
             (&mut p_zl as *mut usize).cast(),
         ];
         self.launch(gpu, &self.sigmoid_mul, blocks, &mut params)
+    }
+
+    /// In-place softmax over `x[0..n]` (n <= 256, router logits).
+    pub fn softmax_1d(&self, gpu: &Gpu, x: &mut DeviceBuffer<f32>, n: u32) -> R<()> {
+        if x.len() < n as usize {
+            return Err(ModelError("softmax_1d: x shorter than n".into()));
+        }
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_n = n;
+        let mut params: [*mut c_void; 3] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.softmax_1d, 1, &mut params)
+    }
+
+    /// Router top-k + renormalisation into `sel` (u32 ids) and `weights`.
+    pub fn moe_router_topk(
+        &self,
+        gpu: &Gpu,
+        logits: &DeviceBuffer<f32>,
+        sel: &mut DeviceBuffer<u32>,
+        weights: &mut DeviceBuffer<f32>,
+        n: u32,
+        k: u32,
+    ) -> R<()> {
+        if logits.len() < n as usize || sel.len() < k as usize || weights.len() < k as usize {
+            return Err(ModelError("moe_router_topk: bad shapes".into()));
+        }
+        let mut p_l = logits.cu_deviceptr();
+        let mut p_ll = logits.len();
+        let mut p_s = sel.cu_deviceptr();
+        let mut p_sl = sel.len();
+        let mut p_w = weights.cu_deviceptr();
+        let mut p_wl = weights.len();
+        let mut p_n = n;
+        let mut p_k = k;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_l as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ll as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_k as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_router_topk, 1, &mut params)
+    }
+
+    /// In-place `x[i] = silu(x[i]) * y[i]`.
+    pub fn silu_mul(&self, gpu: &Gpu, x: &mut DeviceBuffer<f32>, y: &DeviceBuffer<f32>) -> R<()> {
+        if x.len() > y.len() {
+            return Err(ModelError("silu_mul: y shorter than x".into()));
+        }
+        let blocks = x.len().div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_y = y.cu_deviceptr();
+        let mut p_yl = y.len();
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_y as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_yl as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.silu_mul, blocks, &mut params)
+    }
+
+    /// `out[0] = dot(a[0..n], b[0..n])` (shared-expert gate).
+    pub fn vec_dot(
+        &self,
+        gpu: &Gpu,
+        a: &DeviceBuffer<f32>,
+        b: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n: u32,
+    ) -> R<()> {
+        if a.len() < n as usize || b.len() < n as usize || out.is_empty() {
+            return Err(ModelError("vec_dot: bad shapes".into()));
+        }
+        let mut p_a = a.cu_deviceptr();
+        let mut p_al = a.len();
+        let mut p_b = b.cu_deviceptr();
+        let mut p_bl = b.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_n = n;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_a as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_al as *mut usize).cast(),
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.vec_dot, 1, &mut params)
+    }
+
+    /// `out[j] = sum_ei contribs[ei*n + j] * weights[ei]` in top-k order.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn weighted_add(
+        &self,
+        gpu: &Gpu,
+        out: &mut DeviceBuffer<f32>,
+        contribs: &DeviceBuffer<f32>,
+        weights: &DeviceBuffer<f32>,
+        n_sel: u32,
+        n: u32,
+    ) -> R<()> {
+        if out.len() < n as usize
+            || contribs.len() < (n_sel * n) as usize
+            || weights.len() < n_sel as usize
+        {
+            return Err(ModelError("weighted_add: bad shapes".into()));
+        }
+        let blocks = n.div_ceil(256);
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_c = contribs.cu_deviceptr();
+        let mut p_cl = contribs.len();
+        let mut p_w = weights.cu_deviceptr();
+        let mut p_wl = weights.len();
+        let mut p_ns = n_sel;
+        let mut p_n = n;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cl as *mut usize).cast(),
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_ns as *mut u32).cast(),
+            (&mut p_n as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.weighted_add, blocks, &mut params)
+    }
+
+    /// `out[j] += sh[j] * sigmoid(shgate[0])` (shared-expert tail).
+    pub fn shared_add(
+        &self,
+        gpu: &Gpu,
+        out: &mut DeviceBuffer<f32>,
+        sh: &DeviceBuffer<f32>,
+        shgate: &DeviceBuffer<f32>,
+    ) -> R<()> {
+        if out.len() > sh.len() || shgate.is_empty() {
+            return Err(ModelError("shared_add: bad shapes".into()));
+        }
+        let blocks = out.len().div_ceil(256) as u32;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_s = sh.cu_deviceptr();
+        let mut p_sl = sh.len();
+        let mut p_g = shgate.cu_deviceptr();
+        let mut p_gl = shgate.len();
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.shared_add, blocks, &mut params)
     }
 }

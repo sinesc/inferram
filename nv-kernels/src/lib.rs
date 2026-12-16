@@ -761,3 +761,155 @@ pub fn sigmoid_mul(x: &mut [f32], z: &[f32]) {
         x[i] = unsafe { x[i] } * (1.0 / (1.0 + (-zi).exp()));
     }
 }
+
+// ---- MoE decode step ------------------------------------------------------------
+
+/// In-place softmax over `x[0..n]` (max-subtracted, f32), one block of
+/// 256 threads, n <= 256 (router logits). Mirrors cpu `softmax`.
+#[kernel]
+pub fn softmax_1d(x: &mut [f32], n: u32) {
+    let tid = thread::index_1d().get() % 256;
+    let n = n as usize;
+    if tid < n {
+        // SAFETY: tid < n
+        let v = unsafe { x[tid] };
+        let m = block_max_256(if tid < n { v } else { f32::MIN });
+        // SAFETY: tid < n
+        unsafe { x[tid] = (v - m).exp() };
+    } else {
+        let _ = block_max_256(f32::MIN); // keep the barrier uniform
+    }
+    thread::sync_threads();
+    let mut sum = 0.0f32;
+    if tid < n {
+        // SAFETY: tid < n
+        sum = unsafe { x[tid] };
+    }
+    let sum = block_sum_256(sum);
+    if tid < n {
+        // SAFETY: tid < n
+        unsafe { x[tid] = unsafe { x[tid] } / sum };
+    }
+}
+
+/// Router top-k + renormalisation: `sel` gets the k expert ids in descending
+/// logit order (ties -> lower id, as the CPU comparator), `weights` the
+/// renormalised probabilities clamped at 6.103515625e-5. One block; thread 0
+/// does the (tiny) selection serially for exact tie semantics. n <= 256.
+#[kernel]
+pub fn moe_router_topk(logits: &[f32], sel: &mut [u32], weights: &mut [f32], n: u32, k: u32) {
+    let tid = thread::index_1d().get() % 256;
+    if tid == 0 {
+        let n = n as usize;
+        let k = k as usize;
+        // selection sort of the top k by (value desc, index asc)
+        let mut taken = [false; 256];
+        for s in 0..k {
+            let mut best = usize::MAX;
+            let mut best_v = f32::MIN;
+            let mut i = 0;
+            while i < n {
+                // SAFETY: i < n; taken is stack-local
+                if !unsafe { taken[i] } {
+                    let v = unsafe { logits[i] };
+                    if v > best_v || (v == best_v && i < best) {
+                        best_v = v;
+                        best = i;
+                    }
+                }
+                i += 1;
+            }
+            // SAFETY: best < n; s < k <= sel/weights length
+            unsafe {
+                taken[best] = true;
+                sel[s] = best as u32;
+            }
+        }
+        let mut wsum = 0.0f32;
+        let mut s = 0;
+        while s < k {
+            // SAFETY: s < k <= sel length
+            wsum += unsafe { logits[unsafe { sel[s] } as usize] };
+            s += 1;
+        }
+        let denom = if wsum > 6.103515625e-5 { wsum } else { 6.103515625e-5 };
+        s = 0;
+        while s < k {
+            // SAFETY: s < k <= sel/weights length
+            unsafe {
+                weights[s] = logits[sel[s] as usize] / denom;
+            }
+            s += 1;
+        }
+    }
+}
+
+/// In-place `x[i] = silu(x[i]) * y[i]` (the gate/up activation), one thread
+/// per element.
+#[kernel]
+pub fn silu_mul(x: &mut [f32], y: &[f32]) {
+    let i = thread::index_1d().get();
+    if i < x.len() && i < y.len() {
+        // SAFETY: bounds checked
+        let xi = unsafe { x[i] };
+        // SAFETY: bounds checked
+        let v = xi * (1.0 / (1.0 + (-xi).exp())) * unsafe { y[i] };
+        // SAFETY: bounds checked
+        unsafe { x[i] = v };
+    }
+}
+
+/// `out[0] = dot(a[0..n], b[0..n])`, one block, n <= 65536 (shared-expert
+/// gate). CPU accumulates sequentially; the block reduce differs in order
+/// (within the differential-test tolerance).
+#[kernel]
+pub fn vec_dot(a: &[f32], b: &[f32], out: &mut [f32], n: u32) {
+    let tid = thread::index_1d().get() % 256;
+    let n = n as usize;
+    let mut acc = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        // SAFETY: i < n; a/b have n elements
+        acc += unsafe { a[i] } * unsafe { b[i] };
+        i += 256;
+    }
+    let sum = block_sum_256(acc);
+    if tid == 0 {
+        // SAFETY: out has 1 element
+        unsafe { out[0] = sum };
+    }
+}
+
+/// `out[j] = sum_ei contribs[ei * n + j] * weights[ei]`, summed in top-k
+/// slot order (matching the CPU's sequential accumulation). One thread per
+/// output element.
+#[allow(clippy::too_many_arguments)] // ABI wrapper
+
+#[kernel]
+pub fn weighted_add(out: &mut [f32], contribs: &[f32], weights: &[f32], n_sel: u32, n: u32) {
+    let j = thread::index_1d().get();
+    if j < n as usize {
+        let mut acc = 0.0f32;
+        let mut ei = 0;
+        while ei < n_sel as usize {
+            // SAFETY: j < n; contribs has n_sel*n; weights has n_sel
+            acc += unsafe { contribs[ei * n as usize + j] } * unsafe { weights[ei] };
+            ei += 1;
+        }
+        // SAFETY: j < n = out length
+        out[j] = acc;
+    }
+}
+
+/// `out[j] += sh[j] * sigmoid(shgate[0])` (shared-expert tail). One thread
+/// per element.
+#[kernel]
+pub fn shared_add(out: &mut [f32], sh: &[f32], shgate: &[f32]) {
+    let j = thread::index_1d().get();
+    if j < out.len() && j < sh.len() && !shgate.is_empty() {
+        // SAFETY: bounds checked
+        let g = 1.0 / (1.0 + (-unsafe { shgate[0] }).exp());
+        // SAFETY: bounds checked
+        unsafe { out[j] = unsafe { out[j] } + unsafe { sh[j] } * g };
+    }
+}

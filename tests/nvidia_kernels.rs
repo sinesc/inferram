@@ -817,3 +817,180 @@ fn gdn_step_matches_cpu() {
     let _ = EPS;
     eprintln!("PASS gdn_step_matches_cpu");
 }
+
+#[test]
+fn moe_step_matches_cpu() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::cpu::kernels::{softmax, topk_desc};
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    const N_EXP: usize = 256;
+    const K: usize = 8;
+    const N_EMBD: usize = 2048;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let rand = |n: usize, seed: u32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    };
+
+    // ---- 1. router softmax + top-k + renormalise
+    let logits0 = rand(N_EXP, 11);
+    let mut logits_cpu = logits0.clone();
+    softmax(&mut logits_cpu);
+    let sel_cpu = topk_desc(&logits_cpu, K);
+    let wsum: f32 = sel_cpu.iter().map(|&i| logits_cpu[i]).sum();
+    // clamp to the smallest representable f16 value, as the reference does
+    #[allow(clippy::excessive_precision)]
+    let denom = wsum.max(6.103515625e-5);
+    let w_cpu: Vec<f32> = sel_cpu.iter().map(|&i| logits_cpu[i] / denom).collect();
+
+    let mut logits_dev = DeviceBuffer::from_host(&gpu.stream, &logits0).expect("h2d");
+    kernels
+        .softmax_1d(&gpu, &mut logits_dev, N_EXP as u32)
+        .expect("softmax");
+    let logits_gpu = logits_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let mut sm_dev = 0.0f32;
+    for i in 0..N_EXP {
+        sm_dev = sm_dev.max((logits_gpu[i] - logits_cpu[i]).abs() / logits_cpu[i].abs().max(1e-6));
+    }
+    eprintln!("router softmax max rel err: {sm_dev:.3e}");
+    assert!(sm_dev < 1e-5, "softmax diverges: {sm_dev}");
+
+    let mut sel_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, K).expect("alloc");
+    let mut w_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, K).expect("alloc");
+    kernels
+        .moe_router_topk(
+            &gpu,
+            &logits_dev,
+            &mut sel_dev,
+            &mut w_dev,
+            N_EXP as u32,
+            K as u32,
+        )
+        .expect("topk");
+    let sel_gpu = sel_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let w_gpu = w_dev.to_host_vec(&gpu.stream).expect("d2h");
+    assert_eq!(
+        sel_cpu.iter().map(|x| *x as u32).collect::<Vec<u32>>(),
+        sel_gpu,
+        "topk selection differs"
+    );
+    let mut w_dev_max = 0.0f32;
+    for i in 0..K {
+        w_dev_max = w_dev_max.max((w_gpu[i] - w_cpu[i]).abs() / w_cpu[i].abs().max(1e-6));
+    }
+    eprintln!("router topk sel exact, weights max rel err: {w_dev_max:.3e}");
+    assert!(w_dev_max < 1e-5, "topk weights diverge: {w_dev_max}");
+
+    // ---- 2. expert activation chain: silu(gate)*up
+    let n_ff = 512;
+    let gate = rand(n_ff, 22);
+    let upv = rand(n_ff, 33);
+    let mut act_cpu = gate.clone();
+    for j in 0..n_ff {
+        act_cpu[j] = act_cpu[j] * (1.0 / (1.0 + (-act_cpu[j]).exp())) * upv[j];
+    }
+    let mut gate_dev = DeviceBuffer::from_host(&gpu.stream, &gate).expect("h2d");
+    let up_dev = DeviceBuffer::from_host(&gpu.stream, &upv).expect("h2d");
+    kernels
+        .silu_mul(&gpu, &mut gate_dev, &up_dev)
+        .expect("silu_mul");
+    let act_gpu = gate_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let mut e = 0.0f32;
+    for j in 0..n_ff {
+        e = e.max((act_gpu[j] - act_cpu[j]).abs() / act_cpu[j].abs().max(1e-3));
+    }
+    eprintln!("silu_mul max rel err: {e:.3e}");
+    assert!(e < 1e-5, "silu_mul diverges: {e}");
+
+    // ---- 3. weighted combine in top-k order (same op order as CPU => exact)
+    let n_sel = 3;
+    let contribs: Vec<f32> = rand(n_sel * N_EMBD, 44);
+    let weights = vec![0.1f32, 0.3f32, 0.6f32];
+    let mut out_cpu = vec![0.0f32; N_EMBD];
+    for ei in 0..n_sel {
+        for j in 0..N_EMBD {
+            out_cpu[j] += contribs[ei * N_EMBD + j] * weights[ei];
+        }
+    }
+    let c_dev = DeviceBuffer::from_host(&gpu.stream, &contribs).expect("h2d");
+    let w2_dev = DeviceBuffer::from_host(&gpu.stream, &weights).expect("h2d");
+    let mut o_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, N_EMBD).expect("alloc");
+    kernels
+        .weighted_add(
+            &gpu,
+            &mut o_dev,
+            &c_dev,
+            &w2_dev,
+            n_sel as u32,
+            N_EMBD as u32,
+        )
+        .expect("weighted_add");
+    let o_gpu = o_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let mut e = 0.0f32;
+    for j in 0..N_EMBD {
+        e = e.max((o_gpu[j] - out_cpu[j]).abs() / out_cpu[j].abs().max(1e-3));
+    }
+    eprintln!("weighted_add max rel err: {e:.3e}");
+    // not bit-exact: the device compiler contracts `acc += a*b` into FMA
+    // (no intermediate product rounding) where host Rust does not - a
+    // ~1-ULP-per-term difference, within the near-tie policy
+    assert!(e < 1e-4, "weighted_add diverges: {e}");
+
+    // ---- 4. shared-expert tail: dot -> sigmoid -> scaled add
+    let mixed = rand(N_EMBD, 55);
+    let shgate_raw = rand(N_EMBD, 66);
+    let mut s_cpu = 0.0f32;
+    for i in 0..N_EMBD {
+        s_cpu += mixed[i] * shgate_raw[i];
+    }
+    let shgate_cpu = 1.0 / (1.0 + (-s_cpu).exp());
+    let sh = rand(N_EMBD, 77);
+    let mut out2_cpu = out_cpu.clone();
+    for j in 0..N_EMBD {
+        out2_cpu[j] += sh[j] * shgate_cpu;
+    }
+    let m_dev = DeviceBuffer::from_host(&gpu.stream, &mixed).expect("h2d");
+    let sr_dev = DeviceBuffer::from_host(&gpu.stream, &shgate_raw).expect("h2d");
+    let mut dot_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, 1).expect("alloc");
+    kernels
+        .vec_dot(&gpu, &m_dev, &sr_dev, &mut dot_dev, N_EMBD as u32)
+        .expect("vec_dot");
+    let dot_gpu = dot_dev.to_host_vec(&gpu.stream).expect("d2h")[0];
+    let e = (dot_gpu - s_cpu).abs() / s_cpu.abs().max(1e-3);
+    eprintln!("vec_dot max rel err: {e:.3e}");
+    assert!(e < 1e-4, "vec_dot diverges: {e}");
+
+    // feed the GPU dot through shared_add (sigmoid applied in-kernel)
+    let sh_dev = DeviceBuffer::from_host(&gpu.stream, &sh).expect("h2d");
+    kernels
+        .shared_add(&gpu, &mut o_dev, &sh_dev, &dot_dev)
+        .expect("shared_add");
+    let out2_gpu = o_dev.to_host_vec(&gpu.stream).expect("d2h");
+    // CPU: apply sigmoid to the GPU dot value for an apples-to-apples compare
+    let shgate_gpu = 1.0 / (1.0 + (-dot_gpu).exp());
+    let mut out2_ref = out_cpu.clone();
+    for j in 0..N_EMBD {
+        out2_ref[j] += sh[j] * shgate_gpu;
+    }
+    let mut e = 0.0f32;
+    for j in 0..N_EMBD {
+        e = e.max((out2_gpu[j] - out2_ref[j]).abs() / out2_ref[j].abs().max(1e-3));
+    }
+    eprintln!("shared_add max rel err: {e:.3e}");
+    // FMA contraction on the device + the vec_dot delta propagating; within
+    // the near-tie policy
+    assert!(e < 1e-4, "shared_add diverges: {e}");
+
+    eprintln!("PASS moe_step_matches_cpu");
+}

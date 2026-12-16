@@ -257,6 +257,25 @@ state indexing before the full-case debugging.
 Remaining after batch 4: MoE -> HC -> PLE -> embedding/output head ->
 QSA selection (long contexts), then wire the decode forward (P3).
 
+**Batch 5 DONE (2026-12-16): MoE decode step.** Kernels: `softmax_1d`
+(router logits, n<=256), `moe_router_topk` (top-k extraction with the
+CPU's exact tie semantics - value desc, lower id first - + renormalisation
+with the 6.103515625e-5 clamp; serial selection in thread 0 since n=256,
+k=8 makes it trivial), `silu_mul` (gate/up activation), `vec_dot`
+(shared-expert gate), `weighted_add` (top-k-order combine), `shared_add`
+(sigmoid-gated shared-expert tail). The expert matvecs reuse the verified
+`iq4xs_gemv`/`q5k_gemv` on the per-expert contiguous slices (expert axis
+outermost), offset by e*557056 / e*720896 bytes.
+
+Verified on GPU1 vs CPU references: softmax 2.9e-7, top-k selection EXACT
++ weights 1.2e-7, silu_mul 2.1e-7, vec_dot 8.8e-7. weighted_add/shared_add
+at ~2e-5: the device compiler contracts `acc += a*b` into FMA (host Rust
+does not) - a ~1-ULP-per-term difference within the near-tie policy;
+thresholds relaxed to 1e-4 with that justification in the test.
+
+Remaining after batch 5: HC -> PLE -> embedding/output head -> QSA
+selection (long contexts), then wire the decode forward (P3).
+
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 
