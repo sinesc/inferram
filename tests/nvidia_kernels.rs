@@ -1207,3 +1207,188 @@ fn hc_step_matches_cpu() {
 
     eprintln!("PASS hc_step_matches_cpu");
 }
+
+#[test]
+fn embedding_ple_matches_cpu() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::cpu::kernels::{dequant_row, sigmoid};
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    const N: usize = 2048; // n_embd
+    const HC: usize = 4; // hc_count
+    const CH: usize = 8192; // hc_dim
+    const HIST_ROWS: usize = 9; // (kern-1)*dil = 3*3
+    const KERN: usize = 4;
+    const DIL: usize = 3;
+    const EPS: f32 = 1e-5;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let rand = |n: usize, seed: u32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    };
+    let max_rel = |cpu: &[f32], gpu: &[f32]| -> f32 {
+        let mut m = 0.0f32;
+        for (&g, &c) in gpu.iter().zip(cpu) {
+            m = m.max((g - c).abs() / c.abs().max(1e-3));
+        }
+        m
+    };
+
+    // ---- 1. Q5_K row dequant (token embedding)
+    let n_blocks = 8; // 2048 elements
+    let mut w: Vec<u8> = Vec::with_capacity(n_blocks * 176);
+    for b in 0..n_blocks {
+        let seed = hash(b as u32, 7);
+        // constrained scale bits: |d| < 2, no NaN/Inf
+        w.extend_from_slice(&((seed % 0x3C00) as u16).to_le_bytes());
+        w.extend_from_slice(&(((seed >> 8) % 0x3C00) as u16).to_le_bytes());
+        for k in 0..12 {
+            w.push((hash((b * 17 + k) as u32, 11) % 256) as u8);
+        }
+        for k in 0..32 {
+            w.push((hash((b * 19 + k) as u32, 13) % 256) as u8);
+        }
+        for k in 0..128 {
+            w.push((hash((b * 23 + k) as u32, 17) % 256) as u8);
+        }
+    }
+    let mut y_cpu = vec![0.0f32; n_blocks * 256];
+    dequant_row(13, &w, 0, &mut y_cpu).expect("cpu dequant_row");
+    let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("h2d");
+    let mut y_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, n_blocks * 256).expect("alloc");
+    kernels
+        .q5k_dequant_row(&gpu, &w_dev, &mut y_dev, 0, n_blocks as u32)
+        .expect("q5k_dequant_row");
+    let y_gpu = y_dev.to_host_vec(&gpu.stream).expect("d2h");
+    // f16 conversions are exact on both sides -> expect bit-exact
+    let mut e = 0.0f32;
+    for i in 0..y_cpu.len() {
+        e = e.max((y_gpu[i] - y_cpu[i]).abs());
+    }
+    eprintln!("q5k_dequant_row max abs err: {e:.3e}");
+    assert!(e < 1e-6, "q5k_dequant_row diverges: {e}");
+
+    // ---- 2. ple_gate
+    let key = rand(HC * N, 22);
+    let query = rand(HC * N, 33);
+    let value = rand(N, 44);
+    let inv_sqrt = 1.0 / (N as f32).sqrt();
+    let mut gated_cpu = vec![0.0f32; HC * N];
+    for c in 0..HC {
+        let mut s = 0.0f32;
+        for i in 0..N {
+            s += key[c * N + i] * query[c * N + i];
+        }
+        s *= inv_sqrt;
+        let mag = s.abs().max(1e-6).sqrt();
+        let sgn = if s > 0.0 {
+            1.0
+        } else if s < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        let gate = sigmoid(sgn * mag);
+        for i in 0..N {
+            gated_cpu[c * N + i] = value[i] * gate;
+        }
+    }
+    let k_dev = DeviceBuffer::from_host(&gpu.stream, &key).expect("h2d");
+    let q_dev = DeviceBuffer::from_host(&gpu.stream, &query).expect("h2d");
+    let v_dev = DeviceBuffer::from_host(&gpu.stream, &value).expect("h2d");
+    let mut gated_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, HC * N).expect("alloc");
+    kernels
+        .ple_gate(
+            &gpu,
+            &k_dev,
+            &q_dev,
+            &v_dev,
+            &mut gated_dev,
+            N as u32,
+            HC as u32,
+            inv_sqrt,
+        )
+        .expect("ple_gate");
+    let gated_gpu = gated_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e = max_rel(&gated_cpu, &gated_gpu);
+    eprintln!("ple_gate max rel err: {e:.3e}");
+    // sqrt/sigmoid ULPs (libdevice) + possible FMA in the dot
+    assert!(e < 1e-4, "ple_gate diverges: {e}");
+
+    // ---- 3. ple_conv (fused shift + inject)
+    let gn = rand(CH, 55);
+    let hist0 = rand(HIST_ROWS * CH, 66);
+    let wconv = rand(KERN * CH, 77);
+    let gated = rand(CH, 88);
+    let res0 = rand(CH, 99);
+    let mut conv_cpu = vec![0.0f32; CH];
+    let mut res_cpu = res0.clone();
+    for c in 0..CH {
+        let mut acc = 0.0f32;
+        for k in 0..KERN {
+            let back = (KERN - 1 - k) * DIL;
+            let v = if back == 0 {
+                gn[c]
+            } else {
+                hist0[(HIST_ROWS - back) * CH + c]
+            };
+            acc += wconv[k * CH + c] * v;
+        }
+        conv_cpu[c] = acc * (1.0 / (1.0 + (-acc).exp()));
+        res_cpu[c] += gated[c] + conv_cpu[c];
+    }
+    let mut hist_cpu = hist0.clone();
+    hist_cpu.copy_within(CH..HIST_ROWS * CH, 0);
+    hist_cpu[(HIST_ROWS - 1) * CH..HIST_ROWS * CH].copy_from_slice(&gn);
+
+    let gn_dev = DeviceBuffer::from_host(&gpu.stream, &gn).expect("h2d");
+    let mut hist_dev = DeviceBuffer::from_host(&gpu.stream, &hist0).expect("h2d");
+    let wc_dev = DeviceBuffer::from_host(&gpu.stream, &wconv).expect("h2d");
+    let mut co_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, CH).expect("alloc");
+    let mut res_dev = DeviceBuffer::from_host(&gpu.stream, &res0).expect("h2d");
+    let gd_dev = DeviceBuffer::from_host(&gpu.stream, &gated).expect("h2d");
+    kernels
+        .ple_conv(
+            &gpu,
+            &gn_dev,
+            &mut hist_dev,
+            &wc_dev,
+            &mut co_dev,
+            &mut res_dev,
+            &gd_dev,
+            CH as u32,
+            HIST_ROWS as u32,
+            DIL as u32,
+            KERN as u32,
+        )
+        .expect("ple_conv");
+    let co_gpu = co_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let res_gpu = res_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let hist_gpu = hist_dev.to_host_vec(&gpu.stream).expect("d2h");
+    let e_co = max_rel(&conv_cpu, &co_gpu);
+    let e_res = max_rel(&res_cpu, &res_gpu);
+    eprintln!("ple_conv max rel err: conv {e_co:.3e} res {e_res:.3e}");
+    assert!(e_co < 1e-4 && e_res < 1e-4, "ple_conv diverges");
+    // history shift must be an exact copy
+    let mut hist_mismatch = 0;
+    for i in 0..hist_cpu.len() {
+        if hist_cpu[i] != hist_gpu[i] {
+            hist_mismatch += 1;
+        }
+    }
+    assert_eq!(hist_mismatch, 0, "ple_conv history shift not exact");
+    eprintln!("ple_conv history shift: exact");
+
+    let _ = EPS;
+    eprintln!("PASS embedding_ple_matches_cpu");
+}

@@ -1000,3 +1000,150 @@ pub fn hc_combine(res: &mut [f32], block_out: &[f32], inject: &[f32], n: u32, hc
         unsafe { res[i] = unsafe { res[i] } + bo * w };
     }
 }
+
+// ---- embedding / PLE -------------------------------------------------------------
+
+/// Q5_K row dequant: `out[b*256 + e] = dequant(block b of w, e)` for
+/// `n_blocks` super-blocks (one block of 256 threads per row; thread t
+/// handles elements 64g+l and 64g+32+l of super-block g = t/64, l = t%32).
+/// Mirrors dequant.rs `dequant_q5_k` element mapping exactly.
+#[kernel]
+pub fn q5k_dequant_row(w: &[u8], out: &mut [f32], row_off_blocks: u32, n_blocks: u32) {
+    let tid = thread::index_1d().get() % 256;
+    let g = (tid / 64) as usize; // super-block group 0..3
+    let l = tid % 64; // 0..63; lo at l, hi at l%32 within the group
+    let l = l % 32;
+    let nb = n_blocks as usize;
+    let mut b = 0;
+    while b < nb {
+        let off = (row_off_blocks as usize + b) * 176;
+        let d = f16_bits_to_f32(read_u16_le(w, off));
+        let dmin = f16_bits_to_f32(read_u16_le(w, off + 2));
+        let (sc0, m0) = get_scale_min_k4(2 * g, w, off + 4);
+        let (sc1, m1) = get_scale_min_k4(2 * g + 1, w, off + 4);
+        let d0 = d * sc0 as f32;
+        let n0 = dmin * m0 as f32;
+        let d1 = d * sc1 as f32;
+        let n1 = dmin * m1 as f32;
+        let byte = unsafe { w[off + 48 + 32 * g + l] };
+        let qh = unsafe { w[off + 16 + l] };
+        let q0 = ((byte & 15) as i32) | ((((qh >> (2 * g)) & 1) as i32) << 4);
+        let q1 = ((byte >> 4) as i32) | ((((qh >> (2 * g + 1)) & 1) as i32) << 4);
+        // SAFETY: b < n_blocks; out covers n_blocks*256 elements
+        unsafe {
+            out[b * 256 + 64 * g + l] = d0 * q0 as f32 - n0;
+            out[b * 256 + 64 * g + 32 + l] = d1 * q1 as f32 - n1;
+        }
+        b += 1;
+    }
+}
+
+/// PLE gating: per stream c, `s = dot(key[c], query[c]) * inv_sqrt`, signed
+/// sqrt magnitude, `gate = sigmoid(sgn*mag)`, `gated[c*n+i] = value[i]*gate`.
+/// One block (256 threads) per stream; n = 2048 (8 elements per thread).
+#[kernel]
+pub fn ple_gate(
+    key: &[f32],
+    query: &[f32],
+    value: &[f32],
+    gated: &mut [f32],
+    n: u32,
+    hc_count: u32,
+    inv_sqrt: f32,
+) {
+    static mut G: SharedArray<f32, 1> = SharedArray::UNINIT;
+    let gid = thread::index_1d().get();
+    let c = (gid / 256) as u32;
+    let tid = gid % 256;
+    if c < hc_count {
+        let n = n as usize;
+        let base = c as usize * n;
+        let mut s = 0.0f32;
+        let mut i = tid;
+        while i < n {
+            // SAFETY: base + i < (c+1)*n
+            s += unsafe { key[base + i] } * unsafe { query[base + i] };
+            i += 256;
+        }
+        let s = block_sum_256(s) * inv_sqrt;
+        if tid == 0 {
+            let mag = if s.abs() > 1e-6 { s.abs().sqrt() } else { (1e-6f32).sqrt() };
+            let sgn = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 };
+            // SAFETY: single writer; barrier below
+            unsafe { G[0] = 1.0 / (1.0 + (-sgn * mag).exp()) };
+        }
+        thread::sync_threads();
+        let gate = unsafe { G[0] };
+        let mut i = tid;
+        while i < n {
+            // SAFETY: bounds as above; value has n elements
+            unsafe { gated[base + i] = value[i] * gate };
+            i += 256;
+        }
+    }
+}
+
+/// PLE dilated causal depthwise conv + silu, fused with the history shift
+/// and the residual inject: `res[c] += gated[c] + conv_out[c]`. One thread
+/// per channel; the thread loads all of its channel's history rows into
+/// registers first, so the in-place shift is race-free by column ownership
+/// (same pattern as gdn_conv). Tap k reads (kern-1-k)*dil rows back (gn when
+/// zero). hist_rows must be <= 16.
+#[kernel]
+pub fn ple_conv(
+    gn: &[f32],
+    hist: &mut [f32],
+    w: &[f32],
+    conv_out: &mut [f32],
+    res: &mut [f32],
+    gated: &[f32],
+    ch: u32,
+    hist_rows: u32,
+    dil: u32,
+    kern: u32,
+) {
+    let c = thread::index_1d().get();
+    if c < ch as usize {
+        let ch = ch as usize;
+        let hist_rows = hist_rows as usize;
+        let mut hv = [0.0f32; 16];
+        let mut i = 0;
+        while i < hist_rows {
+            // SAFETY: c < ch; hist has hist_rows*ch elements
+            hv[i] = unsafe { hist[i * ch + c] };
+            i += 1;
+        }
+        let gn_v = unsafe { gn[c] };
+        let mut acc = 0.0f32;
+        let mut k = 0;
+        while k < kern as usize {
+            let back = (kern as usize - 1 - k) * dil as usize;
+            // SAFETY: k < kern <= 16; w is [kern][ch]
+            let wk = unsafe { w[k * ch + c] };
+            let v = if back == 0 {
+                gn_v
+            } else {
+                // SAFETY: hist_rows - back in 0..hist_rows (tap geometry)
+                hv[hist_rows - back]
+            };
+            acc += wk * v;
+            k += 1;
+        }
+        let x = acc;
+        let co = x * (1.0 / (1.0 + (-x).exp()));
+        // SAFETY: c < ch = conv_out length
+        conv_out[c] = co;
+        // shift: hist' = [hist[1..], gn]
+        i = 0;
+        while i < hist_rows - 1 {
+            // SAFETY: column ownership; i+1 < hist_rows
+            unsafe { hist[i * ch + c] = hv[i + 1] };
+            i += 1;
+        }
+        // SAFETY: last row index < hist_rows*ch
+        unsafe { hist[(hist_rows - 1) * ch + c] = gn_v };
+        // inject: res[c] += gated[c] + conv_out[c]
+        // SAFETY: c < ch = res/gated length
+        unsafe { res[c] = unsafe { res[c] } + unsafe { gated[c] } + co };
+    }
+}

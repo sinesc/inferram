@@ -56,6 +56,9 @@ pub struct NvKernels {
     silu_scaled: Function,
     hc_mix_mean: Function,
     hc_combine: Function,
+    q5k_dequant_row: Function,
+    ple_gate: Function,
+    ple_conv: Function,
 }
 
 impl NvKernels {
@@ -99,6 +102,9 @@ impl NvKernels {
             silu_scaled: resolve("silu_scaled")?,
             hc_mix_mean: resolve("hc_mix_mean")?,
             hc_combine: resolve("hc_combine")?,
+            q5k_dequant_row: resolve("q5k_dequant_row")?,
+            ple_gate: resolve("ple_gate")?,
+            ple_conv: resolve("ple_conv")?,
             module,
         })
     }
@@ -1154,5 +1160,150 @@ impl NvKernels {
             (&mut p_nb as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q8_gemv, blocks, &mut params)
+    }
+
+    /// Q5_K row dequant (token embedding row): `out` gets `n_blocks`
+    /// dequantized super-blocks starting at block `row_off_blocks` of `w`.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn q5k_dequant_row(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        out: &mut DeviceBuffer<f32>,
+        row_off_blocks: u32,
+        n_blocks: u32,
+    ) -> R<()> {
+        if w.len() < (row_off_blocks + n_blocks) as usize * 176
+            || out.len() < n_blocks as usize * 256
+        {
+            return Err(ModelError("q5k_dequant_row: bad shapes".into()));
+        }
+        let mut p_w = w.cu_deviceptr();
+        let mut p_wl = w.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_ro = row_off_blocks;
+        let mut p_nb = n_blocks;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_ro as *mut u32).cast(),
+            (&mut p_nb as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q5k_dequant_row, 1, &mut params)
+    }
+
+    /// PLE gating (signed-sqrt sigmoid gate over per-stream key/query dots).
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn ple_gate(
+        &self,
+        gpu: &Gpu,
+        key: &DeviceBuffer<f32>,
+        query: &DeviceBuffer<f32>,
+        value: &DeviceBuffer<f32>,
+        gated: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        inv_sqrt: f32,
+    ) -> R<()> {
+        let total = (hc_count * n) as usize;
+        if key.len() < total
+            || query.len() < total
+            || value.len() < n as usize
+            || gated.len() < total
+        {
+            return Err(ModelError("ple_gate: bad shapes".into()));
+        }
+        let mut p_k = key.cu_deviceptr();
+        let mut p_kl = key.len();
+        let mut p_q = query.cu_deviceptr();
+        let mut p_ql = query.len();
+        let mut p_v = value.cu_deviceptr();
+        let mut p_vl = value.len();
+        let mut p_g = gated.cu_deviceptr();
+        let mut p_gl = gated.len();
+        let mut p_n = n;
+        let mut p_c = hc_count;
+        let mut p_is = inv_sqrt;
+        let mut params: [*mut c_void; 11] = [
+            (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kl as *mut usize).cast(),
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_v as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vl as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_c as *mut u32).cast(),
+            (&mut p_is as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.ple_gate, hc_count, &mut params)
+    }
+
+    /// PLE dilated causal conv + silu, fused history shift + residual inject.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    #[allow(clippy::type_complexity)]
+    pub fn ple_conv(
+        &self,
+        gpu: &Gpu,
+        gn: &DeviceBuffer<f32>,
+        hist: &mut DeviceBuffer<f32>,
+        w: &DeviceBuffer<f32>,
+        conv_out: &mut DeviceBuffer<f32>,
+        res: &mut DeviceBuffer<f32>,
+        gated: &DeviceBuffer<f32>,
+        ch: u32,
+        hist_rows: u32,
+        dil: u32,
+        kern: u32,
+    ) -> R<()> {
+        if gn.len() < ch as usize
+            || hist.len() < (hist_rows * ch) as usize
+            || w.len() < (kern * ch) as usize
+            || conv_out.len() < ch as usize
+            || res.len() < ch as usize
+            || gated.len() < ch as usize
+        {
+            return Err(ModelError("ple_conv: bad shapes".into()));
+        }
+        let blocks = ch.div_ceil(256);
+        let mut p_gn = gn.cu_deviceptr();
+        let mut p_gnl = gn.len();
+        let mut p_h = hist.cu_deviceptr();
+        let mut p_hl = hist.len();
+        let mut p_w = w.cu_deviceptr();
+        let mut p_wl = w.len();
+        let mut p_co = conv_out.cu_deviceptr();
+        let mut p_col = conv_out.len();
+        let mut p_r = res.cu_deviceptr();
+        let mut p_rl = res.len();
+        let mut p_gd = gated.cu_deviceptr();
+        let mut p_gdl = gated.len();
+        let mut p_ch = ch;
+        let mut p_hr = hist_rows;
+        let mut p_dil = dil;
+        let mut p_k = kern;
+        let mut params: [*mut c_void; 16] = [
+            (&mut p_gn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gnl as *mut usize).cast(),
+            (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_hl as *mut usize).cast(),
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_co as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_col as *mut usize).cast(),
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_gd as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gdl as *mut usize).cast(),
+            (&mut p_ch as *mut u32).cast(),
+            (&mut p_hr as *mut u32).cast(),
+            (&mut p_dil as *mut u32).cast(),
+            (&mut p_k as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.ple_conv, blocks, &mut params)
     }
 }

@@ -293,6 +293,24 @@ q8_gemv_ptr 1.2e-6..4.4e-5, hc_mix_mean 2.6e-5 / hc_combine 9.6e-5
 Remaining after batch 6: PLE -> embedding/output head -> QSA selection
 (long contexts), then wire the decode forward (P3).
 
+**Batch 7 DONE (2026-12-16): embedding + PLE kernels.** `q5k_dequant_row`
+(token embedding row, Q5_K - bit-exact vs the CPU dequant_row),
+`ple_gate` (per-stream signed-sqrt sigmoid gate - bit-exact after fixing
+a stray `sgn*mag*` factor the first draft had), `ple_conv` (dilated causal
+conv + silu FUSED with the history shift and the residual inject, column
+ownership makes the in-place shift race-free; shift verified exact).
+The output head needs no new kernel: output.weight is Q8_0 [2048, 248320]
+= row-major for `q8_gemv` (n_out = vocab).
+
+PLE orchestration notes for P3: the 16-row hash + engram gather stays
+host-side (engram is CPU mmap; ~136 B/row x 16 = 2 KB per token, uploaded
+to the device as f32 emb[2048]); key/value projections reuse `bf16_gemv`
+(ple_key/ple_value are BF16, verified from the GGUF); the two grouped
+norms reuse `hc_grouped_norm`; the token ring advances host-side.
+
+Remaining after batch 7: QSA selection (long contexts) + P3 forward
+wiring (the layer orchestration above), then P4 validation.
+
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 
