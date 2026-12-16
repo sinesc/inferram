@@ -32,6 +32,8 @@ pub struct NvKernels {
     module: Arc<Module>,
     q8_gemv: Function,
     q5k_gemv: Function,
+    q4k_gemv: Function,
+    q6k_gemv: Function,
     iq4xs_gemv: Function,
     bf16_gemv: Function,
     f32_gemv: Function,
@@ -59,6 +61,7 @@ pub struct NvKernels {
     q5k_dequant_row: Function,
     ple_gate: Function,
     ple_conv: Function,
+    hc_bcast: Function,
 }
 
 impl NvKernels {
@@ -78,6 +81,8 @@ impl NvKernels {
         Ok(NvKernels {
             q8_gemv: resolve("q8_gemv")?,
             q5k_gemv: resolve("q5k_gemv")?,
+            q4k_gemv: resolve("q4k_gemv")?,
+            q6k_gemv: resolve("q6k_gemv")?,
             iq4xs_gemv: resolve("iq4xs_gemv")?,
             bf16_gemv: resolve("bf16_gemv")?,
             f32_gemv: resolve("f32_gemv")?,
@@ -105,6 +110,7 @@ impl NvKernels {
             q5k_dequant_row: resolve("q5k_dequant_row")?,
             ple_gate: resolve("ple_gate")?,
             ple_conv: resolve("ple_conv")?,
+            hc_bcast: resolve("hc_bcast")?,
             module,
         })
     }
@@ -125,7 +131,21 @@ impl NvKernels {
                 params,
             )
         }
-        .map_err(|e| ModelError(format!("kernel launch: {e:?}")))?;
+        .map_err(|e| {
+            // name only on failure: zero overhead on the happy path
+            let mut cname: *const std::os::raw::c_char = std::ptr::null();
+            unsafe {
+                cuda_core::sys::cuFuncGetName(&mut cname, fc);
+            }
+            let name = if cname.is_null() {
+                "?".to_string()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(cname) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            ModelError(format!("kernel launch {name}: {e:?}"))
+        })?;
         Ok(())
     }
 
@@ -185,7 +205,86 @@ impl NvKernels {
         out: &mut DeviceBuffer<f32>,
         nb: u32,
     ) -> R<()> {
-        self.block_gemv(gpu, &self.q5k_gemv, w, x, out, nb, "q5k_gemv", 176)
+        self.block_gemv_ptr(
+            gpu,
+            &self.q5k_gemv,
+            w.cu_deviceptr(),
+            w.len(),
+            x,
+            out,
+            nb,
+            "q5k_gemv",
+            176,
+        )
+    }
+
+    /// Q4_K dequant gemv (256-element super-blocks of 144 bytes).
+    /// Mirrors `cpu::kernels::matvec_q(dtype=12, ...)`.
+    pub fn q4k_gemv(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        self.block_gemv_ptr(
+            gpu,
+            &self.q4k_gemv,
+            w.cu_deviceptr(),
+            w.len(),
+            x,
+            out,
+            nb,
+            "q4k_gemv",
+            144,
+        )
+    }
+
+    /// Q6_K dequant gemv (256-element super-blocks of 210 bytes).
+    /// Mirrors `cpu::kernels::matvec_q(dtype=14, ...)`.
+    pub fn q6k_gemv(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        self.block_gemv_ptr(
+            gpu,
+            &self.q6k_gemv,
+            w.cu_deviceptr(),
+            w.len(),
+            x,
+            out,
+            nb,
+            "q6k_gemv",
+            210,
+        )
+    }
+
+    /// Q5_K gemv on a raw device pointer (e.g. an expert contribution slot).
+    pub fn q5k_gemv_ptr(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        self.block_gemv_ptr(
+            gpu,
+            &self.q5k_gemv,
+            w,
+            w_len,
+            x,
+            out,
+            nb,
+            "q5k_gemv_ptr",
+            176,
+        )
     }
 
     /// IQ4_XS dequant gemv (256-element blocks of 136 bytes).
@@ -198,24 +297,58 @@ impl NvKernels {
         out: &mut DeviceBuffer<f32>,
         nb: u32,
     ) -> R<()> {
-        self.block_gemv(gpu, &self.iq4xs_gemv, w, x, out, nb, "iq4xs_gemv", 136)
+        self.block_gemv_ptr(
+            gpu,
+            &self.iq4xs_gemv,
+            w.cu_deviceptr(),
+            w.len(),
+            x,
+            out,
+            nb,
+            "iq4xs_gemv",
+            136,
+        )
+    }
+
+    /// IQ4_XS gemv on a raw device pointer.
+    pub fn iq4xs_gemv_ptr(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        self.block_gemv_ptr(
+            gpu,
+            &self.iq4xs_gemv,
+            w,
+            w_len,
+            x,
+            out,
+            nb,
+            "iq4xs_gemv_ptr",
+            136,
+        )
     }
 
     /// Shared body of the block-quantized gemv launchers: (w, x, out, nb)
-    /// marshalling with a per-dtype block byte size.
+    /// marshalling with a per-dtype block byte size and a raw weight pointer.
     #[allow(clippy::too_many_arguments)]
-    fn block_gemv(
+    fn block_gemv_ptr(
         &self,
         gpu: &Gpu,
         f: &Function,
-        w: &DeviceBuffer<u8>,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
         x: &DeviceBuffer<f32>,
         out: &mut DeviceBuffer<f32>,
         nb: u32,
         what: &str,
         block_bytes: usize,
     ) -> R<()> {
-        let (w_len, x_len, out_len) = (w.len(), x.len(), out.len());
+        let (x_len, out_len) = (x.len(), out.len());
         if w_len < out_len * nb as usize * block_bytes {
             return Err(ModelError(format!(
                 "{what}: w has {w_len} bytes, need {}",
@@ -229,7 +362,7 @@ impl NvKernels {
             )));
         }
         let blocks = (out_len * 32).div_ceil(256) as u32;
-        let mut p_w = w.cu_deviceptr();
+        let mut p_w = w;
         let mut p_wl = w_len;
         let mut p_x = x.cu_deviceptr();
         let mut p_xl = x_len;
@@ -378,6 +511,38 @@ impl NvKernels {
             (&mut p_eps as *mut f32).cast(),
         ];
         self.launch(gpu, &self.rms_norm, rows, &mut params)
+    }
+
+    /// GDN two-step L2 norm on a raw device pointer (offset into a larger
+    /// buffer, e.g. the q or k region of the conv output).
+    pub fn gdn_l2_norm_ptr(
+        &self,
+        gpu: &Gpu,
+        x: cuda_core::sys::CUdeviceptr,
+        x_elems: usize,
+        out: &mut DeviceBuffer<f32>,
+        n: u32,
+        eps: f32,
+    ) -> R<()> {
+        if out.len() < n as usize {
+            return Err(ModelError("gdn_l2_norm_ptr: out too short".into()));
+        }
+        let rows = out.len() / n as usize;
+        let mut p_x = x;
+        let mut p_xl = x_elems;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_n = n;
+        let mut p_eps = eps;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_l2_norm, rows as u32, &mut params)
     }
 
     /// GDN two-step L2 norm per row of `n` elements (mirrors cpu
@@ -1305,5 +1470,36 @@ impl NvKernels {
             (&mut p_k as *mut u32).cast(),
         ];
         self.launch(gpu, &self.ple_conv, blocks, &mut params)
+    }
+
+    /// Broadcast one embedding row into the HC streams (identical starts).
+    pub fn hc_bcast(
+        &self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        res: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+    ) -> R<()> {
+        let total = (n * hc_count) as usize;
+        if x.len() < n as usize || res.len() < total {
+            return Err(ModelError("hc_bcast: bad shapes".into()));
+        }
+        let blocks = total.div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_r = res.cu_deviceptr();
+        let mut p_rl = res.len();
+        let mut p_n = n;
+        let mut p_c = hc_count;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_c as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.hc_bcast, blocks, &mut params)
     }
 }

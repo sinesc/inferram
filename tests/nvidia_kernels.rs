@@ -228,8 +228,13 @@ fn quantized_gemvs_match_cpu() {
         let mut y = vec![0.0f64; n_out];
         let mut l1 = vec![0.0f64; n_out];
         match dtype {
-            13 | 23 => {
-                let bsz = if dtype == 13 { 176 } else { 136 };
+            12 | 13 | 14 | 23 => {
+                let bsz = match dtype {
+                    12 => 144,
+                    13 => 176,
+                    14 => 210,
+                    _ => 136,
+                };
                 let mut deq = vec![0.0f32; 256];
                 for r in 0..n_out {
                     for b in 0..(n_in / 256) {
@@ -278,6 +283,8 @@ fn quantized_gemvs_match_cpu() {
     #[derive(PartialEq)]
     enum Kind {
         Q5K,
+        Q4K,
+        Q6K,
         IQ4XS,
         BF16,
         F32,
@@ -323,6 +330,8 @@ fn quantized_gemvs_match_cpu() {
         let mut y_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, n_out).expect("alloc y");
         match kind {
             Kind::Q5K => kernels.q5k_gemv(&gpu, &w_dev_u8, &x_dev, &mut y_dev, nb)?,
+            Kind::Q4K => kernels.q4k_gemv(&gpu, &w_dev_u8, &x_dev, &mut y_dev, nb)?,
+            Kind::Q6K => kernels.q6k_gemv(&gpu, &w_dev_u8, &x_dev, &mut y_dev, nb)?,
             Kind::IQ4XS => kernels.iq4xs_gemv(&gpu, &w_dev_u8, &x_dev, &mut y_dev, nb)?,
             Kind::BF16 => kernels.bf16_gemv(&gpu, &w_dev_u8, &x_dev, &mut y_dev, n_in as u32)?,
             Kind::F32 => {
@@ -378,6 +387,42 @@ fn quantized_gemvs_match_cpu() {
         }
     }
     case("iq4xs", 23, &w, Kind::IQ4XS).expect("iq4xs case");
+
+    // --- Q4_K (dtype 12): 144-byte super-blocks (d, dmin, scales[12], qs[128])
+    let mut w: Vec<u8> = Vec::with_capacity(n_out * nb as usize * 144);
+    for r in 0..n_out {
+        for b in 0..nb as usize {
+            let seed = hash((r * 31 + b) as u32, 43);
+            w.extend_from_slice(&scale_bits(seed).to_le_bytes()); // d
+            w.extend_from_slice(&scale_bits(seed >> 8).to_le_bytes()); // dmin
+            for k in 0..12 {
+                w.push((hash((r * 157 + b * 41 + k) as u32, 47) % 256) as u8);
+            }
+            for k in 0..128 {
+                w.push((hash((r * 163 + b * 43 + k) as u32, 53) % 256) as u8);
+            }
+        }
+    }
+    case("q4k", 12, &w, Kind::Q4K).expect("q4k case");
+
+    // --- Q6_K (dtype 14): 210-byte blocks (ql[128], qh[64], scales[16] i8, d)
+    let mut w: Vec<u8> = Vec::with_capacity(n_out * nb as usize * 210);
+    for r in 0..n_out {
+        for b in 0..nb as usize {
+            let seed = hash((r * 31 + b) as u32, 59);
+            for k in 0..128 {
+                w.push((hash((r * 167 + b * 47 + k) as u32, 61) % 256) as u8);
+            }
+            for k in 0..64 {
+                w.push((hash((r * 173 + b * 53 + k) as u32, 67) % 256) as u8);
+            }
+            for k in 0..16 {
+                w.push((hash((r * 179 + b * 59 + k) as u32, 71) % 256) as u8);
+            }
+            w.extend_from_slice(&scale_bits(seed).to_le_bytes()); // d @208
+        }
+    }
+    case("q6k", 14, &w, Kind::Q6K).expect("q6k case");
 
     // --- BF16 (dtype 30): raw bf16 bit pairs (truncated f32)
     let mut w_bytes: Vec<u8> = Vec::with_capacity(n_out * n_in * 2);

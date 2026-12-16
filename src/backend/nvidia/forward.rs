@@ -1,0 +1,838 @@
+//! Decode forward orchestration for the nvidia backend: the per-token layer
+//! sequence the CPU `forward_token` runs, expressed with the verified device
+//! kernels. One backend = one process; prefill batching is a P5 concern, so
+//! this walks the token list one token at a time.
+//!
+//! Per token: embedding -> broadcast to HC streams -> per layer [PLE at the
+//! PLE layer] -> HC mix (attn side) -> token mixer (GDN or dense attention)
+//! -> HC combine -> HC mix (ffn side) -> MoE -> HC combine -> final HC mix
+//! (= output norm) -> output head.
+//!
+//! QSA selection beyond 2051 cached cells is not on GPU yet; `attend_dense`
+//! covers the selection-covers-everything regime and longer contexts are
+//! rejected up front.
+//!
+//! The step helpers are free functions over (gpu, kernels, weights, scratch)
+//! so the orchestrator can destructure `Forward` and borrow scratch mutably
+//! while the helpers borrow the rest immutably.
+
+use cuda_core::DeviceBuffer;
+
+use crate::arch::Arch;
+use crate::backend::cpu::model::ModelError;
+use crate::backend::nvidia::device::Gpu;
+use crate::backend::nvidia::kernels::NvKernels;
+use crate::backend::nvidia::session::NvSession;
+use crate::backend::nvidia::weights::NvWeights;
+use crate::backend::R;
+
+/// Dense attention covers at most this many cached cells (QSA top_k + ratio
+/// - 1); beyond that the selection path (not on GPU yet) would be needed.
+const MAX_DENSE_CELLS: usize = 2051;
+
+/// All per-token scratch buffers, allocated once per `forward()` call.
+struct Scratch {
+    x: DeviceBuffer<f32>,
+    res: DeviceBuffer<f32>,
+    xn: DeviceBuffer<f32>,
+    mixed: DeviceBuffer<f32>,
+    lo: DeviceBuffer<f32>,
+    gate: DeviceBuffer<f32>,
+    inject: DeviceBuffer<f32>,
+    block_out: DeviceBuffer<f32>,
+    // PLE
+    emb: DeviceBuffer<f32>,
+    ple_key: DeviceBuffer<f32>,
+    ple_val: DeviceBuffer<f32>,
+    query: DeviceBuffer<f32>,
+    key_n: DeviceBuffer<f32>,
+    gated: DeviceBuffer<f32>,
+    ple_gn: DeviceBuffer<f32>,
+    ple_co: DeviceBuffer<f32>,
+    emb_host: Vec<f32>,
+    // GDN
+    qkv: DeviceBuffer<f32>,
+    z: DeviceBuffer<f32>,
+    beta_raw: DeviceBuffer<f32>,
+    alpha_raw: DeviceBuffer<f32>,
+    beta: DeviceBuffer<f32>,
+    g: DeviceBuffer<f32>,
+    g_conv: DeviceBuffer<f32>,
+    qn: DeviceBuffer<f32>,
+    kn: DeviceBuffer<f32>,
+    vv: DeviceBuffer<f32>,
+    o: DeviceBuffer<f32>,
+    g_gn: DeviceBuffer<f32>,
+    // attention
+    qg: DeviceBuffer<f32>,
+    kk: DeviceBuffer<f32>,
+    vv_a: DeviceBuffer<f32>,
+    kn_a: DeviceBuffer<f32>,
+    attn_gated: DeviceBuffer<f32>,
+    // MoE
+    logits_r: DeviceBuffer<f32>,
+    sel: DeviceBuffer<u32>,
+    weights_m: DeviceBuffer<f32>,
+    act: DeviceBuffer<f32>,
+    upv: DeviceBuffer<f32>,
+    down_o: DeviceBuffer<f32>,
+    contribs: DeviceBuffer<f32>,
+    g_sh: DeviceBuffer<f32>,
+    u_sh: DeviceBuffer<f32>,
+    sh: DeviceBuffer<f32>,
+    shgate: DeviceBuffer<f32>,
+    // output
+    logits: DeviceBuffer<f32>,
+}
+
+pub struct Forward<'a> {
+    gpu: &'a Gpu,
+    kernels: &'a NvKernels,
+    weights: &'a NvWeights,
+    scratch: Scratch,
+}
+
+fn alloc_f(gpu: &Gpu, n: usize) -> R<DeviceBuffer<f32>> {
+    DeviceBuffer::zeroed(&gpu.stream, n).map_err(|e| ModelError(format!("scratch alloc: {e:?}")))
+}
+
+impl<'a> Forward<'a> {
+    pub fn new(gpu: &'a Gpu, kernels: &'a NvKernels, weights: &'a NvWeights) -> R<Self> {
+        let a = &weights.arch;
+        let s = Scratch {
+            x: alloc_f(gpu, a.n_embd)?,
+            res: alloc_f(gpu, a.hc_dim)?,
+            xn: alloc_f(gpu, a.hc_dim)?,
+            mixed: alloc_f(gpu, a.n_embd)?,
+            lo: alloc_f(gpu, a.hc_low_rank)?,
+            gate: alloc_f(gpu, a.hc_dim)?,
+            inject: alloc_f(gpu, a.hc_count)?,
+            block_out: alloc_f(gpu, a.n_embd)?,
+            emb: alloc_f(gpu, a.ple_embd)?,
+            ple_key: alloc_f(gpu, a.hc_dim)?,
+            ple_val: alloc_f(gpu, a.n_embd)?,
+            query: alloc_f(gpu, a.hc_dim)?,
+            key_n: alloc_f(gpu, a.hc_dim)?,
+            gated: alloc_f(gpu, a.hc_dim)?,
+            ple_gn: alloc_f(gpu, a.hc_dim)?,
+            ple_co: alloc_f(gpu, a.hc_dim)?,
+            emb_host: vec![0.0f32; a.ple_embd],
+            qkv: alloc_f(gpu, a.ssm_conv_channels)?,
+            z: alloc_f(gpu, a.ssm_inner)?,
+            beta_raw: alloc_f(gpu, a.ssm_v_heads)?,
+            alpha_raw: alloc_f(gpu, a.ssm_v_heads)?,
+            beta: alloc_f(gpu, a.ssm_v_heads)?,
+            g: alloc_f(gpu, a.ssm_v_heads)?,
+            g_conv: alloc_f(gpu, a.ssm_conv_channels)?,
+            qn: alloc_f(gpu, a.ssm_state * a.ssm_k_heads)?,
+            kn: alloc_f(gpu, a.ssm_state * a.ssm_k_heads)?,
+            vv: alloc_f(gpu, a.ssm_state * a.ssm_v_heads)?,
+            o: alloc_f(gpu, a.ssm_inner)?,
+            g_gn: alloc_f(gpu, a.ssm_inner)?,
+            qg: alloc_f(gpu, 2 * a.head_dim * a.n_head)?,
+            kk: alloc_f(gpu, a.head_dim * a.n_head_kv)?,
+            vv_a: alloc_f(gpu, a.head_dim * a.n_head_kv)?,
+            kn_a: alloc_f(gpu, a.head_dim * a.n_head_kv)?,
+            attn_gated: alloc_f(gpu, a.head_dim * a.n_head)?,
+            logits_r: alloc_f(gpu, a.n_expert)?,
+            sel: DeviceBuffer::<u32>::zeroed(&gpu.stream, a.n_expert_used)
+                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
+            weights_m: alloc_f(gpu, a.n_expert_used)?,
+            act: alloc_f(gpu, a.n_ff_exp)?,
+            upv: alloc_f(gpu, a.n_ff_exp)?,
+            down_o: alloc_f(gpu, a.n_embd)?,
+            contribs: alloc_f(gpu, a.n_expert_used * a.n_embd)?,
+            g_sh: alloc_f(gpu, a.n_ff_shexp)?,
+            u_sh: alloc_f(gpu, a.n_ff_shexp)?,
+            sh: alloc_f(gpu, a.n_embd)?,
+            shgate: alloc_f(gpu, 1)?,
+            logits: alloc_f(gpu, a.vocab)?,
+        };
+        Ok(Forward {
+            gpu,
+            kernels,
+            weights,
+            scratch: s,
+        })
+    }
+
+    /// One token through the whole model; returns the last-token logits.
+    /// Advances `sess.pos` by one.
+    pub fn forward_token(&mut self, sess: &mut NvSession, tok: u32) -> R<Vec<f32>> {
+        let Forward {
+            gpu,
+            kernels,
+            weights,
+            scratch,
+        } = self;
+        let a = &weights.arch;
+        if tok >= a.vocab as u32 {
+            return Err(ModelError(format!("token {tok} out of vocabulary range")));
+        }
+        if sess.pos >= sess.cap {
+            return Err(ModelError("context limit exceeded".into()));
+        }
+        let pos = sess.pos;
+
+        // embedding row (Q5_K, n_embd/256 super-blocks per row) + broadcast
+        let emb_blocks = (a.n_embd / 256) as u32;
+        kernels.q5k_dequant_row(
+            gpu,
+            weights.resident("token_embd.weight")?,
+            &mut scratch.x,
+            tok * emb_blocks,
+            emb_blocks,
+        )?;
+        kernels.hc_bcast(
+            gpu,
+            &scratch.x,
+            &mut scratch.res,
+            a.n_embd as u32,
+            a.hc_count as u32,
+        )?;
+
+        let mut ssm_slot = 0usize;
+        let mut kv_slot = 0usize;
+        for il in 0..a.n_layer {
+            if a.ple_layers.contains(&il) {
+                ple_step(gpu, kernels, weights, scratch, sess, tok)?;
+            }
+            hc_mix(gpu, kernels, weights, scratch, il, "attn")?;
+            if a.recurrent[il] {
+                gdn_step(gpu, kernels, weights, scratch, sess, il, ssm_slot, pos)?;
+                ssm_slot += 1;
+            } else {
+                attn_step(gpu, kernels, weights, scratch, sess, il, kv_slot, pos)?;
+                kv_slot += 1;
+            }
+            hc_combine(gpu, kernels, weights, scratch)?;
+            hc_mix(gpu, kernels, weights, scratch, il, "ffn")?;
+            moe_step(gpu, kernels, weights, scratch, il)?;
+            hc_combine(gpu, kernels, weights, scratch)?;
+        }
+
+        // final HC mix (= output norm) + output head
+        hc_mix_final(gpu, kernels, weights, scratch)?;
+        kernels.q8_gemv(
+            gpu,
+            weights.resident("output.weight")?,
+            &scratch.mixed,
+            &mut scratch.logits,
+            (a.n_embd / 32) as u32,
+        )?;
+        sess.pos += 1;
+        scratch
+            .logits
+            .to_host_vec(&gpu.stream)
+            .map_err(|e| ModelError(format!("logits d2h: {e:?}")))
+    }
+}
+
+// ---- step helpers ----------------------------------------------------------------
+
+/// HC mix for one side ("attn"/"ffn"): writes `scratch.xn`, `scratch.mixed`,
+/// `scratch.inject`.
+fn hc_mix(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    il: usize,
+    side: &str,
+) -> R<()> {
+    let a = &w.arch;
+    let eps = a.rms_eps;
+    let inv_hc = 1.0 / a.hc_count as f32;
+    let b = format!("blk.{il}.hc_{side}_");
+
+    k.hc_grouped_norm(
+        gpu,
+        &s.res,
+        w.resident_f32(&format!("{b}norm.weight"))?,
+        &mut s.xn,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+    )?;
+
+    // down: first hc_low_rank columns of the Q8_0 [hc_dim, hc_low_rank+hc_count]
+    // down_inject; one column = hc_dim/32 * 34 bytes
+    let col_bytes = a.hc_dim / 32 * 34;
+    let dn = w.resident(&format!("{b}down_inject.weight"))?;
+    k.q8_gemv_ptr(
+        gpu,
+        dn.cu_deviceptr(),
+        a.hc_low_rank * col_bytes,
+        &s.xn,
+        &mut s.lo,
+        (a.hc_dim / 32) as u32,
+    )?;
+    k.silu_scaled(gpu, &mut s.lo, inv_hc)?;
+
+    // up: [hc_low_rank, hc_dim] Q8_0 = row-major [hc_dim][hc_low_rank]
+    let up = w.resident(&format!("{b}up.weight"))?;
+    k.q8_gemv(gpu, up, &s.lo, &mut s.gate, (a.hc_low_rank / 32) as u32)?;
+
+    k.hc_mix_mean(
+        gpu,
+        &s.xn,
+        &s.gate,
+        &mut s.mixed,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        inv_hc,
+    )?;
+
+    // inject: last hc_count columns
+    k.q8_gemv_ptr(
+        gpu,
+        dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
+        a.hc_count * col_bytes,
+        &s.xn,
+        &mut s.inject,
+        (a.hc_dim / 32) as u32,
+    )?;
+    Ok(())
+}
+
+/// Final HC mix (= output norm): output_hc_* tensors, no inject. Writes
+/// `scratch.xn` / `scratch.mixed`.
+fn hc_mix_final(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch) -> R<()> {
+    let a = &w.arch;
+    let eps = a.rms_eps;
+    let inv_hc = 1.0 / a.hc_count as f32;
+
+    k.hc_grouped_norm(
+        gpu,
+        &s.res,
+        w.resident_f32("output_hc_norm.weight")?,
+        &mut s.xn,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+    )?;
+    let dn = w.resident("output_hc_down.weight")?;
+    k.q8_gemv(gpu, dn, &s.xn, &mut s.lo, (a.hc_dim / 32) as u32)?;
+    k.silu_scaled(gpu, &mut s.lo, inv_hc)?;
+    let up = w.resident("output_hc_up.weight")?;
+    k.q8_gemv(gpu, up, &s.lo, &mut s.gate, (a.hc_low_rank / 32) as u32)?;
+    k.hc_mix_mean(
+        gpu,
+        &s.xn,
+        &s.gate,
+        &mut s.mixed,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        inv_hc,
+    )?;
+    Ok(())
+}
+
+/// HC combine: res += block_out * 2*sigmoid(inject*inv_hc), in place.
+fn hc_combine(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch) -> R<()> {
+    let a = &w.arch;
+    k.hc_combine(
+        gpu,
+        &mut s.res,
+        &s.block_out,
+        &s.inject,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        1.0 / a.hc_count as f32,
+    )
+}
+
+/// GDN (delta-rule SSM) token mixer; writes `scratch.block_out`.
+#[allow(clippy::too_many_arguments)]
+fn gdn_step(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    sess: &mut NvSession,
+    il: usize,
+    ssm_slot: usize,
+    pos: usize,
+) -> R<()> {
+    let a = &w.arch;
+    let eps = a.rms_eps;
+    let b = format!("blk.{il}.");
+    let col_bytes = a.n_embd / 32 * 34; // Q8_0 column of n_embd elements
+    let nb = (a.n_embd / 32) as u32;
+
+    // qkv + z from the merged attn_qkv_gate
+    let mixed = &s.mixed;
+    let qkv_cols = 2 * a.ssm_state * a.ssm_k_heads + a.ssm_inner;
+    let qkvg = w.resident(&format!("{b}attn_qkv_gate.weight"))?;
+    k.q8_gemv_ptr(
+        gpu,
+        qkvg.cu_deviceptr(),
+        qkv_cols * col_bytes,
+        mixed,
+        &mut s.qkv,
+        nb,
+    )?;
+    k.q8_gemv_ptr(
+        gpu,
+        qkvg.cu_deviceptr() + (qkv_cols as u64) * col_bytes as u64,
+        a.ssm_inner * col_bytes,
+        mixed,
+        &mut s.z,
+        nb,
+    )?;
+
+    // beta / alpha from the merged ssm_beta_alpha
+    let ba = w.resident(&format!("{b}ssm_beta_alpha.weight"))?;
+    k.q8_gemv_ptr(
+        gpu,
+        ba.cu_deviceptr(),
+        a.ssm_v_heads * col_bytes,
+        mixed,
+        &mut s.beta_raw,
+        nb,
+    )?;
+    k.q8_gemv_ptr(
+        gpu,
+        ba.cu_deviceptr() + (a.ssm_v_heads as u64) * col_bytes as u64,
+        a.ssm_v_heads * col_bytes,
+        mixed,
+        &mut s.alpha_raw,
+        nb,
+    )?;
+    k.gdn_beta_g(
+        gpu,
+        &s.beta_raw,
+        &s.alpha_raw,
+        w.resident_f32(&format!("{b}ssm_dt.bias"))?,
+        w.resident_f32(&format!("{b}ssm_a"))?,
+        &mut s.beta,
+        &mut s.g,
+        a.ssm_v_heads as u32,
+    )?;
+
+    // causal conv + silu with fused history shift (reads the qkv row)
+    let (_, conv) = &mut sess.ssm[ssm_slot];
+    k.gdn_conv(
+        gpu,
+        &mut s.g_conv,
+        conv,
+        &s.qkv,
+        w.resident_f32(&format!("{b}ssm_conv1d.weight"))?,
+        a.ssm_conv_channels as u32,
+        a.ssm_conv_kernel as u32,
+    )?;
+    let _ = pos;
+
+    // q / k l2 norms (q region and k region of the conv output)
+    let q_elems = a.ssm_state * a.ssm_k_heads;
+    k.gdn_l2_norm_ptr(
+        gpu,
+        s.g_conv.cu_deviceptr(),
+        q_elems,
+        &mut s.qn,
+        a.ssm_state as u32,
+        eps,
+    )?;
+    k.gdn_l2_norm_ptr(
+        gpu,
+        s.g_conv.cu_deviceptr() + (q_elems as u64) * 4,
+        q_elems,
+        &mut s.kn,
+        a.ssm_state as u32,
+        eps,
+    )?;
+
+    // v region -> scratch (device copy)
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            s.vv.cu_deviceptr(),
+            s.g_conv.cu_deviceptr() + (2 * q_elems as u64) * 4,
+            a.ssm_state * a.ssm_v_heads * 4,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("vv copy: {e:?}")))?;
+
+    // recurrence (updates the layer state in place)
+    let (state, _) = &mut sess.ssm[ssm_slot];
+    k.gdn_recurrence(
+        gpu,
+        state,
+        &s.qn,
+        &s.kn,
+        &s.vv,
+        &s.beta,
+        &s.g,
+        &mut s.o,
+        a.ssm_state as u32,
+        a.ssm_k_heads as u32,
+        a.ssm_v_heads as u32,
+    )?;
+
+    // gated rms norm: rms over the state dim per head * ssm_norm * sigmoid(z)
+    k.rms_norm(
+        gpu,
+        &s.o,
+        w.resident_f32(&format!("{b}ssm_norm.weight"))?,
+        &mut s.g_gn,
+        a.ssm_state as u32,
+        eps,
+    )?;
+    k.sigmoid_mul(gpu, &mut s.g_gn, &s.z)?;
+
+    // output projection
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}ssm_out.weight"))?,
+        &s.g_gn,
+        &mut s.block_out,
+        (a.ssm_inner / 32) as u32,
+    )?;
+    Ok(())
+}
+
+/// Dense attention token mixer; writes `scratch.block_out`.
+#[allow(clippy::too_many_arguments)]
+fn attn_step(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    sess: &mut NvSession,
+    il: usize,
+    kv_slot: usize,
+    pos: usize,
+) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+    let nb = (a.n_embd / 32) as u32;
+
+    if pos + 1 > MAX_DENSE_CELLS {
+        return Err(ModelError(format!(
+            "nvidia backend: position {pos} needs QSA selection (> {MAX_DENSE_CELLS} cells), not implemented on GPU yet"
+        )));
+    }
+
+    // projections
+    let mixed = &s.mixed;
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}attn_q.weight"))?,
+        mixed,
+        &mut s.qg,
+        nb,
+    )?;
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}attn_k.weight"))?,
+        mixed,
+        &mut s.kk,
+        nb,
+    )?;
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}attn_v.weight"))?,
+        mixed,
+        &mut s.vv_a,
+        nb,
+    )?;
+
+    // q/k norm + rope
+    k.qk_prep(
+        gpu,
+        &mut s.qg,
+        &s.kk,
+        &mut s.kn_a,
+        w.resident_f32(&format!("{b}attn_q_norm.weight"))?,
+        w.resident_f32(&format!("{b}attn_k_norm.weight"))?,
+        pos as u32,
+        w.theta_scale,
+        a.rms_eps,
+        a.rope_dim_count as u32,
+        a.n_head as u32,
+        a.n_head_kv as u32,
+    )?;
+
+    // KV append (f16)
+    let (kbuf, vbuf) = &mut sess.kv[kv_slot];
+    k.kv_append(
+        gpu,
+        &s.kn_a,
+        &s.vv_a,
+        kbuf,
+        vbuf,
+        pos as u32,
+        a.n_head_kv as u32,
+        a.head_dim as u32,
+    )?;
+
+    // dense attend over cells 0..=pos
+    k.attend_dense(
+        gpu,
+        &s.qg,
+        kbuf,
+        vbuf,
+        &mut s.attn_gated,
+        (pos + 1) as u32,
+        a.n_head as u32,
+        a.n_head_kv as u32,
+        a.gqa_group as u32,
+    )?;
+
+    // output projection
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}attn_output.weight"))?,
+        &s.attn_gated,
+        &mut s.block_out,
+        (a.head_dim * a.n_head / 32) as u32,
+    )?;
+    Ok(())
+}
+
+/// MoE token mixer; writes `scratch.block_out`.
+fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+
+    // router (F32 [n_embd, n_expert] = row-major [n_expert][n_embd])
+    k.f32_gemv(
+        gpu,
+        w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?,
+        &s.mixed,
+        &mut s.logits_r,
+        a.n_embd as u32,
+    )?;
+    k.softmax_1d(gpu, &mut s.logits_r, a.n_expert as u32)?;
+    k.moe_router_topk(
+        gpu,
+        &s.logits_r,
+        &mut s.sel,
+        &mut s.weights_m,
+        a.n_expert as u32,
+        a.n_expert_used as u32,
+    )?;
+
+    // experts (the router selection lives on the device; a 32-byte D2H per
+    // layer is cheaper than restructuring - P5 can keep it on device)
+    let sel = s
+        .sel
+        .to_host_vec(&gpu.stream)
+        .map_err(|e| ModelError(format!("sel d2h: {e:?}")))?;
+    // Unsloth Dynamic: expert formats vary per layer. All the formats below
+    // are 256 elements/block, so the block counts are dtype-independent.
+    let (gd, ud, dd) = w.expert_dtypes(il as u32)?;
+    let gu_nb = (a.n_embd / 256) as u32;
+    let dn_nb = (a.n_ff_exp / 256) as u32;
+    for (ei, &expert) in sel.iter().enumerate() {
+        let blob = w.expert_blob(il as u32, expert)?;
+        // dtype ids in this artifact family: 12 = Q4_K, 13 = Q5_K,
+        // 14 = Q6_K, 23 = IQ4_XS
+        match gd {
+            23 => k.iq4xs_gemv(gpu, &blob.gate, &s.mixed, &mut s.act, gu_nb)?,
+            12 => k.q4k_gemv(gpu, &blob.gate, &s.mixed, &mut s.act, gu_nb)?,
+            13 => k.q5k_gemv(gpu, &blob.gate, &s.mixed, &mut s.act, gu_nb)?,
+            d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
+        }
+        match ud {
+            23 => k.iq4xs_gemv(gpu, &blob.up, &s.mixed, &mut s.upv, gu_nb)?,
+            12 => k.q4k_gemv(gpu, &blob.up, &s.mixed, &mut s.upv, gu_nb)?,
+            13 => k.q5k_gemv(gpu, &blob.up, &s.mixed, &mut s.upv, gu_nb)?,
+            d => return Err(ModelError(format!("unsupported expert up dtype {d}"))),
+        }
+        k.silu_mul(gpu, &mut s.act, &s.upv)?;
+        match dd {
+            13 => k.q5k_gemv(gpu, &blob.down, &s.act, &mut s.down_o, dn_nb)?,
+            14 => k.q6k_gemv(gpu, &blob.down, &s.act, &mut s.down_o, dn_nb)?,
+            d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
+        }
+        // contribs slot ei = raw down_o (weighted_add applies the weights in
+        // top-k order, matching the CPU's sequential accumulation)
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                s.contribs.cu_deviceptr() + (ei * a.n_embd * 4) as u64,
+                s.down_o.cu_deviceptr(),
+                a.n_embd * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("contrib copy: {e:?}")))?;
+    }
+    k.weighted_add(
+        gpu,
+        &mut s.block_out,
+        &s.contribs,
+        &s.weights_m,
+        a.n_expert_used as u32,
+        a.n_embd as u32,
+    )?;
+
+    // shared expert: silu(gate)*up -> down, times sigmoid(dot(mixed, shgate))
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+        &s.mixed,
+        &mut s.g_sh,
+        (a.n_embd / 32) as u32,
+    )?;
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
+        &s.mixed,
+        &mut s.u_sh,
+        (a.n_embd / 32) as u32,
+    )?;
+    k.silu_mul(gpu, &mut s.g_sh, &s.u_sh)?;
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
+        &s.g_sh,
+        &mut s.sh,
+        (a.n_ff_shexp / 32) as u32,
+    )?;
+    k.vec_dot(
+        gpu,
+        &s.mixed,
+        w.resident_f32(&format!("{b}ffn_gate_inp_shexp.weight"))?,
+        &mut s.shgate,
+        a.n_embd as u32,
+    )?;
+    k.shared_add(gpu, &mut s.block_out, &s.sh, &s.shgate)?;
+    Ok(())
+}
+
+/// PLE token ring hash (port of the CPU `ple_step` hash section).
+fn ple_rows_hash(a: &Arch, ring: &std::collections::VecDeque<u32>, tok: u32) -> [u32; 16] {
+    let n_prev = a.ple_ngram - 1;
+    let mut ctx = [0u32; 3];
+    ctx[0] = tok;
+    let mut cut = false;
+    for (x, slot) in ctx.iter_mut().enumerate().skip(1).take(n_prev) {
+        // ring holds predecessors oldest-first; missing reads as EOS
+        let idx = ring.len().checked_sub(x);
+        let t = idx.map(|i| ring[i]).unwrap_or(u32::MAX);
+        cut = cut || t == u32::MAX || t == a.ple_eos;
+        *slot = if cut { a.ple_eos } else { t };
+    }
+    let mut rows = [0u32; 16];
+    for n in 2..=a.ple_ngram {
+        let mut mixed: u64 = (ctx[0] as u64).wrapping_mul(a.ple_multipliers[0]);
+        for (&c, &m) in ctx[1..n].iter().zip(&a.ple_multipliers[1..n]) {
+            mixed ^= (c as u64).wrapping_mul(m);
+        }
+        let base = (n - 2) * a.ple_heads_per_ngram;
+        for g in 0..a.ple_heads_per_ngram {
+            let h = base + g;
+            rows[h] = (mixed % a.ple_vocab_sizes[h] as u64) as u32 + a.ple_offsets[h];
+        }
+    }
+    rows
+}
+
+/// PLE step for the PLE layer; injects into `scratch.res` in place.
+fn ple_step(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    sess: &mut NvSession,
+    tok: u32,
+) -> R<()> {
+    let a = &w.arch;
+    let il = a.ple_layers[0];
+    let b = format!("blk.{il}.");
+    let eps = a.rms_eps;
+
+    // host-side row hash + engram gather (the table stays CPU-mmap)
+    let rows = ple_rows_hash(a, &sess.ple_toks, tok);
+    w.ple_rows(&rows, &mut s.emb_host)?;
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            s.emb.cu_deviceptr(),
+            s.emb_host.as_ptr() as *const _,
+            s.emb_host.len() * 4,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("emb h2d: {e:?}")))?;
+
+    // key/value projections (BF16)
+    k.bf16_gemv(
+        gpu,
+        w.resident(&format!("{b}ple_key.weight"))?,
+        &s.emb,
+        &mut s.ple_key,
+        a.n_embd as u32,
+    )?;
+    k.bf16_gemv(
+        gpu,
+        w.resident(&format!("{b}ple_value.weight"))?,
+        &s.emb,
+        &mut s.ple_val,
+        a.n_embd as u32,
+    )?;
+
+    // grouped norms: query from the residual streams, key from the projection
+    k.hc_grouped_norm(
+        gpu,
+        &s.res,
+        w.resident_f32(&format!("{b}ple_norm_query.weight"))?,
+        &mut s.query,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+    )?;
+    k.hc_grouped_norm(
+        gpu,
+        &s.ple_key,
+        w.resident_f32(&format!("{b}ple_norm_key.weight"))?,
+        &mut s.key_n,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+    )?;
+
+    // signed-sqrt sigmoid gate
+    k.ple_gate(
+        gpu,
+        &s.key_n,
+        &s.query,
+        &s.ple_val,
+        &mut s.gated,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        1.0 / (a.n_embd as f32).sqrt(),
+    )?;
+
+    // grouped norm of the gated value, then dilated conv + shift + inject
+    k.hc_grouped_norm(
+        gpu,
+        &s.gated,
+        w.resident_f32(&format!("{b}ple_norm_conv.weight"))?,
+        &mut s.ple_gn,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+    )?;
+    let hist_rows = ((a.ple_conv_kernel - 1) * a.ple_ngram) as u32;
+    k.ple_conv(
+        gpu,
+        &s.ple_gn,
+        &mut sess.ple_hist,
+        w.resident_f32(&format!("{b}ple_conv1d.weight"))?,
+        &mut s.ple_co,
+        &mut s.res,
+        &s.gated,
+        a.hc_dim as u32,
+        hist_rows,
+        a.ple_ngram as u32,
+        a.ple_conv_kernel as u32,
+    )?;
+
+    // advance the token ring
+    sess.ple_toks.push_back(tok);
+    while sess.ple_toks.len() > a.ple_ngram - 1 {
+        sess.ple_toks.pop_front();
+    }
+    Ok(())
+}

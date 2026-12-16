@@ -308,13 +308,13 @@ to the device as f32 emb[2048]); key/value projections reuse `bf16_gemv`
 (ple_key/ple_value are BF16, verified from the GGUF); the two grouped
 norms reuse `hc_grouped_norm`; the token ring advances host-side.
 
-Remaining after batch 7: QSA selection (long contexts) + P3 forward
-wiring (the layer orchestration above), then P4 validation.
+Remaining after batch 7: QSA selection (long contexts, deferred to P5+). P3 forward
+wiring is DONE (see below); next is P4 validation.
 
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 
-### P3 - Wire the forward pass behind the Backend trait
+### P3 - Wire the forward pass behind the Backend trait - DONE 2026-12-16
 
 Goal: `--backend nvidia generate` produces correct text end to end.
 
@@ -325,6 +325,40 @@ Goal: `--backend nvidia generate` produces correct text end to end.
 - Exit criteria: greeting/CJK/code prompts produce sane greedy text; server serves
   `/v1/chat/completions` with streaming; `reset()` semantics verified (the
   session-reuse bug class from c887b25 must not reappear).
+
+**P3 DONE (2026-12-16): decode forward wired + validated.**
+`src/backend/nvidia/forward.rs` orchestrates the full per-token decode sequence
+(embedding -> HC broadcast -> per layer [PLE at the PLE layer] -> HC mix -> GDN/attention
+mixer -> HC combine -> HC mix -> MoE -> HC combine -> final HC mix -> output head) over
+the verified batch 1-7 kernels, behind `NvidiaBackend::forward`. `NvSession` carries the
+device KV/GDN/indexer/PLE state + the host PLE token ring; `reset()` memsets every device
+buffer and clears the ring + pos (the c887b25 reuse class is covered).
+
+Three real bugs surfaced during end-to-end validation and were fixed:
+1. **Conv-weight transpose branch order** (`weights.rs`): `ssm_conv1d.weight` is F32 in
+   this artifact, so the old dtype-first dispatch uploaded it untransposed while the conv
+   kernels index `[kern][ch]`. The name check now comes first and handles F16/F32.
+2. **Expert-upload ordering** (`weights.rs`): the async H2D runs on the forked copy
+   stream, but the expert gemvs launch on the compute stream via raw `cuLaunchKernel`
+   (bypassing cuda-core lease tracking), so an explicit `record_event` + `stream.wait` is
+   required - without it the gemvs race the uploads (manifested as varying per-expert
+   output truncation + run-to-run non-determinism).
+3. **Unsloth Dynamic expert dtypes** (`forward.rs`, `nv-kernels`): gate/up/down expert
+   quant varies per layer (IQ4_XS / Q4_K / Q5_K / Q6_K). `ExpertGeom` records the
+   per-tensor dtype and `moe_step` dispatches on it; added `q4k_gemv` + `q6k_gemv`
+   device kernels (differential-tested vs an f64 oracle). All formats are 256
+   elems/block, so block counts are dtype-independent.
+
+Validation (GPU1, 4060 Ti): `tests/nvidia_forward.rs` runs CPU and GPU in lockstep -
+**13 greedy steps token-exact, max|dlogit| 1e-4, deterministic across runs**, ~150
+ms/token decode. CLI `--backend nvidia generate` emits sane text; `serve` passes
+`/health` and streams `/v1/chat/completions` (SSE deltas). All gates green (build,
+clippy `-D warnings` default+nvidia, fmt, default suite, nvidia_kernels/load/forward).
+CPU/shared code is bit-identical to HEAD, so the CPU goldens are unaffected.
+
+Known gaps carried forward: QSA selection for contexts > 2051 cached cells (`attend_dense`
+rejects longer; P5+), prefill batching (P5), and the perf baseline (P4 - the ~150
+ms/token here includes a per-layer selection D2H sync + first-touch expert uploads).
 
 ### P4 - Parity validation + performance baseline
 

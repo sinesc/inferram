@@ -44,6 +44,8 @@ pub struct NvSession {
     /// per-GDN-layer (state, conv history)
     pub ssm: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
     pub ple_hist: DeviceBuffer<f32>,
+    /// host-side PLE token ring (most recent ple_ngram-1 tokens, oldest first)
+    pub ple_toks: std::collections::VecDeque<u32>,
     stream: Arc<Stream>,
 }
 
@@ -107,6 +109,7 @@ impl NvSession {
             indexer,
             ssm,
             ple_hist,
+            ple_toks: std::collections::VecDeque::new(),
             stream: Arc::clone(&gpu.stream),
         })
     }
@@ -139,6 +142,7 @@ impl BackendSession for NvSession {
                 eprintln!("FATAL: session reset memset: {e:?}");
             }
         }
+        self.ple_toks.clear();
         self.pos = 0;
     }
 }

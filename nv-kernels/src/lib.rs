@@ -136,6 +136,93 @@ pub fn q5k_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32) {
     }
 }
 
+/// Q4_K dequant gemv: 256-element blocks of 144 bytes (d, dmin, scales[12],
+/// qs[128]); `y = (d * sc) * q - dmin * m`. One warp per row.
+#[kernel]
+pub fn q4k_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32) {
+    let gid = thread::index_1d().get();
+    let row = gid / 32;
+    let lane = gid % 32;
+    if row < out.len() {
+        let nb = nb as usize;
+        let mut acc = 0.0f32;
+        let mut b = lane;
+        while b < nb {
+            let off = row * nb * 144 + b * 144;
+            let d = f16_bits_to_f32(read_u16_le(w, off));
+            let dmin = f16_bits_to_f32(read_u16_le(w, off + 2));
+            let mut g = 0;
+            while g < 4 {
+                let (sc0, m0) = get_scale_min_k4(2 * g, w, off + 4);
+                let (sc1, m1) = get_scale_min_k4(2 * g + 1, w, off + 4);
+                let d0 = d * sc0 as f32;
+                let n0 = dmin * m0 as f32;
+                let d1 = d * sc1 as f32;
+                let n1 = dmin * m1 as f32;
+                let mut l = 0;
+                while l < 32 {
+                    let byte = w[off + 16 + 32 * g + l];
+                    let xb = b * 256 + 64 * g;
+                    acc += (d0 * (byte & 15) as f32 - n0) * x[xb + l];
+                    acc += (d1 * (byte >> 4) as f32 - n1) * x[xb + 32 + l];
+                    l += 1;
+                }
+                g += 1;
+            }
+            b += 32;
+        }
+        let sum = warp::reduce_sum_f32(acc);
+        if lane == 0 {
+            out[row] = sum;
+        }
+    }
+}
+
+/// Q6_K dequant gemv: 256-element blocks of 210 bytes (ql[128], qh[64],
+/// scales[16] i8, d); `y = d * s * q`. One warp per row.
+#[kernel]
+pub fn q6k_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32) {
+    let gid = thread::index_1d().get();
+    let row = gid / 32;
+    let lane = gid % 32;
+    if row < out.len() {
+        let nb = nb as usize;
+        let mut acc = 0.0f32;
+        let mut b = lane;
+        while b < nb {
+            let off = row * nb * 210 + b * 210;
+            let d = f16_bits_to_f32(read_u16_le(w, off + 208));
+            let xb0 = b * 256;
+            let mut n = 0;
+            while n < 2 {
+                let mut l = 0;
+                while l < 32 {
+                    let h = w[off + 128 + 32 * n + l];
+                    let a = w[off + 64 * n + l];
+                    let c = w[off + 64 * n + 32 + l];
+                    let q0 = (((a & 15) | ((h & 3) << 4)) as i32) - 32;
+                    let q1 = (((c & 15) | (((h >> 2) & 3) << 4)) as i32) - 32;
+                    let q2 = (((a >> 4) | (((h >> 4) & 3) << 4)) as i32) - 32;
+                    let q3 = (((c >> 4) | (((h >> 6) & 3) << 4)) as i32) - 32;
+                    let s = 8 * n + (l >> 4);
+                    let o = xb0 + 128 * n + l;
+                    acc += (d * w[off + 192 + s] as i8 as f32) * q0 as f32 * x[o];
+                    acc += (d * w[off + 192 + s + 2] as i8 as f32) * q1 as f32 * x[o + 32];
+                    acc += (d * w[off + 192 + s + 4] as i8 as f32) * q2 as f32 * x[o + 64];
+                    acc += (d * w[off + 192 + s + 6] as i8 as f32) * q3 as f32 * x[o + 96];
+                    l += 1;
+                }
+                n += 1;
+            }
+            b += 32;
+        }
+        let sum = warp::reduce_sum_f32(acc);
+        if lane == 0 {
+            out[row] = sum;
+        }
+    }
+}
+
 /// IQ4_XS dequant gemv: 256-element blocks of 136 bytes (d, scales_h u16,
 /// scales_l[4], qs[128]); `y = (d * (ls - 32)) * kvalue`. One warp per row.
 #[kernel]
@@ -1145,5 +1232,21 @@ pub fn ple_conv(
         // inject: res[c] += gated[c] + conv_out[c]
         // SAFETY: c < ch = res/gated length
         unsafe { res[c] = unsafe { res[c] } + unsafe { gated[c] } + co };
+    }
+}
+
+// ---- forward-pass glue ------------------------------------------------------------
+
+/// Broadcast one embedding row into the HC streams: `res[c*n + i] = x[i]`
+/// (the wide residual starts with identical streams). One thread per element.
+#[kernel]
+pub fn hc_bcast(x: &[f32], res: &mut [f32], n: u32, hc_count: u32) {
+    let i = thread::index_1d().get();
+    let total = hc_count as usize * n as usize;
+    if i < total {
+        // SAFETY: i < total; x has n elements
+        let v = unsafe { x[i % n as usize] };
+        // SAFETY: i < total = res length
+        unsafe { res[i] = v };
     }
 }

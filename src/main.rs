@@ -66,8 +66,8 @@ fn main() -> ExitCode {
             eprintln!("              (/v1/models, /v1/chat/completions, /v1/completions, /health)");
             eprintln!();
             eprintln!("  --backend selects the compute backend (default cpu). The nvidia");
-            eprintln!("  backend needs a build with --features nvidia; loading works,");
-            eprintln!("  forward is not implemented yet. One backend per process.");
+            eprintln!("  backend needs a build with --features nvidia and a CUDA GPU.");
+            eprintln!("  One backend per process.");
             eprintln!("  --vram-reserve-mib (nvidia only, default 512) leaves VRAM unallocated.");
             ExitCode::FAILURE
         }

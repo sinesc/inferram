@@ -29,6 +29,8 @@ pub mod expert_cache;
 #[cfg(feature = "nvidia")]
 pub mod device;
 #[cfg(feature = "nvidia")]
+pub mod forward;
+#[cfg(feature = "nvidia")]
 pub mod kernels;
 #[cfg(feature = "nvidia")]
 pub mod session;
@@ -38,12 +40,14 @@ pub mod weights;
 #[cfg(feature = "nvidia")]
 pub struct NvidiaBackend {
     weights: weights::NvWeights,
+    kernels: kernels::NvKernels,
 }
 
 #[cfg(feature = "nvidia")]
 pub fn open(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<Box<dyn Backend>> {
     let weights = weights::NvWeights::load(trunk, engram, opts.vram_reserve_mib)?;
-    Ok(Box::new(NvidiaBackend { weights }))
+    let kernels = kernels::NvKernels::load(&weights.gpu)?;
+    Ok(Box::new(NvidiaBackend { weights, kernels }))
 }
 
 #[cfg(feature = "nvidia")]
@@ -66,10 +70,30 @@ impl Backend for NvidiaBackend {
             .shrink_cache_for_session(session::session_bytes(&self.weights.arch, cap));
         Ok(Box::new(sess))
     }
-    fn forward(&self, _sess: &mut dyn BackendSession, _tokens: &[u32]) -> R<Vec<f32>> {
-        Err(crate::backend::cpu::model::ModelError(
-            "nvidia backend: forward pass not implemented yet (P2)".into(),
-        ))
+    fn forward(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<f32>> {
+        let any: &mut dyn std::any::Any = sess;
+        let s = any.downcast_mut::<session::NvSession>().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia backend: wrong session type".into())
+        })?;
+        if tokens.is_empty() {
+            return Err(crate::backend::cpu::model::ModelError(
+                "forward: empty token list".into(),
+            ));
+        }
+        if s.pos + tokens.len() > s.cap {
+            return Err(crate::backend::cpu::model::ModelError(format!(
+                "context limit exceeded: pos {} + {} tokens > cap {}",
+                s.pos,
+                tokens.len(),
+                s.cap
+            )));
+        }
+        let mut fwd = forward::Forward::new(&self.weights.gpu, &self.kernels, &self.weights)?;
+        let mut last = Vec::new();
+        for &tok in tokens {
+            last = fwd.forward_token(s, tok)?;
+        }
+        Ok(last)
     }
 }
 
