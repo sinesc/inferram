@@ -27,6 +27,9 @@ ENGRAM="${ENGRAM:-/media/dennis/storage/Models/LLMs/!shared/Qwen4-35B-A3B-engram
 GOLDEN="${GOLDEN:-tests/parity_golden.txt}"
 STRATA_ROOT="${STRATA_ROOT:-/workspaces/Projekte/Strata}"
 MAX_NEW="${MAX_NEW:-8}"
+# BACKEND=cpu|nvidia selects the compute backend (select the CUDA GPU via
+#   CUDA_VISIBLE_DEVICES, e.g. CUDA_VISIBLE_DEVICES=1 BACKEND=nvidia scripts/parity.sh)
+BACKEND="${BACKEND:-cpu}"
 # long-context golden cases (prompt > 4096 tokens) run only with INCLUDE_LONG=1
 INCLUDE_LONG="${INCLUDE_LONG:-0}"
 STRATA_VERIFY="${STRATA_VERIFY:-0}"
@@ -75,7 +78,7 @@ while read -r name ids expected; do
     # ctx must fit prompt + generation headroom; count prompt tokens
     n_prompt=$(echo "$ids" | tr ',' '\n' | grep -c .)
     ctx=$((n_prompt + MAX_NEW + 16))
-    mine=$("$INFERRAM" generate --weights "$WEIGHTS" --engram "$ENGRAM" \
+    mine=$("$INFERRAM" generate --weights "$WEIGHTS" --engram "$ENGRAM" --backend "$BACKEND" \
         --tokens "$ids" --max-tokens "$MAX_NEW" --temp 0 --ctx "$ctx" 2>/dev/null \
         | awk -F'[][]' '/^ids/{print $2}' | tr -d ' ')
 

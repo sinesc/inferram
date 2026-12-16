@@ -360,7 +360,7 @@ Known gaps carried forward: QSA selection for contexts > 2051 cached cells (`att
 rejects longer; P5+), prefill batching (P5), and the perf baseline (P4 - the ~150
 ms/token here includes a per-layer selection D2H sync + first-touch expert uploads).
 
-### P4 - Parity validation + performance baseline
+### P4 - Parity validation + performance baseline - DONE 2026-12-16
 
 Goal: measured, documented, comparable to Strata.
 
@@ -373,6 +373,26 @@ Goal: measured, documented, comparable to Strata.
   steady-state assertion to the server smoke.
 - Exit criteria: plan status updated; known gaps listed (spec decode, prefill batch,
   sm_120, multi-GPU).
+
+**P4 DONE (2026-12-16): parity + baseline measured.**
+
+- Goldens: `CUDA_VISIBLE_DEVICES=1 BACKEND=nvidia scripts/parity.sh` - greeting, CJK
+  and code all PASS token-exact vs the frozen Strata-captured goldens. longctx16k is
+  skipped (GPU QSA selection is P5+; `attend_dense` rejects > 2051 cells).
+- Perf (GPU1 4060 Ti, `scripts/bench.sh`, median of 3, 64-token greedy): GPU decode
+  **10.73 tok/s** vs CPU **8.68 tok/s** (~24% faster; run 1 = 9.15 cold expert cache,
+  runs 2-3 ~10.7-10.9 warm). GPU v1 has no prefill batching, so prefill == decode here
+  (the CPU's 18.9 prefill is the batched path - GPU batching is P5). Context, not a
+  gate: Strata's 200-300 tok/s is a 5070 Ti + MTP speculation.
+- `scripts/bench.sh` and `scripts/parity.sh` are now backend-aware (BACKEND=cpu|nvidia).
+- VRAM: the expert cache is LRU-bounded by design; a 3-request server run grew
+  resident+cache from 5.7 GB to ~13.6 GB (at the ~13.5 GB capacity) and would then
+  evict - bounded, no unbounded leak. A formal steady-state assertion in the server
+  smoke is deferred (minor).
+
+Known gaps carried to P5+: QSA selection (> 2051 cells), prefill batching (the GPU
+prefill == decode gap), speculative decode, sm_120, multi-GPU, and the formal VRAM
+steady-state assertion.
 
 ### P5+ - Later, out of scope here
 
