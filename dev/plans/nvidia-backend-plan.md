@@ -210,6 +210,30 @@ rows -> launch failure).
 Remaining after batch 2: attention/QSA -> GDN -> MoE -> HC -> PLE -> head,
 then wire the decode forward (P3).
 
+**Batch 3 DONE (2026-12-16): dense decode attention.** Three kernels:
+`qk_prep` (per-head q/k rms-norm + NEOX rope, one block per head, shared-
+memory exchange + iterative-theta rope matching the CPU's f32 sequence),
+`kv_append` (f16 cache write via `cvt_f16x2_f32`), and `attend_dense`
+(warp-per-cell score dots over staged q, block softmax, per-dim v
+accumulation, output gate - one block per q head, GQA via h/group).
+
+Scope decision: this covers the selection-covers-everything case
+(n_cells <= 2051, where QSA == dense attention exactly). QSA block-cache
+scoring + top-k selection for longer contexts is a later batch; the
+launcher rejects n_cells > 2051 with a clear error, so the GPU forward
+will support short contexts first (the 3 short goldens) and reject
+longctx16k until selection lands. The indexer (raw key store, block
+cache, q norm/rope) is skipped entirely in this regime - it only feeds
+selection.
+
+Verified on GPU1: kv_append BIT-EXACT vs dequant::fp32_to_fp16 (512
+rows - confirms cvt_f16x2_f32 packing + RNE match), qk_prep 2.8e-6,
+attend_dense 6.2e-6 max rel err vs a host reference mirroring
+attn_position/attn_attend_cells.
+
+Remaining after batch 3: QSA selection (blocks past 2051) -> GDN -> MoE
+-> HC -> PLE -> embedding/output head, then wire the decode forward (P3).
+
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 

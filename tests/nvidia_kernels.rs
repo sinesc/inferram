@@ -397,3 +397,197 @@ fn quantized_gemvs_match_cpu() {
 
     eprintln!("PASS quantized_gemvs_match_cpu");
 }
+
+#[test]
+fn attention_dense_matches_cpu() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::cpu::kernels::{rms_norm_gamma, rope_text, rope_theta_scale, sigmoid};
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+    use inferram::dequant::{fp16_to_fp32, fp32_to_fp16};
+
+    // model attention geometry
+    const HD: usize = 256;
+    const NH: usize = 16;
+    const NKV: usize = 2;
+    const GROUP: usize = NH / NKV;
+    const N_ROT: usize = 64;
+    const CAP: usize = 64;
+    const N_HIST: usize = 37; // pre-filled cache cells
+    const POS: usize = N_HIST; // the token being appended
+    const N_CELLS: usize = POS + 1;
+    const EPS: f32 = 1e-5;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let rand = |n: usize, seed: u32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    };
+
+    let qg = rand(NH * 2 * HD, 101); // [q | gate] interleaved per head
+    let kk = rand(NKV * HD, 202);
+    let vv = rand(NKV * HD, 303);
+    let q_norm = rand(HD, 404);
+    let k_norm = rand(HD, 505);
+    // pre-filled KV cache: random f16 values
+    let mut kv_k: Vec<u16> = (0..CAP * NKV * HD)
+        .map(|i| fp32_to_fp16(rand(1, 600 + (i % 7) as u32)[0] * ((i % 13) as f32 * 0.1 - 0.6)))
+        .collect();
+    let mut kv_v: Vec<u16> = (0..CAP * NKV * HD)
+        .map(|i| fp32_to_fp16(rand(1, 700 + (i % 11) as u32)[0] * ((i % 9) as f32 * 0.1 - 0.4)))
+        .collect();
+
+    // ---- GPU path
+    let mut qg_dev = DeviceBuffer::from_host(&gpu.stream, &qg).expect("h2d qg");
+    let kk_dev = DeviceBuffer::from_host(&gpu.stream, &kk).expect("h2d kk");
+    let vv_dev = DeviceBuffer::from_host(&gpu.stream, &vv).expect("h2d vv");
+    let qn_dev = DeviceBuffer::from_host(&gpu.stream, &q_norm).expect("h2d qn");
+    let kn_dev = DeviceBuffer::from_host(&gpu.stream, &k_norm).expect("h2d kn");
+    let mut kn_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, NKV * HD).expect("alloc kn");
+    let mut kvk_dev = DeviceBuffer::from_host(&gpu.stream, &kv_k).expect("h2d kvk");
+    let mut kvv_dev = DeviceBuffer::from_host(&gpu.stream, &kv_v).expect("h2d kvv");
+    let mut out_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * HD).expect("alloc out");
+
+    let ts = rope_theta_scale(1e7, N_ROT);
+    kernels
+        .qk_prep(
+            &gpu,
+            &mut qg_dev,
+            &kk_dev,
+            &mut kn_out,
+            &qn_dev,
+            &kn_dev,
+            POS as u32,
+            ts,
+            EPS,
+            N_ROT as u32,
+            NH as u32,
+            NKV as u32,
+        )
+        .expect("qk_prep");
+    kernels
+        .kv_append(
+            &gpu,
+            &kn_out,
+            &vv_dev,
+            &mut kvk_dev,
+            &mut kvv_dev,
+            POS as u32,
+            NKV as u32,
+            HD as u32,
+        )
+        .expect("kv_append");
+    kernels
+        .attend_dense(
+            &gpu,
+            &qg_dev,
+            &kvk_dev,
+            &kvv_dev,
+            &mut out_dev,
+            N_CELLS as u32,
+            NH as u32,
+            NKV as u32,
+            GROUP as u32,
+        )
+        .expect("attend_dense");
+
+    let qg_gpu = qg_dev.to_host_vec(&gpu.stream).expect("d2h qg");
+    let kvk_gpu = kvk_dev.to_host_vec(&gpu.stream).expect("d2h kvk");
+    let kvv_gpu = kvv_dev.to_host_vec(&gpu.stream).expect("d2h kvv");
+    let out_gpu = out_dev.to_host_vec(&gpu.stream).expect("d2h out");
+
+    // ---- CPU reference (mirrors attn_position + attn_attend_cells)
+    // q: per-head norm + rope in place
+    let mut q_cpu = qg.clone();
+    let mut qt = vec![0.0f32; HD];
+    let mut qh = vec![0.0f32; HD];
+    for h in 0..NH {
+        qt.copy_from_slice(&q_cpu[h * 2 * HD..h * 2 * HD + HD]);
+        rms_norm_gamma(&qt, &q_norm, EPS, &mut qh);
+        rope_text(&mut qh, POS, ts, N_ROT);
+        q_cpu[h * 2 * HD..h * 2 * HD + HD].copy_from_slice(&qh);
+    }
+    // k: norm + rope, append f16
+    let mut kn_cpu = vec![0.0f32; NKV * HD];
+    for h in 0..NKV {
+        rms_norm_gamma(
+            &kk[h * HD..(h + 1) * HD],
+            &k_norm,
+            EPS,
+            &mut kn_cpu[h * HD..(h + 1) * HD],
+        );
+        rope_text(&mut kn_cpu[h * HD..(h + 1) * HD], POS, ts, N_ROT);
+    }
+    let base = POS * NKV * HD;
+    for h in 0..NKV {
+        for i in 0..HD {
+            kv_k[base + h * HD + i] = fp32_to_fp16(kn_cpu[h * HD + i]);
+            kv_v[base + h * HD + i] = fp32_to_fp16(vv[h * HD + i]);
+        }
+    }
+    // attend over cells 0..N_CELLS
+    let kq_scale = 1.0 / (HD as f32).sqrt();
+    let mut out_cpu = vec![0.0f32; NH * HD];
+    let mut scores = vec![0.0f32; N_CELLS];
+    for h in 0..NH {
+        let kvh = h / GROUP;
+        #[allow(clippy::needless_range_loop)] // c indexes both scores and the KV cache
+        for c in 0..N_CELLS {
+            let cb = c * NKV * HD + kvh * HD;
+            let mut dot = 0.0f32;
+            for i in 0..HD {
+                dot += q_cpu[h * 2 * HD + i] * fp16_to_fp32(kv_k[cb + i]);
+            }
+            scores[c] = dot * kq_scale;
+        }
+        inferram::backend::cpu::kernels::softmax(&mut scores);
+        for i in 0..HD {
+            let mut acc = 0.0f32;
+            #[allow(clippy::needless_range_loop)] // c indexes both scores and the KV cache
+            for c in 0..N_CELLS {
+                let cb = c * NKV * HD + kvh * HD;
+                acc += scores[c] * fp16_to_fp32(kv_v[cb + i]);
+            }
+            let gate = q_cpu[h * 2 * HD + HD + i];
+            out_cpu[h * HD + i] = acc * sigmoid(gate);
+        }
+    }
+
+    // ---- compare
+    // KV append must be bit-exact (both RNE f16)
+    let kv_mismatch = (0..NKV * HD)
+        .filter(|&i| kv_k[base + i] != kvk_gpu[base + i] || kv_v[base + i] != kvv_gpu[base + i])
+        .count();
+    assert_eq!(kv_mismatch, 0, "kv_append not bit-exact vs fp32_to_fp16");
+    eprintln!(
+        "kv_append: bit-exact vs fp32_to_fp16 ({nkvs} rows checked)",
+        nkvs = NKV * HD
+    );
+
+    // qg after qk_prep: f32 pipeline, small tolerance (libdevice cos/sin/exp)
+    let mut qg_dev_max = 0.0f32;
+    for i in 0..qg.len() {
+        let denom = q_cpu[i].abs().max(1e-3);
+        qg_dev_max = qg_dev_max.max((qg_gpu[i] - q_cpu[i]).abs() / denom);
+    }
+    eprintln!("qk_prep qg max rel err: {qg_dev_max:.3e}");
+    assert!(qg_dev_max < 1e-5, "qk_prep diverges: {qg_dev_max}");
+
+    let mut out_max = 0.0f32;
+    for i in 0..out_cpu.len() {
+        let denom = out_cpu[i].abs().max(1e-3);
+        out_max = out_max.max((out_gpu[i] - out_cpu[i]).abs() / denom);
+    }
+    eprintln!("attend_dense max rel err: {out_max:.3e}");
+    assert!(out_max < 1e-4, "attend_dense diverges: {out_max}");
+
+    eprintln!("PASS attention_dense_matches_cpu");
+}

@@ -39,6 +39,9 @@ pub struct NvKernels {
     rms_norm: Function,
     gdn_l2_norm: Function,
     rope: Function,
+    qk_prep: Function,
+    kv_append: Function,
+    attend_dense: Function,
 }
 
 impl NvKernels {
@@ -65,6 +68,9 @@ impl NvKernels {
             rms_norm: resolve("rms_norm")?,
             gdn_l2_norm: resolve("gdn_l2_norm")?,
             rope: resolve("rope")?,
+            qk_prep: resolve("qk_prep")?,
+            kv_append: resolve("kv_append")?,
+            attend_dense: resolve("attend_dense")?,
             module,
         })
     }
@@ -403,5 +409,179 @@ impl NvKernels {
             (&mut p_ts as *mut f32).cast(),
         ];
         self.launch(gpu, &self.rope, blocks, &mut params)
+    }
+
+    /// Per-head q/k prep for one decode token: rms-norm + rope the q half of
+    /// each interleaved `qg` head in place, norm+rope k heads into `kn`.
+    /// One block per q head; `head_dim` is fixed at 256 by the kernel.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn qk_prep(
+        &self,
+        gpu: &Gpu,
+        qg: &mut DeviceBuffer<f32>,
+        kk: &DeviceBuffer<f32>,
+        kn: &mut DeviceBuffer<f32>,
+        q_norm: &DeviceBuffer<f32>,
+        k_norm: &DeviceBuffer<f32>,
+        pos: u32,
+        theta_scale: f32,
+        eps: f32,
+        n_rot: u32,
+        n_head: u32,
+        n_kv: u32,
+    ) -> R<()> {
+        const HD: usize = 256;
+        if qg.len() < n_head as usize * 2 * HD
+            || kk.len() < n_kv as usize * HD
+            || kn.len() < n_kv as usize * HD
+            || q_norm.len() < HD
+            || k_norm.len() < HD
+        {
+            return Err(ModelError("qk_prep: bad shapes".into()));
+        }
+        let mut p_qg = qg.cu_deviceptr();
+        let mut p_qgl = qg.len();
+        let mut p_kk = kk.cu_deviceptr();
+        let mut p_kkl = kk.len();
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_knl = kn.len();
+        let mut p_qn = q_norm.cu_deviceptr();
+        let mut p_qnl = q_norm.len();
+        let mut p_knorm = k_norm.cu_deviceptr();
+        let mut p_knl2 = k_norm.len();
+        let mut p_pos = pos;
+        let mut p_ts = theta_scale;
+        let mut p_eps = eps;
+        let mut p_nr = n_rot;
+        let mut p_nh = n_head;
+        let mut p_nkv = n_kv;
+        let mut params: [*mut c_void; 16] = [
+            (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qgl as *mut usize).cast(),
+            (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kkl as *mut usize).cast(),
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_knl as *mut usize).cast(),
+            (&mut p_qn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qnl as *mut usize).cast(),
+            (&mut p_knorm as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_knl2 as *mut usize).cast(),
+            (&mut p_pos as *mut u32).cast(),
+            (&mut p_ts as *mut f32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_nr as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.qk_prep, n_head, &mut params)
+    }
+
+    /// Append one token's k/v to the f16 KV cache at `pos` (RNE, bit-exact
+    /// vs the CPU's fp32_to_fp16).
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn kv_append(
+        &self,
+        gpu: &Gpu,
+        kn: &DeviceBuffer<f32>,
+        vv: &DeviceBuffer<f32>,
+        kv_k: &mut DeviceBuffer<u16>,
+        kv_v: &mut DeviceBuffer<u16>,
+        pos: u32,
+        n_kv: u32,
+        head_dim: u32,
+    ) -> R<()> {
+        let need = (n_kv * head_dim) as usize;
+        if kn.len() < need
+            || vv.len() < need
+            || kv_k.len() <= pos as usize * need
+            || kv_v.len() <= pos as usize * need
+        {
+            return Err(ModelError("kv_append: bad shapes".into()));
+        }
+        let blocks = need.div_ceil(256) as u32;
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_knl = kn.len();
+        let mut p_vv = vv.cu_deviceptr();
+        let mut p_vvl = vv.len();
+        let mut p_kk = kv_k.cu_deviceptr();
+        let mut p_kkl = kv_k.len();
+        let mut p_vv2 = kv_v.cu_deviceptr();
+        let mut p_vv2l = kv_v.len();
+        let mut p_pos = pos;
+        let mut p_nkv = n_kv;
+        let mut p_hd = head_dim;
+        let mut params: [*mut c_void; 11] = [
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_knl as *mut usize).cast(),
+            (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vvl as *mut usize).cast(),
+            (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kkl as *mut usize).cast(),
+            (&mut p_vv2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vv2l as *mut usize).cast(),
+            (&mut p_pos as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+            (&mut p_hd as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.kv_append, blocks, &mut params)
+    }
+
+    /// Dense causal GQA attention over cells 0..n_cells (n_cells must be
+    /// <= 2051; QSA selection beyond that is not on GPU yet). One block per
+    /// q head; writes the gated [n_head * head_dim] row.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn attend_dense(
+        &self,
+        gpu: &Gpu,
+        qg: &DeviceBuffer<f32>,
+        kv_k: &DeviceBuffer<u16>,
+        kv_v: &DeviceBuffer<u16>,
+        out: &mut DeviceBuffer<f32>,
+        n_cells: u32,
+        n_head: u32,
+        n_kv: u32,
+        gqa_group: u32,
+    ) -> R<()> {
+        const HD: usize = 256;
+        const MAX_CELLS: u32 = 2051;
+        if n_cells > MAX_CELLS {
+            return Err(ModelError(format!(
+                "attend_dense: {n_cells} cells > {MAX_CELLS} (QSA selection not on GPU yet)"
+            )));
+        }
+        if qg.len() < n_head as usize * 2 * HD
+            || kv_k.len() < n_cells as usize * n_kv as usize * HD
+            || kv_v.len() < n_cells as usize * n_kv as usize * HD
+            || out.len() < n_head as usize * HD
+        {
+            return Err(ModelError("attend_dense: bad shapes".into()));
+        }
+        let mut p_qg = qg.cu_deviceptr();
+        let mut p_qgl = qg.len();
+        let mut p_kk = kv_k.cu_deviceptr();
+        let mut p_kkl = kv_k.len();
+        let mut p_vv = kv_v.cu_deviceptr();
+        let mut p_vvl = kv_v.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_nc = n_cells;
+        let mut p_nh = n_head;
+        let mut p_nkv = n_kv;
+        let mut p_grp = gqa_group;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qgl as *mut usize).cast(),
+            (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kkl as *mut usize).cast(),
+            (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vvl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nc as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+            (&mut p_grp as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_dense, n_head, &mut params)
     }
 }
