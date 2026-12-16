@@ -1,0 +1,12 @@
+[package]
+name = "nv-kernels"
+version = "0.1.0"
+edition = "2024"
+description = "cuda-oxide device kernels for the inferram nvidia backend (built separately, PTX artifact checked in)"
+
+# detached from the inferram workspace: this crate builds with the pinned
+# cuda-oxide toolchain (see rust-toolchain.toml), not the project toolchain
+[workspace]
+
+[dependencies]
+cuda-device = { path = "/workspaces/Projekte/cuda-rust/cuda-oxide/crates/cuda-device" }

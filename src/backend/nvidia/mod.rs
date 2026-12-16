@@ -20,10 +20,16 @@ use crate::backend::{Backend, LoadOpts, R};
 #[cfg(feature = "nvidia")]
 use crate::backend::{BackendKind, BackendSession};
 
+/// The CUDA runtime the backend is built on (re-exported for tests/tools).
+#[cfg(feature = "nvidia")]
+pub use cuda_core as cuda;
+
 pub mod expert_cache;
 
 #[cfg(feature = "nvidia")]
 pub mod device;
+#[cfg(feature = "nvidia")]
+pub mod kernels;
 #[cfg(feature = "nvidia")]
 pub mod session;
 #[cfg(feature = "nvidia")]

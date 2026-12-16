@@ -143,19 +143,40 @@ Original exit criteria: load within a configurable VRAM budget (met),
 steady-state RSS/VRAM recorded (VRAM yes; RSS unchanged by design - weights
 stay mmap), cache hit-rate instrumentation (CacheStats hits/misses/evictions).
 
-### P2 - Kernels + layers bottom-up
+### P2 - Kernels + layers bottom-up - IN PROGRESS
 
-Goal: every forward-pass primitive exists on device and matches the CPU backend.
+**Integration path DONE (vertical slice, 2026-12-16).** The cuda-oxide ->
+host path is proven end to end and is the template for every kernel that
+follows:
 
-Order (each step = kernel + unit test vs CPU on real tensors, tolerance policy from
-the constraints section): elementwise/norm/rope/silu -> quantized matvec + batched
-matmul (Q8_0, IQ4_XS, Q5_K, BF16, F32 - the actual dtype mix, not "Q4_K") ->
-attention (norm, QSA pool/score/select, attend; f16 KV) -> GDN recurrence (conv,
-delta rule; WY batching optional here) -> MoE (router/top-k/bucket/combine + shared
-expert) -> HC mixers -> PLE fetch + post-ops -> output head.
+- `nv-kernels/` - detached device crate (own `[workspace]`, pinned 1.99.1
+  toolchain, path deps into the cuda-rust checkout at
+  `/workspaces/Projekte/cuda-rust`). Kernels use plain slice signatures
+  and NO `#[launch_contract]`/`DisjointSlice`: the host launches through
+  the raw driver ABI, where each slice scalarizes to a (ptr, len) param
+  pair (verified against the PTX `.param` list). Bounds checked host-side.
+- `scripts/build-nv-kernels.sh [sm_89|sm_120a]` - rebuilds via cargo-oxide
+  and copies the PTX to `nv-kernels/artifact/qwen4_<arch>.ptx` (checked
+  in). The host embeds it with `include_bytes!`, so
+  `cargo build --features nvidia` needs neither cuda-oxide nor nvcc - only
+  a driver at runtime (PTX is JIT'd for the local arch).
+- `backend/nvidia/kernels.rs` - `NvKernels::load(&gpu)` (module load +
+  `load_function`) and typed launch helpers marshalling params via
+  `cuLaunchKernel` (`api::launch_kernel`).
+- Slice kernel: `q8_gemv` (warp-per-row Q8_0 dequant gemv, the naive
+  form). Differential test `tests/nvidia_kernels.rs` vs the CPU
+  `kernels::matvec_q(dtype=8, ...)` on synthetic data: max rel err
+  3.4e-5 (FP add-order only), gated by INFERRAM_NVIDIA_TEST=1.
 
-- Exit criteria: a full-layer differential test per layer family against the CPU
-  model on real weights (relative-error + argmax policy, WY-style thresholds).
+Next in P2 (each = kernel(s) + differential test vs the CPU path on real
+tensor data, in this order): elementwise/norm/rope/silu -> batched matmul
+(Q8_0, IQ4_XS, Q5_K, BF16, F32 - the real dtype mix) -> attention/QSA ->
+GDN -> MoE -> HC -> PLE -> output head. Production-quality kernel shapes
+(shared-memory x staging, coalescing, occupancy) come with the layer work;
+the slice kernel intentionally stays naive.
+
+Original goal (kept for reference): every forward-pass primitive exists on
+device and matches the CPU backend.
 
 ### P3 - Wire the forward pass behind the Backend trait
 

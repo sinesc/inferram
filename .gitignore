@@ -1,1 +1,6 @@
 /target
+# nv-kernels build intermediates (the artifact/ PTX is committed; these are not)
+nv-kernels/target/
+*.ll
+nv-kernels/nv_kernels.ptx
+.nv_kernels.oxide-pipeline.lock
