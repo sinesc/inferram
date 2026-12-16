@@ -65,8 +65,10 @@ fn main() -> ExitCode {
             eprintln!("  serve       OpenAI-compatible HTTP server + embedded web UI at /");
             eprintln!("              (/v1/models, /v1/chat/completions, /v1/completions, /health)");
             eprintln!();
-            eprintln!("  --backend selects the compute backend (default cpu; nvidia is a stub);");
-            eprintln!("  one backend per process - no live switching.");
+            eprintln!("  --backend selects the compute backend (default cpu). The nvidia");
+            eprintln!("  backend needs a build with --features nvidia; loading works,");
+            eprintln!("  forward is not implemented yet. One backend per process.");
+            eprintln!("  --vram-reserve-mib (nvidia only, default 512) leaves VRAM unallocated.");
             ExitCode::FAILURE
         }
     }
@@ -243,6 +245,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut prefill_batch: Option<usize> = None;
     let mut topk: usize = 10;
     let mut backend_kind = BackendKind::Cpu;
+    let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
 
     let mut i = 0;
     while i < args.len() {
@@ -274,6 +277,13 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                 Ok(k) => backend_kind = k,
                 Err(e) => {
                     eprintln!("ERROR: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--vram-reserve-mib" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => vram_reserve_mib = n,
+                None => {
+                    eprintln!("ERROR: --vram-reserve-mib expects an integer");
                     return ExitCode::FAILURE;
                 }
             },
@@ -312,6 +322,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
         backend_kind,
         Path::new(&weights),
         engram.as_deref().map(Path::new),
+        &inferram::backend::LoadOpts { vram_reserve_mib },
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -431,6 +442,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut prefill_batch: Option<usize> = None;
     let mut quiet = false;
     let mut backend_kind = BackendKind::Cpu;
+    let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
 
     let mut i = 0;
     while i < args.len() {
@@ -525,6 +537,13 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--vram-reserve-mib" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => vram_reserve_mib = n,
+                None => {
+                    eprintln!("ERROR: --vram-reserve-mib expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--quiet" => quiet = true,
             _ => {
                 eprintln!("generate: unknown argument {}", a);
@@ -565,6 +584,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         backend_kind,
         Path::new(&weights),
         engram.as_deref().map(Path::new),
+        &inferram::backend::LoadOpts { vram_reserve_mib },
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -800,6 +820,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut ctx: usize = 16384;
     let mut prefill_batch: Option<usize> = None;
     let mut backend_kind = BackendKind::Cpu;
+    let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
 
     let mut i = 0;
@@ -841,6 +862,13 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--vram-reserve-mib" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => vram_reserve_mib = n,
+                None => {
+                    eprintln!("ERROR: --vram-reserve-mib expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--model" => model_name = next(&mut i).unwrap_or_else(|| model_name.clone()),
             _ => {
                 eprintln!("serve: unknown argument {}", a);
@@ -862,6 +890,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         backend_kind,
         Path::new(&weights),
         engram.as_deref().map(Path::new),
+        &inferram::backend::LoadOpts { vram_reserve_mib },
     ) {
         Ok(m) => m,
         Err(e) => {

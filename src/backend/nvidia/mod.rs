@@ -1,84 +1,113 @@
-//! NVIDIA CUDA backend - STUB.
+//! NVIDIA CUDA backend.
 //!
-//! The real implementation will track NVIDIA/cuda-rust (crates `cuda-bindings`,
-//! `cuda-core`, `cuda-async`; verified usable on this machine - see
-//! `dev/plans/backend-gpu-plan.md`): upload the quantized weights to device
-//! memory and run the forward pass on GPU. Building those crates requires
-//! libclang at build time, so the dependency will be gated behind an
-//! optional `nvidia` cargo feature; the CPU build stays clean without it.
+//! Tracks NVIDIA/cuda-rust (host runtime crates `cuda-core`/`cuda-bindings`,
+//! device kernels via cuda-oxide; verified usable on this machine - see
+//! `dev/plans/nvidia-backend-plan.md` P0). Weight placement: non-expert
+//! tensors resident in VRAM, routed experts in a byte-budgeted LRU cache over
+//! the mmap, PLE table sparse on CPU (see `weights.rs`).
 //!
-//! For now `open` fails with a clear error and the `Backend` impl exists only
-//! to keep the intended shape compile-checked.
+//! Status: P1 - loading, residency, expert cache and device session
+//! allocation work; the forward pass itself is P2 (`forward` errors below).
+//! The whole CUDA side is behind the `nvidia` cargo feature so default builds
+//! stay bindgen/libclang-free; without the feature `open` fails with a clear
+//! error.
 
 use std::path::Path;
 
+#[cfg(feature = "nvidia")]
 use crate::arch::Arch;
-use crate::backend::{Backend, BackendKind, BackendSession, R};
+use crate::backend::{Backend, LoadOpts, R};
+#[cfg(feature = "nvidia")]
+use crate::backend::{BackendKind, BackendSession};
 
-pub struct NvidiaBackend;
+pub mod expert_cache;
 
-pub fn open(_trunk: &Path, _engram: Option<&Path>) -> R<Box<dyn Backend>> {
-    Err(crate::backend::cpu::model::ModelError(
-        "nvidia backend is a stub (not implemented yet); use --backend cpu".into(),
-    ))
+#[cfg(feature = "nvidia")]
+pub mod device;
+#[cfg(feature = "nvidia")]
+pub mod session;
+#[cfg(feature = "nvidia")]
+pub mod weights;
+
+#[cfg(feature = "nvidia")]
+pub struct NvidiaBackend {
+    weights: weights::NvWeights,
 }
 
+#[cfg(feature = "nvidia")]
+pub fn open(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<Box<dyn Backend>> {
+    let weights = weights::NvWeights::load(trunk, engram, opts.vram_reserve_mib)?;
+    Ok(Box::new(NvidiaBackend { weights }))
+}
+
+#[cfg(feature = "nvidia")]
 impl Backend for NvidiaBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Nvidia
     }
     fn arch(&self) -> &Arch {
-        unreachable!("stub backend never loads")
+        &self.weights.arch
     }
     fn prefill_batch(&self) -> usize {
         256
     }
-    fn set_prefill_batch(&mut self, _n: usize) {}
-    fn new_session(&self, _cap: usize) -> R<Box<dyn BackendSession>> {
-        Err(stub_err())
+    fn set_prefill_batch(&mut self, _n: usize) {
+        // batched prefill is a P5 concern; single-token chunks for now
+    }
+    fn new_session(&self, cap: usize) -> R<Box<dyn BackendSession>> {
+        let sess = session::NvSession::new(&self.weights.arch, cap, &self.weights.gpu)?;
+        self.weights
+            .shrink_cache_for_session(session::session_bytes(&self.weights.arch, cap));
+        Ok(Box::new(sess))
     }
     fn forward(&self, _sess: &mut dyn BackendSession, _tokens: &[u32]) -> R<Vec<f32>> {
-        Err(stub_err())
+        Err(crate::backend::cpu::model::ModelError(
+            "nvidia backend: forward pass not implemented yet (P2)".into(),
+        ))
     }
 }
 
-fn stub_err() -> crate::backend::cpu::model::ModelError {
-    crate::backend::cpu::model::ModelError("nvidia backend is a stub (not implemented yet)".into())
+/// Feature-off placeholder so `--backend nvidia` fails cleanly without the
+/// `nvidia` cargo feature.
+#[cfg(not(feature = "nvidia"))]
+pub struct NvidiaBackend;
+
+#[cfg(not(feature = "nvidia"))]
+pub fn open(_trunk: &Path, _engram: Option<&Path>, _opts: &LoadOpts) -> R<Box<dyn Backend>> {
+    Err(crate::backend::cpu::model::ModelError(
+        "nvidia backend is not compiled in; rebuild with --features nvidia".into(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BackendKind;
     use std::path::Path;
 
     #[test]
     fn backend_kind_parse_roundtrips() {
+        use crate::backend::BackendKind;
         assert_eq!(BackendKind::parse("cpu").unwrap(), BackendKind::Cpu);
         assert_eq!(BackendKind::parse("nvidia").unwrap(), BackendKind::Nvidia);
         assert!(BackendKind::parse("metal").is_err());
     }
 
     #[test]
-    fn nvidia_load_is_a_clean_stub_error() {
-        let e =
-            match crate::backend::load(BackendKind::Nvidia, Path::new("/nonexistent.gguf"), None) {
-                Ok(_) => panic!("nvidia backend load should fail"),
-                Err(e) => e,
-            };
-        assert!(e.0.contains("stub"), "unexpected error: {}", e.0);
-    }
-
-    #[test]
-    fn stub_backend_methods_error() {
-        struct DummySession;
-        impl BackendSession for DummySession {
-            fn reset(&mut self) {}
-        }
-        let b = NvidiaBackend;
-        assert_eq!(b.kind(), BackendKind::Nvidia);
-        assert!(b.new_session(16).is_err());
-        let mut s = DummySession;
-        assert!(b.forward(&mut s, &[1]).is_err());
+    fn nvidia_load_fails_cleanly() {
+        // no feature: "not compiled in"; feature on: loading proceeds and the
+        // missing GGUF fails. Either way it must be a clean error, not a panic.
+        let e = match crate::backend::load(
+            crate::backend::BackendKind::Nvidia,
+            Path::new("/nonexistent.gguf"),
+            None,
+            &LoadOpts::default(),
+        ) {
+            Ok(_) => panic!("nvidia backend load should fail"),
+            Err(e) => e,
+        };
+        #[cfg(not(feature = "nvidia"))]
+        assert!(e.0.contains("nvidia"), "unexpected error: {}", e.0);
+        #[cfg(feature = "nvidia")]
+        assert!(!e.0.is_empty());
     }
 }

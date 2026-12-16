@@ -1,0 +1,202 @@
+# NVIDIA (CUDA) backend implementation plan
+
+Phased plan for turning the `backend::nvidia` stub into a working CUDA backend for
+Qwen4-35B-A3B. Coarse on purpose: each phase names its exit criteria and its risks;
+kernel-level design comes when a phase starts.
+
+Prereqs already in place (commit 911b932): `Backend`/`BackendSession` traits +
+`load()` factory, `--backend nvidia` wiring, stub module. See
+`dev/plans/backend-gpu-plan.md` for the split and the initial cuda-rust smoke test.
+
+## Hard constraints (measured / verified facts)
+
+- **The model does not fit in VRAM.** Trunk 23.7 GB + engram 21.7 GB vs 16 GB per GPU
+  (RTX 5070 Ti / RTX 4060 Ti). Full offload is impossible; a tiered design is required.
+  Strata proves the shape of one: non-expert weights resident, experts in a VRAM cache
+  with pinned-host tiers and prefetch (`engine/include/strata/core/expert_cache.hpp`,
+  `expert_source.hpp`; run flags `--expert-cache auto --vram-reserve-mib 512`), sparse
+  mmap for the engram table (only ~136-byte PLE rows are touched per token), partial
+  KV residency. It runs this model at ~200-300 tok/s decode with MTP speculation
+  (~62 tok/s observed without it on the 5070 Ti).
+- **Weight budget per token** (from CPU perf work): non-expert tensors ~2 GB total
+  (GDN proj 769 MB, full-attn 276 MB, HC 343 MB, shared experts 128 MB, output head
+  515 MB) - trivially VRAM-resident. Routed experts: 8-of-256 per token, ~560 MB of
+  quantized bytes touched per forward; routing is concentrated (~90 distinct experts
+  per 256-token chunk-layer), so a VRAM expert cache has good hit potential.
+- **Numerics are not required to be bit-exact on GPU.** FP reduction order changes;
+  the project already has a near-tie-flip acceptance policy (simd::dot / WY GDN
+  precedent): goldens must match token-for-token OR divergences must be provably
+  numeric ties (top-1/top-2 margin analysis). Golden re-run budget: ~5 min short,
+  ~20 min long (longctx16k), ~5 min user cap per test - long runs need heads-up.
+- **Dev GPU is GPU1 = RTX 4060 Ti, sm_89 (Ada), 16 GB.** GPU0 (5070 Ti, sm_120
+  Blackwell) is typically occupied. Driver 595.x, CUDA 13.2 toolkit present, no
+  conflicts. Target sm_89 first; sm_120 later is a compile-target question, not a
+  design one.
+
+## Dependencies
+
+- `cuda-core` + `cuda-bindings` (NVIDIA/cuda-rust, v0.5.x, MSRV 1.89) as an **optional
+  cargo feature `nvidia`** - CPU builds stay bindgen/libclang-free (libclang is
+  required by cuda-bindings itself and is already installed here). `cuda-async` only
+  if we need its lazy-op layer.
+- Kernel programming route - **DECIDED: cuda-oxide** (official SIMT model, Rust -> PTX),
+  verified working on this machine on 2026-12-16 (see P0 below). The nvcc + cubin route
+  stays as an escape hatch only if a specific kernel turns out to be blocked; note the
+  LTOIR interop ("Full") even allows Rust kernels to call CUDA C++ device functions if
+  we ever need to pull in Strata/CCCL code.
+- cutile-rs (Tile model) - poor fit: quantized dequant gemv, GDN recurrence and
+  QSA selection are not dense tile math. Not recommended.
+- No other new crates expected (no async runtime change; server stays as is).
+
+## What Strata is good for (reference, not a dependency)
+
+- **Per-layer GPU semantics**: `engine/src/q4lite/q4_gemv.cu` (quantized matvec),
+  `q4_moe.cu` (router/expert batch), `q4_attn.cu` + `q4_dflash2_bw.cu` (QSA attention),
+  `q4_gdn*.cu` (GDN), `q4_hc.cu` (hyper-connections), `q4_mtp.cu` (MTP/spec). These
+  encode the exact numeric conventions the CPU port already mirrors from
+  `third_party/llama.cpp` - the GPU port should agree with them the way the CPU port
+  does.
+- **Memory architecture**: `expert_cache.hpp` / `expert_source.hpp` - tiered expert
+  storage, VRAM slot accounting, pinned host blobs, foresight prefetch. Copy the
+  *design*, not the code (deep C++ template coupling makes direct reuse unrealistic).
+- **Methodology**: the frozen-golden parity approach and the margin-analysis recipe
+  for tie diagnosis are already ours; reuse them for GPU acceptance.
+
+## Phases
+
+### P0 - Toolchain spike + kernel-route decision gate - DONE 2026-12-16
+
+Result: **cuda-oxide verified usable; route decided.** Evidence (spike project at
+`/tmp/oxide_gemv_spike`, ephemeral - P1 recreates it properly in-repo):
+
+- Q8_0 dequant gemv (warp-per-row, f16 scale via `convert::cvt_f32_f16x2_lo`, i8
+  payload, `warp::reduce_sum_f32` butterfly): correct vs host reference (max rel
+  err 3.2e-5, pure FP add-order) at 138.9 GFLOP/s / 73.8 GB/s on the 4060 Ti - and
+  the kernel is naive (no shared memory, no vectorization); the card has ~435 GB/s.
+- `SharedArray` + `sync_threads` + two-phase warp/block reduction: correct.
+- Compiles for **sm_89 and sm_120a** (PTX `.target` verified; `cargo-oxide clean`
+  needed when switching arch - stale device artifacts otherwise).
+
+Setup recipe (reproducible on this machine):
+- `rustup toolchain install 1.99.1 --component rust-src,rustc-dev,llvm-tools`
+  (one-time; the project's `rust-toolchain.toml` must pin 1.99.1 to match).
+- `cargo +1.99.1 install --path <cuda-rust checkout>/cuda-oxide/crates/cargo-oxide`
+  (~20 s from source; or `cargo +1.99.1 install --git ... cargo-oxide`).
+- Build: `PATH=/usr/local/cuda-13.2/bin:$PATH CUDA_TOOLKIT_PATH=/usr/local/cuda-13.2
+  cargo-oxide build --arch sm_89 -- --release`. First build compiles the rustc
+  codegen backend (minutes); incremental device builds ~10 s.
+- Run with `CUDA_VISIBLE_DEVICES=1` to stay off the busy GPU0.
+
+Feature-matrix findings (cuda-oxide-book appendix `supported-features.md`, reviewed
+in full): everything the engine needs is **Full** - static/dynamic shared memory,
+warp shuffle/vote/reduce, block reduce/scan, atomics (all scopes), mbarrier, TMA,
+wmma/tcgen05 MMA, inline PTX (`ptx_asm!`), libdevice math, cooperative launch,
+`gpu_printf!`/`gpu_assert!`. Known gaps that touch us: no device `std`/`Vec`/`String`
+(expected; slices + `SharedArray`), no dyn dispatch (generics only), loop unroll
+`#[unroll]` misses `a..=b`/`step_by`, `redux.sync` f32 is sm_100+ (use shuffle or
+`block_reduce` on sm_89 - both Full), `tf32` wgmma rejected (#1076, irrelevant:
+bf16/f16 suffice), Rust `asm!` not implemented (use `ptx_asm!`).
+
+API gotchas found while spike-building (hit these in P1/P2):
+- `#[launch_contract]` `requires` grammar: single comparison, no division - pass
+  derived sizes (e.g. block counts) as scalar params.
+- `DisjointSlice::get_mut` takes a `ThreadIndex`, not a usize; arbitrary-index
+  writes need `unsafe get_unchecked_mut` (or Lean-proved contracts).
+- `#[verify(...)]` proofs need Lean 4 (`elan`/`lake`) - NOT installed, not needed:
+  kernels compile and run fine without proofs (bounds checks stay, minor cost).
+- `static mut SharedArray` must be indexed inside `unsafe` blocks; `&mut PART`
+  is denied by edition 2024.
+- Device math goes through libdevice (`__nv_*`): a few ULP off glibc - fine under
+  our near-tie policy, but never for bit-exact host comparisons.
+
+Original goal (kept for reference): one real kernel, end to end, on GPU1,
+validated against the CPU path - met by the gemv above.
+
+### P1 - Weight management + memory strategy - DONE 2026-12-16
+
+Landed: `nvidia` cargo feature (optional `cuda-core` dep; CPU builds stay
+bindgen-free), `backend/layout.rs` (shared tensor validation extracted from
+the CPU model - both backends run the same list), `nvidia/weights.rs`
+(resident upload + expert geometry + LRU cache), `nvidia/expert_cache.rs`
+(pure host-side LRU + stats, unit-tested), `nvidia/session.rs` (device
+KV/GDN/indexer/PLE buffers + memset reset), `nvidia/device.rs` (context,
+compute + copy streams, VRAM budget), `--vram-reserve-mib` CLI flag,
+`tests/nvidia_load.rs` (gated by INFERRAM_NVIDIA_TEST=1).
+
+Measured on the RTX 4060 Ti (GPU1), real artifacts:
+- total VRAM 15927 MiB, budget 15415 MiB (512 reserve)
+- resident (all non-expert tensors) 1922 MiB, uploaded in 0.9 s (~2.1 GB/s)
+- expert cache cap 13493 MiB (~7,500 of 12,800 blobs resident possible)
+- expert blob 1,835,008 B (gate 557,056 + up 557,056 + down 720,896) -
+  matches the UD-Q4_K_M geometry exactly
+- session(16384) 483 MiB; cache shrinks on session allocation
+- H2D is async on the copy stream + event-ordered against the compute
+  stream (from_host_async_unchecked; the mmap outlives the copy)
+
+Deviations from the plan text: `LoadOpts { vram_reserve_mib }` was added to
+the factory signature (CPU ignores it); validation lives in a new shared
+`backend/layout.rs` rather than "reusing validate_and_prepare" (the CPU
+method keeps its f32w/conv-prep half). Goldens re-run: all 3 short cases
+byte-identical after the extraction.
+
+Original exit criteria: load within a configurable VRAM budget (met),
+steady-state RSS/VRAM recorded (VRAM yes; RSS unchanged by design - weights
+stay mmap), cache hit-rate instrumentation (CacheStats hits/misses/evictions).
+
+### P2 - Kernels + layers bottom-up
+
+Goal: every forward-pass primitive exists on device and matches the CPU backend.
+
+Order (each step = kernel + unit test vs CPU on real tensors, tolerance policy from
+the constraints section): elementwise/norm/rope/silu -> quantized matvec + batched
+matmul (Q8_0, IQ4_XS, Q5_K, BF16, F32 - the actual dtype mix, not "Q4_K") ->
+attention (norm, QSA pool/score/select, attend; f16 KV) -> GDN recurrence (conv,
+delta rule; WY batching optional here) -> MoE (router/top-k/bucket/combine + shared
+expert) -> HC mixers -> PLE fetch + post-ops -> output head.
+
+- Exit criteria: a full-layer differential test per layer family against the CPU
+  model on real weights (relative-error + argmax policy, WY-style thresholds).
+
+### P3 - Wire the forward pass behind the Backend trait
+
+Goal: `--backend nvidia generate` produces correct text end to end.
+
+- `NvidiaBackend`/`NvidiaSession` implement the existing trait (no trait changes
+  expected); decode path first (1-token chunks); prefill as repeated single-token or
+  simple chunking - batching is P5.
+- Sampler/server/template/tokenizer stay untouched (that was the point of the split).
+- Exit criteria: greeting/CJK/code prompts produce sane greedy text; server serves
+  `/v1/chat/completions` with streaming; `reset()` semantics verified (the
+  session-reuse bug class from c887b25 must not reappear).
+
+### P4 - Parity validation + performance baseline
+
+Goal: measured, documented, comparable to Strata.
+
+- Golden runs (short set; long set with heads-up): token-exact or tie-justified.
+- tok/s decode + prefill on GPU1 (4060 Ti) recorded against the CPU numbers
+  (~8.5 decode / ~18.9 prefill tok/s). Reference ceiling: Strata on the 5070 Ti runs
+  ~200-300 tok/s with MTP (~62 tok/s without) - different card and no speculation in
+  this backend, so this is context, not a pass/fail gate.
+- Leak/park checks: pool parking + per-request RSS behavior carry over; add VRAM
+  steady-state assertion to the server smoke.
+- Exit criteria: plan status updated; known gaps listed (spec decode, prefill batch,
+  sm_120, multi-GPU).
+
+### P5+ - Later, out of scope here
+
+Batched prefill on device, speculative decoding (Strata `--spec 2`), int8 KV,
+foresight expert prefetch, Blackwell (sm_120) targets, multi-GPU expert tiers.
+
+## Resolved questions
+
+1. Kernel route: **cuda-oxide**, verified by the P0 spike (above); nvcc only as a
+   last-resort escape hatch.
+2. Golden acceptance on GPU: near-tie policy confirmed by user - token-exact OR
+   divergence proven a numeric tie via top-1/top-2 margin analysis.
+3. Expert cache v1: plain LRU + async H2D without Strata-style foresight prefetch,
+   confirmed by user.
+
+## Open questions
+
+(none)

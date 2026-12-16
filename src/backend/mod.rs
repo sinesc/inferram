@@ -9,6 +9,7 @@ use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 
 pub mod cpu;
+pub mod layout;
 pub mod nvidia;
 
 pub type R<T> = Result<T, ModelError>;
@@ -55,11 +56,38 @@ pub trait Backend: Send + Sync {
     fn forward(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<f32>>;
 }
 
+/// Load-time options. Backends ignore what does not apply to them.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadOpts {
+    /// MiB of VRAM to leave unallocated (nvidia only).
+    pub vram_reserve_mib: usize,
+}
+
+impl Default for LoadOpts {
+    fn default() -> Self {
+        // matches Strata's default --vram-reserve-mib 512
+        LoadOpts {
+            vram_reserve_mib: 512,
+        }
+    }
+}
+
 /// Factory: construct and load the weights for `kind`.
-pub fn load(kind: BackendKind, trunk: &Path, engram: Option<&Path>) -> R<Box<dyn Backend>> {
+#[cfg_attr(not(feature = "nvidia"), allow(unused_variables))]
+pub fn load(
+    kind: BackendKind,
+    trunk: &Path,
+    engram: Option<&Path>,
+    opts: &LoadOpts,
+) -> R<Box<dyn Backend>> {
     match kind {
         BackendKind::Cpu => Ok(Box::new(cpu::model::Model::open(trunk, engram)?)),
-        BackendKind::Nvidia => nvidia::open(trunk, engram),
+        #[cfg(feature = "nvidia")]
+        BackendKind::Nvidia => nvidia::open(trunk, engram, opts),
+        #[cfg(not(feature = "nvidia"))]
+        BackendKind::Nvidia => err(
+            "nvidia backend is not compiled in; rebuild with --features nvidia (or use --backend cpu)",
+        ),
     }
 }
 

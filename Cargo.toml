@@ -7,7 +7,13 @@ description = "Qwen4-35B-A3B (qwen4exp) inference engine - CPU prototype"
 [dependencies]
 memmap2 = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
+# NVIDIA backend host runtime (NVIDIA/cuda-rust). Optional so the default
+# build stays free of bindgen/libclang; building with this feature requires
+# libclang (apt libclang-dev). Device kernels use cuda-oxide separately.
+cuda-core = { version = "0.5", optional = true }
+
+[features]
+nvidia = ["dep:cuda-core"]
 
 [profile.release]
 codegen-units = 1
-

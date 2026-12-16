@@ -71,8 +71,12 @@ inferram generate --weights T [--engram E] [--backend cpu|nvidia] (--prompt P | 
 inferram serve --weights T [--engram E] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--model NAME]
 ```
 
-`--backend` selects the compute backend (default `cpu`; `nvidia` is a stub that exits with a
-clear error). One backend per process - there is no live backend switching.
+`--backend` selects the compute backend (default `cpu`). The `nvidia` backend needs a
+build with `--features nvidia` (pulls in NVIDIA's `cuda-core` runtime; requires libclang
+to build): weight loading, VRAM residency, the LRU expert cache and device session
+allocation work; the forward pass is not implemented yet. `--vram-reserve-mib`
+(default 512) leaves VRAM unallocated. One backend per process - there is no live
+backend switching.
 
 `generate` prints `ids:` (the sampled stream, stop token excluded), `reasoning:` when the model
 emitted a think block, `text:` (the answer) and a `finished: stop|length` line on stderr.
@@ -142,10 +146,14 @@ Synthetic kernel probes (no model files needed): `cargo test --release --test qs
 - `src/pool.rs` - spin-wait thread pool (physical-core default, memoised sizing)
 - `src/backend/mod.rs` - the `Backend`/`BackendSession` trait + `load()` factory; one backend
   per process, selected via `--backend`
+- `src/backend/layout.rs` - shared tensor-presence/shape validation (both backends run it)
 - `src/backend/cpu/` - the CPU backend: `model.rs` (weights/session/forward incl. QSA
   selection, `qsa_score_and_select`), `kernels.rs` (f32 primitives), `simd.rs` (runtime-dispatched
   AVX2 kernels), `gdn_wy.rs` (WY-form chunked GDN)
-- `src/backend/nvidia/` - CUDA backend stub (tracks NVIDIA/cuda-rust; `open` errors until implemented)
+- `src/backend/nvidia/` - CUDA backend (cargo feature `nvidia`): `weights.rs` (resident
+  VRAM upload + byte-budgeted LRU expert cache over the mmap), `expert_cache.rs` (pure LRU
+  bookkeeping + stats), `session.rs` (device KV/GDN/indexer/PLE state), `device.rs`
+  (context + compute/copy streams, VRAM budget). Forward pass: not implemented yet.
 - `src/arch.rs` - model config from GGUF metadata
 - `src/tokenizer.rs`, `src/template.rs`, `src/unicode_tables.rs` - BPE tokenizer + chat template
   (`StreamEncoder` for prefix-stable streaming text, `AnswerStream` for the reasoning split)

@@ -1,0 +1,144 @@
+//! Device-side decode state for the nvidia backend: KV cache (f16), GDN
+//! state + conv history, QSA indexer caches, PLE conv history. Mirrors the
+//! CPU `Session` layout exactly; all buffers live in VRAM and are zeroed.
+
+use std::sync::Arc;
+
+use cuda_core::{DeviceBuffer, Stream};
+
+use crate::arch::Arch;
+use crate::backend::cpu::model::ModelError;
+use crate::backend::nvidia::device::Gpu;
+use crate::backend::BackendSession;
+use crate::backend::R;
+/// Total VRAM bytes a session of `cap` positions needs (for budget
+/// accounting before allocation).
+pub fn session_bytes(arch: &Arch, cap: usize) -> usize {
+    let mut bytes = 0usize;
+    let kv_elems = cap * arch.n_head_kv * arch.head_dim;
+    for il in 0..arch.n_layer {
+        if arch.recurrent[il] {
+            bytes += arch.ssm_state_elems * 4; // f32 state
+            bytes += (arch.ssm_conv_kernel - 1) * arch.ssm_conv_channels * 4;
+        } else {
+            bytes += 2 * kv_elems * 2; // K + V, f16
+            if let Some(&r) = arch.compress_ratios.get(il).filter(|&&r| r > 0) {
+                bytes += cap * arch.indexer_dim * 4; // raw keys
+                bytes += (cap / r) * arch.indexer_dim * 4; // pooled blocks
+            }
+        }
+    }
+    if !arch.ple_layers.is_empty() {
+        bytes += (arch.ple_conv_kernel - 1) * arch.ple_ngram * arch.hc_dim * 4;
+    }
+    bytes
+}
+
+pub struct NvSession {
+    pub cap: usize,
+    pub pos: usize,
+    /// parallel to the CPU session: one (K, V) per full-attention layer
+    pub kv: Vec<(DeviceBuffer<u16>, DeviceBuffer<u16>)>,
+    /// per-QSA-layer raw keys + pooled blocks
+    pub indexer: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
+    /// per-GDN-layer (state, conv history)
+    pub ssm: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
+    pub ple_hist: DeviceBuffer<f32>,
+    stream: Arc<Stream>,
+}
+
+impl NvSession {
+    pub fn new(arch: &Arch, cap: usize, gpu: &Gpu) -> R<Self> {
+        if cap == 0 {
+            return Err(ModelError("context cap must be > 0".into()));
+        }
+        if arch.context_length > 0 && cap > arch.context_length {
+            return Err(ModelError(format!(
+                "context cap {} exceeds the model's context_length {}",
+                cap, arch.context_length
+            )));
+        }
+        let kv_elems = cap * arch.n_head_kv * arch.head_dim;
+        let mut kv = Vec::new();
+        let mut indexer = Vec::new();
+        let mut ssm = Vec::new();
+        for il in 0..arch.n_layer {
+            if arch.recurrent[il] {
+                ssm.push((
+                    DeviceBuffer::zeroed(&gpu.stream, arch.ssm_state_elems)
+                        .map_err(|e| ModelError(format!("ssm state alloc: {e:?}")))?,
+                    DeviceBuffer::zeroed(
+                        &gpu.stream,
+                        (arch.ssm_conv_kernel - 1) * arch.ssm_conv_channels,
+                    )
+                    .map_err(|e| ModelError(format!("ssm conv alloc: {e:?}")))?,
+                ));
+            } else {
+                kv.push((
+                    DeviceBuffer::zeroed(&gpu.stream, kv_elems)
+                        .map_err(|e| ModelError(format!("kv k alloc: {e:?}")))?,
+                    DeviceBuffer::zeroed(&gpu.stream, kv_elems)
+                        .map_err(|e| ModelError(format!("kv v alloc: {e:?}")))?,
+                ));
+                if let Some(&r) = arch.compress_ratios.get(il).filter(|&&r| r > 0) {
+                    indexer.push((
+                        DeviceBuffer::zeroed(&gpu.stream, cap * arch.indexer_dim)
+                            .map_err(|e| ModelError(format!("indexer keys alloc: {e:?}")))?,
+                        DeviceBuffer::zeroed(&gpu.stream, (cap / r) * arch.indexer_dim)
+                            .map_err(|e| ModelError(format!("indexer blocks alloc: {e:?}")))?,
+                    ));
+                }
+            }
+        }
+        let ple_hist = if arch.ple_layers.is_empty() {
+            DeviceBuffer::<f32>::zeroed(&gpu.stream, 0)
+                .map_err(|e| ModelError(format!("ple hist alloc: {e:?}")))?
+        } else {
+            DeviceBuffer::zeroed(
+                &gpu.stream,
+                (arch.ple_conv_kernel - 1) * arch.ple_ngram * arch.hc_dim,
+            )
+            .map_err(|e| ModelError(format!("ple hist alloc: {e:?}")))?
+        };
+        Ok(NvSession {
+            cap,
+            pos: 0,
+            kv,
+            indexer,
+            ssm,
+            ple_hist,
+            stream: Arc::clone(&gpu.stream),
+        })
+    }
+}
+
+impl BackendSession for NvSession {
+    fn reset(&mut self) {
+        // collect raw (ptr, bytes) first: memset works on bytes regardless of
+        // the element type, and this avoids borrowing self twice
+        let mut bufs: Vec<(cuda_core::sys::CUdeviceptr, usize)> = Vec::new();
+        for (k, v) in self.kv.iter() {
+            bufs.push((k.cu_deviceptr(), k.num_bytes()));
+            bufs.push((v.cu_deviceptr(), v.num_bytes()));
+        }
+        for (keys, blocks) in self.indexer.iter() {
+            bufs.push((keys.cu_deviceptr(), keys.num_bytes()));
+            bufs.push((blocks.cu_deviceptr(), blocks.num_bytes()));
+        }
+        for (state, conv) in self.ssm.iter() {
+            bufs.push((state.cu_deviceptr(), state.num_bytes()));
+            bufs.push((conv.cu_deviceptr(), conv.num_bytes()));
+        }
+        bufs.push((self.ple_hist.cu_deviceptr(), self.ple_hist.num_bytes()));
+        for (ptr, bytes) in bufs {
+            if bytes == 0 {
+                continue;
+            }
+            let r = unsafe { cuda_core::memset_d8_async(ptr, 0, bytes, &self.stream) };
+            if let Err(e) = r {
+                eprintln!("FATAL: session reset memset: {e:?}");
+            }
+        }
+        self.pos = 0;
+    }
+}
