@@ -189,6 +189,27 @@ block-wide reductions need two barriers (warp butterfly -> thread 0 folds
 Remaining after batch 1: batched matmuls (the perf-critical ones) ->
 attention/QSA -> GDN -> MoE -> HC -> PLE -> head.
 
+**Batch 2 DONE (2026-12-16): quantized matvecs (decode shape, b=1).**
+Four more kernels: `q5k_gemv`, `iq4xs_gemv`, `bf16_gemv`, `f32_gemv`
+(+ host launchers; Q8_0's `q8_gemv` from the slice covers dtype 8 - all
+five dtypes of the real mix now exist). Device-side dequant ports follow
+dequant.rs exactly (get_scale_min_k4, KVALUES_IQ4NL, super-block layout).
+
+Tolerance-policy finding (matters for every later differential test):
+CPU-vs-GPU comparison on cancellation-heavy random data is a WEAK metric -
+each side's f32 summation error deviates from truth by up to ~1e-4 in
+|y|-relative terms on its own (measured Q5_K: CPU 9.0e-5, GPU 2.8e-5 vs
+f64 oracle; their mutual delta 1.2e-4 looks like a bug but isn't). The
+test now judges both against an **f64 oracle** (shared `dequant_block` +
+f64 dot) with an **L1-normalized** deviation (sum|terms| denominator -
+f32 dot error scales with sum|terms|, not |y|): all four dtypes land at
+CPU/GPU <= 3e-7, bug-level divergence would be O(1e-2). Real bug caught
+this way: bf16/f32 gemv read `x[base+i]` instead of `x[i]` (OOB on late
+rows -> launch failure).
+
+Remaining after batch 2: attention/QSA -> GDN -> MoE -> HC -> PLE -> head,
+then wire the decode forward (P3).
+
 Original goal (kept for reference): every forward-pass primitive exists on
 device and matches the CPU backend.
 

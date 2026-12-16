@@ -60,6 +60,170 @@ pub fn q8_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32) {
 
 // ---- elementwise -------------------------------------------------------------
 
+/// IQ4_XS/IQ4_NL non-linear 4-bit codebook (mirrors dequant.rs).
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+#[device]
+fn read_u16_le(b: &[u8], off: usize) -> u16 {
+    (b[off] as u16) | ((b[off + 1] as u16) << 8)
+}
+
+/// f16 bit pattern -> f32 (hardware cvt; exact for all f16 values).
+#[device]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    cuda_device::convert::cvt_f32_f16x2_lo(bits as u32)
+}
+
+/// Q5_K/Q4_K super-block scale/min extraction (mirrors dequant.rs).
+#[device]
+fn get_scale_min_k4(j: usize, q: &[u8], base: usize) -> (u8, u8) {
+    if j < 4 {
+        (q[base + j] & 63, q[base + j + 4] & 63)
+    } else {
+        (
+            (q[base + j + 4] & 15) | ((q[base + j - 4] >> 6) << 4),
+            (q[base + j + 4] >> 4) | ((q[base + j] >> 6) << 4),
+        )
+    }
+}
+
+/// Q5_K dequant gemv: `out[r] = dot(dequant(w[r, :]), x)`, 256-element
+/// super-blocks of 176 bytes (d, dmin, scales[12], qh[32], qs[128]).
+/// One warp per row; lanes stride super-blocks. Naive first cut - fused
+/// dequant-dot, no shared-memory staging.
+#[kernel]
+pub fn q5k_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32) {
+    let gid = thread::index_1d().get();
+    let row = gid / 32;
+    let lane = gid % 32;
+    if row < out.len() {
+        let nb = nb as usize;
+        let mut acc = 0.0f32;
+        let mut b = lane;
+        while b < nb {
+            let off = row * nb * 176 + b * 176;
+            let d = f16_bits_to_f32(read_u16_le(w, off));
+            let dmin = f16_bits_to_f32(read_u16_le(w, off + 2));
+            let mut g = 0;
+            while g < 4 {
+                let (sc0, m0) = get_scale_min_k4(2 * g, w, off + 4);
+                let (sc1, m1) = get_scale_min_k4(2 * g + 1, w, off + 4);
+                let d0 = d * sc0 as f32;
+                let n0 = dmin * m0 as f32;
+                let d1 = d * sc1 as f32;
+                let n1 = dmin * m1 as f32;
+                let mut l = 0;
+                while l < 32 {
+                    let byte = w[off + 48 + 32 * g + l];
+                    let qh = w[off + 16 + l];
+                    let q0 = ((byte & 15) as i32) | ((((qh >> (2 * g)) & 1) as i32) << 4);
+                    let q1 = ((byte >> 4) as i32) | ((((qh >> (2 * g + 1)) & 1) as i32) << 4);
+                    let xb = b * 256 + 64 * g;
+                    acc += (d0 * q0 as f32 - n0) * x[xb + l];
+                    acc += (d1 * q1 as f32 - n1) * x[xb + 32 + l];
+                    l += 1;
+                }
+                g += 1;
+            }
+            b += 32;
+        }
+        let sum = warp::reduce_sum_f32(acc);
+        if lane == 0 {
+            out[row] = sum;
+        }
+    }
+}
+
+/// IQ4_XS dequant gemv: 256-element blocks of 136 bytes (d, scales_h u16,
+/// scales_l[4], qs[128]); `y = (d * (ls - 32)) * kvalue`. One warp per row.
+#[kernel]
+pub fn iq4xs_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32) {
+    let gid = thread::index_1d().get();
+    let row = gid / 32;
+    let lane = gid % 32;
+    if row < out.len() {
+        let nb = nb as usize;
+        let mut acc = 0.0f32;
+        let mut b = lane;
+        while b < nb {
+            let off = row * nb * 136 + b * 136;
+            let d = f16_bits_to_f32(read_u16_le(w, off));
+            let sh = read_u16_le(w, off + 2);
+            let mut ib = 0;
+            while ib < 8 {
+                let ls = (((w[off + 4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) as i32)
+                    | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+                let dl = d * ((ls - 32) as f32);
+                let xb = b * 256 + 32 * ib;
+                let mut j = 0;
+                while j < 16 {
+                    let q = w[off + 8 + 16 * ib + j];
+                    acc += dl * KVALUES_IQ4NL[(q & 15) as usize] as f32 * x[xb + j];
+                    acc += dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32 * x[xb + 16 + j];
+                    j += 1;
+                }
+                ib += 1;
+            }
+            b += 32;
+        }
+        let sum = warp::reduce_sum_f32(acc);
+        if lane == 0 {
+            out[row] = sum;
+        }
+    }
+}
+
+/// BF16 gemv: `out[r] = dot(w[r, :] as f32, x)`, w is raw bf16 bit pairs.
+/// One warp per row; lanes stride elements.
+#[kernel]
+pub fn bf16_gemv(w: &[u8], x: &[f32], out: &mut [f32], n_in: u32) {
+    let gid = thread::index_1d().get();
+    let row = gid / 32;
+    let lane = gid % 32;
+    if row < out.len() {
+        let n = n_in as usize;
+        let base = row * n;
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < n {
+            let bits = (w[base * 2 + 2 * i] as u16) | ((w[base * 2 + 2 * i + 1] as u16) << 8);
+            // bf16 -> f32 is exact: place the bits in the high half
+            acc += f32::from_bits((bits as u32) << 16) * x[i];
+            i += 32;
+        }
+        let sum = warp::reduce_sum_f32(acc);
+        if lane == 0 {
+            out[row] = sum;
+        }
+    }
+}
+
+/// F32 gemv: `out[r] = dot(w[r, :], x)`. One warp per row.
+#[kernel]
+pub fn f32_gemv(w: &[f32], x: &[f32], out: &mut [f32], n_in: u32) {
+    let gid = thread::index_1d().get();
+    let row = gid / 32;
+    let lane = gid % 32;
+    if row < out.len() {
+        let n = n_in as usize;
+        let base = row * n;
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < n {
+            acc += w[base + i] * x[i];
+            i += 32;
+        }
+        let sum = warp::reduce_sum_f32(acc);
+        if lane == 0 {
+            out[row] = sum;
+        }
+    }
+}
+
+// ---- elementwise (continued) -------------------------------------------------
+
 /// `out[i] = x[i] * sigmoid(x[i])`, sigmoid = 1/(1+exp(-x)) as on CPU.
 #[kernel]
 pub fn silu(x: &[f32], out: &mut [f32]) {

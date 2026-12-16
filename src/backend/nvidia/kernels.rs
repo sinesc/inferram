@@ -31,6 +31,10 @@ pub struct NvKernels {
     #[allow(dead_code)]
     module: Arc<Module>,
     q8_gemv: Function,
+    q5k_gemv: Function,
+    iq4xs_gemv: Function,
+    bf16_gemv: Function,
+    f32_gemv: Function,
     silu: Function,
     rms_norm: Function,
     gdn_l2_norm: Function,
@@ -53,6 +57,10 @@ impl NvKernels {
         };
         Ok(NvKernels {
             q8_gemv: resolve("q8_gemv")?,
+            q5k_gemv: resolve("q5k_gemv")?,
+            iq4xs_gemv: resolve("iq4xs_gemv")?,
+            bf16_gemv: resolve("bf16_gemv")?,
+            f32_gemv: resolve("f32_gemv")?,
             silu: resolve("silu")?,
             rms_norm: resolve("rms_norm")?,
             gdn_l2_norm: resolve("gdn_l2_norm")?,
@@ -125,6 +133,155 @@ impl NvKernels {
             (&mut p_nb as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q8_gemv, blocks, &mut params)
+    }
+
+    /// Q5_K dequant gemv (256-element super-blocks of 176 bytes).
+    /// Mirrors `cpu::kernels::matvec_q(dtype=13, ...)`.
+    pub fn q5k_gemv(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        self.block_gemv(gpu, &self.q5k_gemv, w, x, out, nb, "q5k_gemv", 176)
+    }
+
+    /// IQ4_XS dequant gemv (256-element blocks of 136 bytes).
+    /// Mirrors `cpu::kernels::matvec_q(dtype=23, ...)`.
+    pub fn iq4xs_gemv(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        self.block_gemv(gpu, &self.iq4xs_gemv, w, x, out, nb, "iq4xs_gemv", 136)
+    }
+
+    /// Shared body of the block-quantized gemv launchers: (w, x, out, nb)
+    /// marshalling with a per-dtype block byte size.
+    #[allow(clippy::too_many_arguments)]
+    fn block_gemv(
+        &self,
+        gpu: &Gpu,
+        f: &Function,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        what: &str,
+        block_bytes: usize,
+    ) -> R<()> {
+        let (w_len, x_len, out_len) = (w.len(), x.len(), out.len());
+        if w_len < out_len * nb as usize * block_bytes {
+            return Err(ModelError(format!(
+                "{what}: w has {w_len} bytes, need {}",
+                out_len * nb as usize * block_bytes
+            )));
+        }
+        if x_len < nb as usize * 256 {
+            return Err(ModelError(format!(
+                "{what}: x has {x_len} elems, need {}",
+                nb as usize * 256
+            )));
+        }
+        let blocks = (out_len * 32).div_ceil(256) as u32;
+        let mut p_w = w.cu_deviceptr();
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x_len;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out_len;
+        let mut p_nb = nb;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+        ];
+        self.launch(gpu, f, blocks, &mut params)
+    }
+
+    /// BF16 gemv (w = raw bf16 bit pairs). Mirrors
+    /// `cpu::kernels::matvec_q(dtype=30, ...)`.
+    pub fn bf16_gemv(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n_in: u32,
+    ) -> R<()> {
+        let (w_len, x_len, out_len) = (w.len(), x.len(), out.len());
+        if w_len < out_len * n_in as usize * 2 {
+            return Err(ModelError(format!(
+                "bf16_gemv: w has {w_len} bytes, need {}",
+                out_len * n_in as usize * 2
+            )));
+        }
+        if x_len < n_in as usize {
+            return Err(ModelError("bf16_gemv: x too short".into()));
+        }
+        let blocks = (out_len * 32).div_ceil(256) as u32;
+        let mut p_w = w.cu_deviceptr();
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x_len;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out_len;
+        let mut p_n = n_in;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.bf16_gemv, blocks, &mut params)
+    }
+
+    /// F32 gemv. Mirrors `cpu::kernels::matvec_q(dtype=0, ...)`.
+    pub fn f32_gemv(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<f32>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n_in: u32,
+    ) -> R<()> {
+        let (w_len, x_len, out_len) = (w.len(), x.len(), out.len());
+        if w_len < out_len * n_in as usize {
+            return Err(ModelError("f32_gemv: w too short".into()));
+        }
+        if x_len < n_in as usize {
+            return Err(ModelError("f32_gemv: x too short".into()));
+        }
+        let blocks = (out_len * 32).div_ceil(256) as u32;
+        let mut p_w = w.cu_deviceptr();
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x_len;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out_len;
+        let mut p_n = n_in;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.f32_gemv, blocks, &mut params)
     }
 
     /// Elementwise SiLU over the whole buffer (one thread per element).
