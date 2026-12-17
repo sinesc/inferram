@@ -16,7 +16,7 @@
 //! so the orchestrator can destructure `Forward` and borrow scratch mutably
 //! while the helpers borrow the rest immutably.
 
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaEvent, DeviceBuffer, PinnedHostBuffer};
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
@@ -72,6 +72,10 @@ struct Scratch {
     // MoE
     logits_r: DeviceBuffer<f32>,
     sel: DeviceBuffer<u32>,
+    /// pinned staging for the async per-layer selection D2H
+    sel_pinned: PinnedHostBuffer<u32>,
+    /// marks the selection D2H complete on the compute stream
+    sel_event: CudaEvent,
     weights_m: DeviceBuffer<f32>,
     act: DeviceBuffer<f32>,
     upv: DeviceBuffer<f32>,
@@ -137,6 +141,12 @@ impl<'a> Forward<'a> {
             logits_r: alloc_f(gpu, a.n_expert)?,
             sel: DeviceBuffer::<u32>::zeroed(&gpu.stream, a.n_expert_used)
                 .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
+            sel_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, a.n_expert_used)
+                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
+            sel_event: gpu
+                .ctx
+                .new_event()
+                .map_err(|e| ModelError(format!("sel event: {e:?}")))?,
             weights_m: alloc_f(gpu, a.n_expert_used)?,
             act: alloc_f(gpu, a.n_ff_exp)?,
             upv: alloc_f(gpu, a.n_ff_exp)?,
@@ -613,18 +623,73 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         a.n_expert_used as u32,
     )?;
 
-    // experts (the router selection lives on the device; a 32-byte D2H per
-    // layer is cheaper than restructuring - P5 can keep it on device)
-    let sel = s
-        .sel
-        .to_host_vec(&gpu.stream)
-        .map_err(|e| ModelError(format!("sel d2h: {e:?}")))?;
+    // Async D2H of the selection into pinned staging. The host still needs
+    // the ids (the LRU expert cache decides upload-vs-hit per expert), but
+    // the copy is event-gated instead of a full stream sync, and the
+    // shared-expert gemvs below - independent of `sel` - keep the GPU busy
+    // while the host waits.
+    unsafe {
+        cuda_core::memory::memcpy_dtoh_async(
+            s.sel_pinned.as_mut_ptr(),
+            s.sel.cu_deviceptr(),
+            a.n_expert_used * std::mem::size_of::<u32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("sel d2h: {e:?}")))?;
+    s.sel_event
+        .record(&gpu.stream)
+        .map_err(|e| ModelError(format!("sel event record: {e:?}")))?;
+
+    // shared expert gemvs: silu(gate)*up -> down, times sigmoid(dot(mixed,
+    // shgate)). These write only their own scratch buffers, so launching
+    // them ahead of the selection wait changes timing, not results.
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+        &s.mixed,
+        &mut s.g_sh,
+        (a.n_embd / 32) as u32,
+    )?;
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
+        &s.mixed,
+        &mut s.u_sh,
+        (a.n_embd / 32) as u32,
+    )?;
+    k.silu_mul(gpu, &mut s.g_sh, &s.u_sh)?;
+    k.q8_gemv(
+        gpu,
+        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
+        &s.g_sh,
+        &mut s.sh,
+        (a.n_ff_shexp / 32) as u32,
+    )?;
+    k.vec_dot(
+        gpu,
+        &s.mixed,
+        w.resident_f32(&format!("{b}ffn_gate_inp_shexp.weight"))?,
+        &mut s.shgate,
+        a.n_embd as u32,
+    )?;
+
+    // wait for the selection, then run the routed experts
+    s.sel_event
+        .synchronize()
+        .map_err(|e| ModelError(format!("sel event wait: {e:?}")))?;
+    // copy the ids out of the pinned buffer so the borrow ends before the
+    // expert loop mutates other scratch fields
+    let mut sel_ids = [0u32; 16];
+    assert!(a.n_expert_used <= sel_ids.len());
+    sel_ids[..a.n_expert_used].copy_from_slice(&s.sel_pinned.as_slice()[..a.n_expert_used]);
+
     // Unsloth Dynamic: expert formats vary per layer. All the formats below
     // are 256 elements/block, so the block counts are dtype-independent.
     let (gd, ud, dd) = w.expert_dtypes(il as u32)?;
     let gu_nb = (a.n_embd / 256) as u32;
     let dn_nb = (a.n_ff_exp / 256) as u32;
-    for (ei, &expert) in sel.iter().enumerate() {
+    for (ei, &expert) in sel_ids[..a.n_expert_used].iter().enumerate() {
         let blob = w.expert_blob(il as u32, expert)?;
         // dtype ids in this artifact family: 12 = Q4_K, 13 = Q5_K,
         // 14 = Q6_K, 23 = IQ4_XS
@@ -667,36 +732,8 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         a.n_embd as u32,
     )?;
 
-    // shared expert: silu(gate)*up -> down, times sigmoid(dot(mixed, shgate))
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
-        &s.mixed,
-        &mut s.g_sh,
-        (a.n_embd / 32) as u32,
-    )?;
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
-        &s.mixed,
-        &mut s.u_sh,
-        (a.n_embd / 32) as u32,
-    )?;
-    k.silu_mul(gpu, &mut s.g_sh, &s.u_sh)?;
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
-        &s.g_sh,
-        &mut s.sh,
-        (a.n_ff_shexp / 32) as u32,
-    )?;
-    k.vec_dot(
-        gpu,
-        &s.mixed,
-        w.resident_f32(&format!("{b}ffn_gate_inp_shexp.weight"))?,
-        &mut s.shgate,
-        a.n_embd as u32,
-    )?;
+    // shared_add stays after weighted_add: the block_out accumulation order
+    // is unchanged, so outputs stay bit-identical to the pre-reorder backend.
     k.shared_add(gpu, &mut s.block_out, &s.sh, &s.shgate)?;
     Ok(())
 }
