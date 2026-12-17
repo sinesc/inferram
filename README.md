@@ -22,8 +22,20 @@ weight slices). No f32 materialization, ever.
 ## Build
 
 ```sh
-scripts/build.sh          # or: cargo build --release
+scripts/build.sh                        # CPU-only (default features)
+cargo build --release --features nvidia  # CUDA backend compiled in
 ```
+
+`scripts/build.sh` forwards its arguments to cargo, so `scripts/build.sh
+--features nvidia` is the same as the `cargo` line above. Both variants write to
+`target/release/inferram`, so the **last build wins** - a plain
+`scripts/build.sh` after a feature build silently gives you a CPU-only binary
+again. The script prints which backends the produced binary has. Building with
+`--features nvidia` needs libclang (`apt install libclang-dev`) for the
+`cuda-core` host runtime; the device kernels are prebuilt PTX embedded from
+`nv-kernels/artifact/` (rebuild with `scripts/build-nv-kernels.sh <arch>`, see
+that script) so the feature build itself needs no nvcc - only a CUDA driver at
+runtime.
 
 ## Run the server
 
@@ -32,6 +44,9 @@ scripts/run.sh            # http://127.0.0.1:8080, weights above
 # overrides:
 HOST=0.0.0.0 PORT=9000 scripts/run.sh
 WEIGHTS=/path/to/trunk.gguf ENGRAM=/path/to/engram.gguf scripts/run.sh
+# GPU backend (needs the feature build above; pick a free GPU, the checked-in
+# PTX targets sm_89):
+CUDA_VISIBLE_DEVICES=1 scripts/run.sh --backend nvidia
 ```
 
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (SSE streaming + JSON),
