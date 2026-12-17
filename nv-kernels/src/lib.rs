@@ -879,54 +879,122 @@ pub fn softmax_1d(x: &mut [f32], n: u32) {
     }
 }
 
+/// True when candidate `(v, id)` wins over `(bv, bi)` under (value desc, id
+/// asc) order - the exact comparator of the serial selection sort it
+/// replaces. `id == u32::MAX` marks "no candidate" and never wins.
+#[device]
+fn beats(v: f32, id: u32, bv: f32, bi: u32) -> bool {
+    if id == u32::MAX {
+        return false;
+    }
+    if bi == u32::MAX {
+        return true;
+    }
+    v > bv || (v == bv && id < bi)
+}
+
 /// Router top-k + renormalisation: `sel` gets the k expert ids in descending
 /// logit order (ties -> lower id, as the CPU comparator), `weights` the
-/// renormalised probabilities clamped at 6.103515625e-5. One block; thread 0
-/// does the (tiny) selection serially for exact tie semantics. n <= 256.
+/// renormalised probabilities clamped at 6.103515625e-5. One block of 256
+/// threads, each holding one logit; k rounds of block-wide argmax under the
+/// (value desc, id asc) order (warp shuffle folds + an 8-way merge). The
+/// order is a strict total order over distinct ids, so the parallel argmax
+/// yields exactly the serial selection sort's sequence. Thread 0
+/// renormalises in selection order so the fp accumulation matches the
+/// serial reference. n <= 256.
 #[kernel]
 pub fn moe_router_topk(logits: &[f32], sel: &mut [u32], weights: &mut [f32], n: u32, k: u32) {
     let tid = thread::index_1d().get() % 256;
-    if tid == 0 {
-        let n = n as usize;
-        let k = k as usize;
-        // selection sort of the top k by (value desc, index asc)
-        let mut taken = [false; 256];
-        for s in 0..k {
-            let mut best = usize::MAX;
-            let mut best_v = f32::MIN;
-            let mut i = 0;
-            while i < n {
-                // SAFETY: i < n; taken is stack-local
-                if !unsafe { taken[i] } {
-                    let v = unsafe { logits[i] };
-                    if v > best_v || (v == best_v && i < best) {
-                        best_v = v;
-                        best = i;
-                    }
-                }
-                i += 1;
+    let lane = warp::lane_id();
+    // each thread holds one candidate; id u32::MAX means "no candidate"
+    let mut bv = f32::NEG_INFINITY;
+    let mut bi: u32 = u32::MAX;
+    if (tid as u32) < n {
+        // SAFETY: tid < n <= logits.len() (the host launcher checks shapes)
+        bv = unsafe { logits[tid] };
+        bi = tid as u32;
+    }
+
+    static mut WV: SharedArray<f32, 8> = SharedArray::UNINIT;
+    static mut WI: SharedArray<u32, 8> = SharedArray::UNINIT;
+    static mut WIN: SharedArray<u32, 1> = SharedArray::UNINIT;
+
+    let n_sel = k as usize;
+    let mut s = 0;
+    while s < n_sel {
+        // warp fold into COPIES (rv, ri): folding in place would overwrite
+        // each thread's own candidate with the warp max, destroying the
+        // candidates the next round's elimination check needs. The guard
+        // keeps out-of-range lanes on their own value regardless of shuffle
+        // semantics.
+        let mut rv = bv;
+        let mut ri = bi;
+        let mut delta = 16u32;
+        while delta >= 1 {
+            let ov = f32::from_bits(warp::shuffle_down_sync(u32::MAX, rv.to_bits(), delta));
+            let oi = warp::shuffle_down_sync(u32::MAX, ri, delta);
+            if lane + delta < 32 && beats(ov, oi, rv, ri) {
+                rv = ov;
+                ri = oi;
             }
-            // SAFETY: best < n; s < k <= sel/weights length
+            delta /= 2;
+        }
+        if lane == 0 {
+            // SAFETY: one writer per slot (lane 0 of each warp)
             unsafe {
-                taken[best] = true;
-                sel[s] = best as u32;
+                WV[tid / 32] = rv;
+                WI[tid / 32] = ri;
             }
         }
+        thread::sync_threads();
+        if tid == 0 {
+            let mut wv = f32::NEG_INFINITY;
+            let mut wi = u32::MAX;
+            let mut w = 0;
+            while w < 8 {
+                // SAFETY: the barrier above orders all writes; w < 8 is the array size
+                let cv = unsafe { WV[w] };
+                let ci = unsafe { WI[w] };
+                if beats(cv, ci, wv, wi) {
+                    wv = cv;
+                    wi = ci;
+                }
+                w += 1;
+            }
+            // SAFETY: single writer; s < k <= sel.len() (host checks shapes)
+            unsafe {
+                WIN[0] = wi;
+                sel[s] = wi;
+            }
+        }
+        thread::sync_threads();
+        // SAFETY: the barrier above orders the WIN write
+        let win = unsafe { WIN[0] };
+        if bi == win {
+            bi = u32::MAX; // eliminate this round's winner
+        }
+        thread::sync_threads();
+        s += 1;
+    }
+
+    // renormalise in selection order (fp accumulation order matches the
+    // serial reference)
+    if tid == 0 {
         let mut wsum = 0.0f32;
-        let mut s = 0;
-        while s < k {
-            // SAFETY: s < k <= sel length
-            wsum += unsafe { logits[unsafe { sel[s] } as usize] };
-            s += 1;
+        let mut q = 0;
+        while q < n_sel {
+            // SAFETY: q < k <= sel.len(); sel entries are valid ids < n
+            wsum += unsafe { logits[sel[q] as usize] };
+            q += 1;
         }
         let denom = if wsum > 6.103515625e-5 { wsum } else { 6.103515625e-5 };
-        s = 0;
-        while s < k {
-            // SAFETY: s < k <= sel/weights length
+        q = 0;
+        while q < n_sel {
+            // SAFETY: q < k <= weights.len()
             unsafe {
-                weights[s] = logits[sel[s] as usize] / denom;
+                weights[q] = logits[sel[q] as usize] / denom;
             }
-            s += 1;
+            q += 1;
         }
     }
 }
