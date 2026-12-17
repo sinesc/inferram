@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use cuda_core::DeviceBuffer;
+use cuda_core::{CudaEvent, DeviceBuffer};
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
@@ -41,6 +41,86 @@ fn blob_bytes(b: &ExpertBlob) -> usize {
 
 fn blob_bytes_arc(b: &Arc<ExpertBlob>) -> usize {
     blob_bytes(b)
+}
+
+/// Reusable VRAM buffers for expert uploads, bucketed by byte length.
+///
+/// Uploading a blob through `DeviceBuffer::from_host_async_*` allocates one
+/// buffer per tensor (~120 allocations/token with this cache's miss rate) and
+/// frees them again on eviction. Measured on a 1.81 MiB blob, taking the
+/// allocation out of the path costs 0.91 -> 0.65 ms per blob on a x2 PCIe
+/// link and 0.42 -> 0.12 ms on a x16 link, so the churn sits directly on the
+/// copy stream's critical path.
+///
+/// An evicted blob is not necessarily idle: the expert pointer table holds raw
+/// device pointers, so kernels queued on the compute stream can still read
+/// the bytes after the cache drops them. Each pooled buffer therefore carries
+/// an event recorded on the compute stream at recycle time, and the copy
+/// stream waits on it before the buffer is refilled.
+/// A recycled upload buffer plus the compute-stream event its reuse must
+/// wait for (`None` for a buffer that nothing has read yet).
+type PooledBuf = (DeviceBuffer<u8>, Option<Arc<CudaEvent>>);
+
+struct BlobPool {
+    free: HashMap<usize, Vec<PooledBuf>>,
+    held_bytes: usize,
+    reuses: u64,
+    allocs: u64,
+    drops: u64,
+}
+
+/// Pool counters for diagnostics: buffers reused from the pool, freshly
+/// allocated, and refused by a full pool (freed instead).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    pub reuses: u64,
+    pub allocs: u64,
+    pub drops: u64,
+    pub held_bytes: usize,
+}
+
+/// Per-length cap and total VRAM cap for recycled buffers, so pooling cannot
+/// silently grow the footprint (the expert cache's byte budget stays the
+/// accounting authority; this is a small bounded reserve on top of it).
+const POOL_PER_LEN: usize = 12;
+const POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+impl BlobPool {
+    fn new() -> Self {
+        BlobPool {
+            free: HashMap::new(),
+            held_bytes: 0,
+            reuses: 0,
+            allocs: 0,
+            drops: 0,
+        }
+    }
+
+    /// Reuse a buffer of exactly `len` bytes, if one is free.
+    fn take(&mut self, len: usize) -> Option<PooledBuf> {
+        let hit = self.free.get_mut(&len)?.pop()?;
+        self.held_bytes -= len;
+        self.reuses += 1;
+        Some(hit)
+    }
+
+    /// Return a buffer; `false` means the pool is full and the caller should
+    /// let it free.
+    fn give(&mut self, buf: DeviceBuffer<u8>, ev: Option<Arc<CudaEvent>>) -> bool {
+        let len = buf.len();
+        if len == 0 || self.held_bytes + len > POOL_MAX_BYTES {
+            self.drops += 1;
+            return false;
+        }
+        let v = self.free.entry(len).or_default();
+        if v.len() >= POOL_PER_LEN {
+            self.drops += 1;
+            return false;
+        }
+        v.push((buf, ev));
+        self.held_bytes += len;
+        true
+    }
 }
 
 /// Per-layer byte geometry of the stacked expert tensors: (slice base, bytes
@@ -82,6 +162,8 @@ pub struct NvWeights {
     /// per-layer expert slice geometry, parallel to arch layers
     expert_geom: Vec<Option<ExpertGeom>>,
     cache: Mutex<LruCache<(u32, u32), Arc<ExpertBlob>>>,
+    /// recycled expert upload buffers (see `BlobPool`)
+    pool: Mutex<BlobPool>,
 }
 
 impl NvWeights {
@@ -196,6 +278,7 @@ impl NvWeights {
             resident_bytes,
             expert_geom,
             cache,
+            pool: Mutex::new(BlobPool::new()),
         })
     }
 
@@ -216,12 +299,19 @@ impl NvWeights {
         }
         let blob = self.load_expert(layer, expert, geom)?;
         let blob = Arc::new(blob);
-        let mut cache = self.cache.lock().unwrap();
-        // another caller may have loaded it while our H2D was in flight
-        if let Some(existing) = cache.peek(&key) {
-            return Ok(existing.clone());
-        }
-        cache.insert(key, blob.clone());
+        let evicted = {
+            let mut cache = self.cache.lock().unwrap();
+            // another caller may have loaded it while our H2D was in flight
+            if let Some(existing) = cache.peek(&key) {
+                let existing = existing.clone();
+                drop(cache);
+                // our upload is redundant; the buffers go back to the pool
+                self.recycle(vec![blob])?;
+                return Ok(existing);
+            }
+            cache.insert(key, blob.clone())
+        };
+        self.recycle(evicted)?;
         Ok(blob)
     }
 
@@ -237,7 +327,9 @@ impl NvWeights {
 
     fn load_expert(&self, layer: u32, expert: u32, geom: &ExpertGeom) -> R<ExpertBlob> {
         let prefix = format!("blk.{layer}.");
-        let part = |tensor: &str, per: usize| -> R<DeviceBuffer<u8>> {
+        let per = [geom.gate.1, geom.up.1, geom.down.1];
+        let mut parts: [Option<DeviceBuffer<u8>>; 3] = [None, None, None];
+        for (i, (tensor, _)) in EXPERT_TENSORS.iter().enumerate() {
             let name = format!("{prefix}{tensor}");
             let t = self
                 .trunk
@@ -245,17 +337,16 @@ impl NvWeights {
                 .ok_or_else(|| ModelError(format!("missing {name}")))?;
             let data = self
                 .trunk
-                .tensor_data_range(t, (expert as usize * per) as u64, per as u64)
+                .tensor_data_range(t, (expert as usize * per[i]) as u64, per[i] as u64)
                 .map_err(|e| ModelError(e.to_string()))?;
+            let mut buf = self.take_buf(per[i])?;
             // async on the copy stream; the mmap slice outlives the copy
             unsafe {
-                DeviceBuffer::from_host_async_unchecked(&self.gpu.copy_stream, data)
-                    .map_err(|e| ModelError(format!("expert h2d {name}: {e:?}")))
+                buf.copy_from_host_async_unchecked(&self.gpu.copy_stream, data)
+                    .map_err(|e| ModelError(format!("expert h2d {name}: {e:?}")))?;
             }
-        };
-        let gate = part("ffn_gate_exps.weight", geom.gate.1)?;
-        let up = part("ffn_up_exps.weight", geom.up.1)?;
-        let down = part("ffn_down_exps.weight", geom.down.1)?;
+            parts[i] = Some(buf);
+        }
         // order the copies against the compute stream: the expert gemv
         // kernels launch on gpu.stream and read these buffers via raw
         // cuLaunchKernel, which bypasses cuda-core's lease tracking, so the
@@ -269,7 +360,63 @@ impl NvWeights {
             .stream
             .wait(&ev)
             .map_err(|e| ModelError(format!("stream wait: {e:?}")))?;
-        Ok(ExpertBlob { gate, up, down })
+        Ok(ExpertBlob {
+            gate: parts[0].take().expect("gate uploaded"),
+            up: parts[1].take().expect("up uploaded"),
+            down: parts[2].take().expect("down uploaded"),
+        })
+    }
+
+    /// A device buffer of `len` bytes for an expert upload: recycled from the
+    /// pool when one fits (refill ordered after any in-flight compute read),
+    /// otherwise allocated on the copy stream.
+    fn take_buf(&self, len: usize) -> R<DeviceBuffer<u8>> {
+        let reused = self.pool.lock().unwrap().take(len);
+        match reused {
+            Some((buf, ev)) => {
+                if let Some(ev) = ev {
+                    self.gpu
+                        .copy_stream
+                        .wait(&ev)
+                        .map_err(|e| ModelError(format!("pool reuse wait: {e:?}")))?;
+                }
+                Ok(buf)
+            }
+            None => {
+                self.pool.lock().unwrap().allocs += 1;
+                unsafe { DeviceBuffer::uninitialized_async(&self.gpu.copy_stream, len) }
+                    .map_err(|e| ModelError(format!("expert alloc ({len} B): {e:?}")))
+            }
+        }
+    }
+
+    /// Hand evicted blobs' buffers back to the pool. `Arc::try_unwrap` only
+    /// succeeds when the cache held the last host reference, so anything
+    /// still borrowed is left to free on its own.
+    fn recycle(&self, evicted: Vec<Arc<ExpertBlob>>) -> R<()> {
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        // One event covers the batch: recording it on the compute stream
+        // after every kernel this thread has queued captures exactly the
+        // work that could still be reading the evicted bytes.
+        let ev = Arc::new(
+            self.gpu
+                .stream
+                .record_event(None)
+                .map_err(|e| ModelError(format!("recycle event: {e:?}")))?,
+        );
+        let mut pool = self.pool.lock().unwrap();
+        for blob in evicted {
+            let Ok(blob) = Arc::try_unwrap(blob) else {
+                continue;
+            };
+            for buf in [blob.gate, blob.up, blob.down] {
+                // buffers the pool is full for simply drop and free
+                let _ = pool.give(buf, Some(ev.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Shrink the cache capacity (called when a session allocation eats into
@@ -279,7 +426,20 @@ impl NvWeights {
             .gpu
             .budget_bytes
             .saturating_sub(self.resident_bytes + session_bytes);
-        self.cache.lock().unwrap().set_capacity(cap);
+        let evicted = self.cache.lock().unwrap().set_capacity(cap);
+        if let Err(e) = self.recycle(evicted) {
+            eprintln!("nvidia: cache shrink recycle: {e}");
+        }
+    }
+
+    pub fn pool_stats(&self) -> PoolStats {
+        let p = self.pool.lock().unwrap();
+        PoolStats {
+            reuses: p.reuses,
+            allocs: p.allocs,
+            drops: p.drops,
+            held_bytes: p.held_bytes,
+        }
     }
 
     pub fn cache_stats(&self) -> CacheStats {

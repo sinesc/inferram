@@ -1057,9 +1057,7 @@ impl NvKernels {
         const NEXP: usize = 8;
         const ROWS: usize = 512;
         const NIN: usize = 2048;
-        if x.len() < NIN
-            || act.len() < NEXP * ROWS
-            || table.len() < (layer as usize + 1) * NEXP * 3
+        if x.len() < NIN || act.len() < NEXP * ROWS || table.len() < (layer as usize + 1) * NEXP * 3
         {
             return Err(ModelError("moe_gateup_silu_q4k: bad shapes".into()));
         }
@@ -1096,9 +1094,7 @@ impl NvKernels {
         const NEXP: usize = 8;
         const ROWS: usize = 512;
         const NIN: usize = 2048;
-        if x.len() < NIN
-            || act.len() < NEXP * ROWS
-            || table.len() < (layer as usize + 1) * NEXP * 3
+        if x.len() < NIN || act.len() < NEXP * ROWS || table.len() < (layer as usize + 1) * NEXP * 3
         {
             return Err(ModelError("moe_gateup_silu_iq4xs: bad shapes".into()));
         }
@@ -1135,9 +1131,7 @@ impl NvKernels {
         const NEXP: usize = 8;
         const ROWS: usize = 512;
         const NIN: usize = 2048;
-        if x.len() < NIN
-            || act.len() < NEXP * ROWS
-            || table.len() < (layer as usize + 1) * NEXP * 3
+        if x.len() < NIN || act.len() < NEXP * ROWS || table.len() < (layer as usize + 1) * NEXP * 3
         {
             return Err(ModelError("moe_gateup_silu_q5k: bad shapes".into()));
         }

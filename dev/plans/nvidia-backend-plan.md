@@ -399,6 +399,16 @@ steady-state assertion.
 Batched prefill on device, speculative decoding (Strata `--spec 2`), int8 KV,
 foresight expert prefetch, Blackwell (sm_120) targets, multi-GPU expert tiers.
 
+P5 optimization series (each phase has its own plan document with results):
+`moe-device-routing-plan.md` (P5a, async selection fetch + parallel router topk),
+`fused-expert-gemv-plan.md` (P5b, fused batched expert gemv),
+`q8-vectorize-plan.md` (P5c, dead end, reverted), and
+`expert-upload-pooling-plan.md` (P5e, upload-buffer pooling). P5d (CUDA graphs)
+was ruled out by profiling and never implemented; the expert *prefetch* idea in
+the list above was also measured and rejected - the steady state is GPU-busy,
+not stalled - so its follow-up on this card is reducing H2D bytes (cache
+capacity/admission), not overlapping them.
+
 ## Resolved questions
 
 1. Kernel route: **cuda-oxide**, verified by the P0 spike (above); nvcc only as a

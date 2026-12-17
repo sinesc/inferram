@@ -98,5 +98,33 @@ fn nvidia_load_and_cache() {
     // out-of-range expert is a clean error
     assert!(w.expert_blob(0, n_expert as u32).is_err());
 
+    // recycling: shrink the cache until it can only hold a handful of blobs,
+    // then stream experts through it so every load evicts. Upload buffers must
+    // come back off the free list instead of being allocated per upload -
+    // that allocator churn is what the pool exists to remove.
+    let tiny = w.gpu.budget_bytes - w.resident_bytes - (20 * 1024 * 1024);
+    w.shrink_cache_for_session(tiny);
+    for e in 0..48 {
+        let _ = w.expert_blob(1, e).expect("expert blob under pressure");
+    }
+    let ps = w.pool_stats();
+    let cs = w.cache_stats();
+    eprintln!(
+        "pool after {} evictions: {} reuses, {} allocs, {} refused, {:.0} MiB held",
+        cs.evictions,
+        ps.reuses,
+        ps.allocs,
+        ps.drops,
+        ps.held_bytes as f64 / mib
+    );
+    assert!(cs.evictions > 0, "expected evictions under the tiny cap");
+    assert!(ps.reuses > 0, "evicted buffers were never recycled");
+    assert!(
+        ps.allocs < 48 * 3,
+        "pool absorbed no allocations ({} of {})",
+        ps.allocs,
+        48 * 3
+    );
+
     eprintln!("PASS nvidia_load_and_cache");
 }
