@@ -24,37 +24,88 @@ use cuda_device::{SharedArray, device, kernel, thread, warp};
 
 /// Q8_0 dequant gemv: `out[r] = dot(dequant(w[r, :]), x)`.
 ///
-/// One warp per output row; lanes stride the 32-element quant blocks
-/// (34 bytes each: f16 scale + 32 i8), accumulate partial dots, and
-/// butterfly-reduce across the warp. The expert axis is outermost in the
-/// stacked expert tensors, so the same kernel serves whole-tensor
-/// projections and single-expert slices alike.
+/// One warp per output row; lanes take *element positions* inside the current
+/// 32-element quant block (34 bytes: f16 scale + 32 i8) and the block loop
+/// strides forward. That makes every weight load 32 consecutive bytes (one
+/// sector) and every activation load 128 consecutive bytes, whatever `nb` is:
+/// dequant is `q * d`, so a row is one flat sum and needs no per-block
+/// reduction. The earlier "one block per lane" form issued 32 single-byte loads
+/// at a 34-byte inter-lane stride (32 sectors each) and left 24 of 32 lanes
+/// idle for the HC tensors, where nb = 8.
+///
+/// The expert axis is outermost in the stacked expert tensors, so the same
+/// kernel serves whole-tensor projections and single-expert slices alike.
+///
+/// `seg` splits one row's block range across `seg` warps (1, 2, 4 or 8, always
+/// dividing the 8 warps of a block). Warp-per-element alone is optimal when
+/// there are enough rows to fill the device, but the HC `inject` projection is
+/// 4 rows x 8192 inputs: unsplit, each lane serially scans 256 sub-blocks and
+/// the whole call runs on a single SM. The host sets `seg` from that trade-off.
 #[kernel]
-pub fn q8_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32) {
+pub fn q8_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, seg: u32) {
     let gid = thread::index_1d().get();
-    let row = gid / 32;
+    let wid = (gid / 32) as usize;
     let lane = gid % 32;
+    let seg = seg.max(1).min(8) as usize;
+    // block-local warp index: slots of one row are contiguous within a block
+    let wb = wid % 8;
+    let row = wid / seg;
+    let part = wb % seg;
+    let nb = nb as usize;
+    let per = (nb + seg - 1) / seg;
+    let lo = part * per;
+    let hi = (lo + per).min(nb);
+    let valid = row < out.len();
     // row is uniform across the warp, so the collective stays convergent
-    if row < out.len() {
-        let nb = nb as usize;
-        let mut acc = 0.0f32;
-        let mut b = lane;
-        while b < nb {
-            let off = row * nb * 34 + b * 34;
-            let scale_bits = (w[off] as u32) | ((w[off + 1] as u32) << 8);
-            let d = cuda_device::convert::cvt_f32_f16x2_lo(scale_bits);
-            let mut j = 0;
-            while j < 32 {
-                let q = w[off + 2 + j] as i8 as f32;
-                acc += q * d * x[b * 32 + j];
-                j += 1;
-            }
-            b += 32;
+    let mut acc = 0.0f32;
+    if valid {
+        let base = row * nb * 34;
+        let mut b = lo;
+        // four blocks in flight to hide the byte-gather latency
+        while b + 4 <= hi {
+            let o = base + b * 34;
+            let d0 = f16_bits_to_f32(read_u16_le(w, o));
+            let d1 = f16_bits_to_f32(read_u16_le(w, o + 34));
+            let d2 = f16_bits_to_f32(read_u16_le(w, o + 68));
+            let d3 = f16_bits_to_f32(read_u16_le(w, o + 102));
+            let k = b * 32 + lane;
+            acc += (w[o + 2 + lane] as i8 as f32) * d0 * x[k];
+            acc += (w[o + 36 + lane] as i8 as f32) * d1 * x[k + 32];
+            acc += (w[o + 70 + lane] as i8 as f32) * d2 * x[k + 64];
+            acc += (w[o + 104 + lane] as i8 as f32) * d3 * x[k + 96];
+            b += 4;
         }
-        let sum = warp::reduce_sum_f32(acc);
-        if lane == 0 {
+        while b < hi {
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(read_u16_le(w, o));
+            acc += (w[o + 2 + lane] as i8 as f32) * d * x[b * 32 + lane];
+            b += 1;
+        }
+    }
+    let sum = warp::reduce_sum_f32(acc);
+    if seg == 1 {
+        if valid && lane == 0 {
             out[row] = sum;
         }
+        return;
+    }
+    // fold the seg partials of each row through shared memory
+    static mut SLOT: SharedArray<f32, 8> = SharedArray::UNINIT;
+    if lane == 0 {
+        // SAFETY: wb < 8 because the launcher fixes blockDim.x = 256
+        unsafe { SLOT[wb] = if valid { sum } else { 0.0 } };
+    }
+    thread::sync_threads();
+    if part == 0 && valid && lane == 0 {
+        let mut t = 0.0f32;
+        let mut i = 0;
+        while i < seg {
+            // SAFETY: the barrier orders all writes; wb + i < 8 within this row's
+            // contiguous slot run
+            t += unsafe { SLOT[wb + i] };
+            i += 1;
+        }
+        out[row] = t;
     }
 }
 
@@ -1120,51 +1171,154 @@ pub fn moe_router_topk(logits: &[f32], sel: &mut [u32], weights: &mut [f32], n: 
     }
 }
 
-/// Partial dot of one Q4_K super-block (256 elements, 144 bytes) against
-/// `x[sb * 256 ..]`. Exact port of the `q4k_gemv` inner body with the
-/// super-block index fixed to `sb`; the caller reduces the 8 super-block
-/// partials of a row.
+/// Dot product of one Q4_K row (`nsb` super-blocks of 256 elements, 144 bytes
+/// each) against `x[..]`, cooperatively across a warp.
+///
+/// Lane `p` takes element position `p` of every 32-element sub-block, so a warp
+/// load spans 32 consecutive weight bytes and 32 consecutive activations rather
+/// than 32 single-byte gathers at a 144-byte inter-lane stride. A row is one
+/// flat sum (the sub-block scale and min fold into each term), so the caller
+/// needs only a single butterfly reduce whatever `nsb` is.
 #[device]
-fn q4k_dot_sb(w: &[u8], off: usize, sb: usize, x: &[f32]) -> f32 {
-    let d = f16_bits_to_f32(read_u16_le(w, off));
-    let dmin = f16_bits_to_f32(read_u16_le(w, off + 2));
+fn q4k_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
     let mut acc = 0.0f32;
-    let mut g = 0;
-    while g < 4 {
-        let (sc0, m0) = get_scale_min_k4(2 * g, w, off + 4);
-        let (sc1, m1) = get_scale_min_k4(2 * g + 1, w, off + 4);
-        let d0 = d * sc0 as f32;
-        let n0 = dmin * m0 as f32;
-        let d1 = d * sc1 as f32;
-        let n1 = dmin * m1 as f32;
-        let mut l = 0;
-        while l < 32 {
-            let byte = w[off + 16 + 32 * g + l];
-            let xb = sb * 256 + 64 * g;
-            acc += (d0 * (byte & 15) as f32 - n0) * x[xb + l];
-            acc += (d1 * (byte >> 4) as f32 - n1) * x[xb + 32 + l];
-            l += 1;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 144;
+        let d = f16_bits_to_f32(read_u16_le(w, o));
+        let dmin = f16_bits_to_f32(read_u16_le(w, o + 2));
+        let mut t = 0;
+        while t < 8 {
+            let (sc, m) = get_scale_min_k4(t, w, o + 4);
+            // sub-block t pairs elements (64g + l) low and (64g + 32 + l) high
+            // in byte 32g + l, g = t / 2
+            let byte = w[o + 16 + 32 * (t / 2) + p];
+            let q = if (t & 1) == 0 {
+                (byte & 15) as f32
+            } else {
+                (byte >> 4) as f32
+            };
+            acc += (d * sc as f32 * q - dmin * m as f32) * x[sb * 256 + t * 32 + p];
+            t += 1;
         }
-        g += 1;
+        sb += 1;
+    }
+    acc
+}
+
+/// Row dot for Q5_K (256 elements, 176 bytes per super-block: the 5th bit of
+/// each nibble lives in a separate 32-byte bit array). Warp-cooperative like
+/// `q4k_row_dot`; `p` selects the element position and bit plane.
+#[device]
+fn q5k_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
+    let mut acc = 0.0f32;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 176;
+        let d = f16_bits_to_f32(read_u16_le(w, o));
+        let dmin = f16_bits_to_f32(read_u16_le(w, o + 2));
+        let qh = w[o + 16 + p];
+        let mut t = 0;
+        while t < 8 {
+            let (sc, m) = get_scale_min_k4(t, w, o + 4);
+            let byte = w[o + 48 + 32 * (t / 2) + p];
+            let lo = if (t & 1) == 0 {
+                (byte & 15) as i32
+            } else {
+                (byte >> 4) as i32
+            };
+            let hi = (((qh >> (2 * (t / 2) + (t & 1))) & 1) as i32) << 4;
+            acc += (d * sc as f32 * (lo | hi) as f32 - dmin * m as f32)
+                * x[sb * 256 + t * 32 + p];
+            t += 1;
+        }
+        sb += 1;
+    }
+    acc
+}
+
+/// Row dot for Q6_K (256 elements, 210 bytes per super-block: 128 low-nibble
+/// bytes, 32 bytes holding the top two bits of each 4-bit pair, 16 signed
+/// scales, one f16 d). Element `128n + 32m + p` comes from `ql` bytes `64n + p`
+/// (m even) or `64n + 32 + p` (m odd) and the `h` bit pair `128 + 32n + p`.
+#[device]
+fn q6k_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
+    let mut acc = 0.0f32;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 210;
+        let d = f16_bits_to_f32(read_u16_le(w, o + 208));
+        let mut t = 0;
+        while t < 8 {
+            let n = t / 4;
+            let m = t % 4;
+            let a = w[o + 64 * n + p];
+            let c = w[o + 64 * n + 32 + p];
+            let h = w[o + 128 + 32 * n + p];
+            let raw = if m == 0 {
+                (a & 15) | ((h & 3) << 4)
+            } else if m == 1 {
+                (c & 15) | (((h >> 2) & 3) << 4)
+            } else if m == 2 {
+                (a >> 4) | (((h >> 4) & 3) << 4)
+            } else {
+                (c >> 4) | (((h >> 6) & 3) << 4)
+            };
+            let q = (raw as i32) - 32;
+            let s = 8 * n + (p >> 4) + 2 * m;
+            acc += (d * w[o + 192 + s] as i8 as f32) * q as f32 * x[sb * 256 + t * 32 + p];
+            t += 1;
+        }
+        sb += 1;
+    }
+    acc
+}
+
+/// Row dot for IQ4_XS (256 elements, 136 bytes per super-block: f16 d, 16 sub
+/// block high bits, 8 six-bit scale offsets, 128 nibbles indexed into the
+/// codebook). Byte `16ib + (p & 15)` carries elements `32ib + p` (low nibble
+/// for p < 16) and `32ib + p` (high nibble for p >= 16).
+#[device]
+fn iq4xs_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
+    let mut acc = 0.0f32;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 136;
+        let d = f16_bits_to_f32(read_u16_le(w, o));
+        let sh = read_u16_le(w, o + 2);
+        let mut ib = 0;
+        while ib < 8 {
+            let ls = (((w[o + 4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) as i32)
+                | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+            let dl = d * ((ls - 32) as f32);
+            let q = w[o + 8 + 16 * ib + (p & 15)];
+            let n = if p < 16 {
+                (q & 15) as usize
+            } else {
+                (q >> 4) as usize
+            };
+            acc += dl * KVALUES_IQ4NL[n] as f32 * x[sb * 256 + 32 * ib + p];
+            ib += 1;
+        }
+        sb += 1;
     }
     acc
 }
 
 /// Fused gate+up+silu for all experts of one MoE layer (Q4_K variant).
-/// Model geometry is fixed for qwen4exp: n_embd = 2048 (8 Q4_K super-blocks
-/// per row), n_ff_exp = 512 output rows per expert, n_expert_used = 8.
+/// qwen4exp geometry: n_embd = 2048 (8 super-blocks per row), n_ff_exp = 512
+/// output rows per expert, n_expert_used = 8.
 /// `table[(layer * 8 + e) * 3 + {0,1}]` holds the gate/up base pointers for
 /// selection slot `e`; the kernels deref them (device-side indirection).
-/// Block = 256 threads = 32 rows x 8 super-blocks; grid = 8 * 512 / 32 = 128
-/// blocks. The host launcher fixes blockDim.x = 256, so blockIdx = gid / 256
-/// and threadIdx = gid % 256. Output `act[e * 512 + row] = silu(gate) * up`.
+/// Block = 256 threads = 8 rows, one warp per row; grid = 8 * 512 / 8 = 512.
+/// Output `act[e * 512 + row] = silu(gate) * up`.
 #[kernel]
 pub fn moe_gateup_silu_q4k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]) {
-    const SB: usize = 8; // super-blocks per row (n_embd / 256)
-    const ROWS: usize = 512; // n_ff_exp
-    const RPB: usize = 256 / SB; // rows per block = 32
-    const BPE: usize = ROWS / RPB; // blocks per expert = 16
-    const BLOB: usize = ROWS * SB * 144; // gate/up blob bytes
+    const SB: usize = 8;
+    const ROWS: usize = 512;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 144;
 
     let gid = thread::index_1d().get();
     let blk = (gid / 256) as usize;
@@ -1172,8 +1326,7 @@ pub fn moe_gateup_silu_q4k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
     let lane = warp::lane_id() as usize;
 
     let expert = blk / BPE;
-    let row = (blk % BPE) * RPB + tid / SB;
-    let sb = tid % SB;
+    let row = (blk % BPE) * RPB + tid / 32;
 
     let tbase = (layer as usize * 8 + expert) * 3;
     // SAFETY: the table holds valid device pointers to resident expert blobs;
@@ -1181,123 +1334,24 @@ pub fn moe_gateup_silu_q4k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
 
-    let off = row * SB * 144 + sb * 144;
-    let mut pg = q4k_dot_sb(w, off, sb, x);
-    let mut pu = q4k_dot_sb(u, off, sb, x);
+    let ro = row * SB * 144;
+    let pg = warp::reduce_sum_f32(q4k_row_dot(w, ro, x, lane, SB));
+    let pu = warp::reduce_sum_f32(q4k_row_dot(u, ro, x, lane, SB));
 
-    // reduce the 8 super-block partials within each row's 8-lane group
-    // (contiguous lanes sharing tid / SB); guarded adds keep groups apart
-    let mut delta = 4u32;
-    while delta >= 1 {
-        let og = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pg.to_bits(), delta));
-        let ou = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pu.to_bits(), delta));
-        if (lane % SB) + (delta as usize) < SB {
-            pg += og;
-            pu += ou;
-        }
-        delta /= 2;
-    }
-    if lane % SB == 0 {
+    if lane == 0 {
         let o = expert * ROWS + row;
         // silu(pg) * pu, matching silu_mul's exact expression
         act[o] = pg * (1.0 / (1.0 + (-pg).exp())) * pu;
     }
 }
 
-/// Partial dot of one Q5_K super-block (256 elements, 176 bytes) against
-/// `x[sb * 256 ..]`. Exact port of the `q5k_gemv` inner body.
-#[device]
-fn q5k_dot_sb(w: &[u8], off: usize, sb: usize, x: &[f32]) -> f32 {
-    let d = f16_bits_to_f32(read_u16_le(w, off));
-    let dmin = f16_bits_to_f32(read_u16_le(w, off + 2));
-    let mut acc = 0.0f32;
-    let mut g = 0;
-    while g < 4 {
-        let (sc0, m0) = get_scale_min_k4(2 * g, w, off + 4);
-        let (sc1, m1) = get_scale_min_k4(2 * g + 1, w, off + 4);
-        let d0 = d * sc0 as f32;
-        let n0 = dmin * m0 as f32;
-        let d1 = d * sc1 as f32;
-        let n1 = dmin * m1 as f32;
-        let mut l = 0;
-        while l < 32 {
-            let byte = w[off + 48 + 32 * g + l];
-            let qh = w[off + 16 + l];
-            let q0 = ((byte & 15) as i32) | ((((qh >> (2 * g)) & 1) as i32) << 4);
-            let q1 = ((byte >> 4) as i32) | ((((qh >> (2 * g + 1)) & 1) as i32) << 4);
-            let xb = sb * 256 + 64 * g;
-            acc += (d0 * q0 as f32 - n0) * x[xb + l];
-            acc += (d1 * q1 as f32 - n1) * x[xb + 32 + l];
-            l += 1;
-        }
-        g += 1;
-    }
-    acc
-}
-
-/// Partial dot of one Q6_K super-block (256 elements, 210 bytes) against
-/// `x[sb * 256 ..]`. Exact port of the `q6k_gemv` inner body.
-#[device]
-fn q6k_dot_sb(w: &[u8], off: usize, sb: usize, x: &[f32]) -> f32 {
-    let d = f16_bits_to_f32(read_u16_le(w, off + 208));
-    let xb0 = sb * 256;
-    let mut acc = 0.0f32;
-    let mut n = 0;
-    while n < 2 {
-        let mut l = 0;
-        while l < 32 {
-            let h = w[off + 128 + 32 * n + l];
-            let a = w[off + 64 * n + l];
-            let c = w[off + 64 * n + 32 + l];
-            let q0 = (((a & 15) | ((h & 3) << 4)) as i32) - 32;
-            let q1 = (((c & 15) | (((h >> 2) & 3) << 4)) as i32) - 32;
-            let q2 = (((a >> 4) | (((h >> 4) & 3) << 4)) as i32) - 32;
-            let q3 = (((c >> 4) | (((h >> 6) & 3) << 4)) as i32) - 32;
-            let s = 8 * n + (l >> 4);
-            let o = xb0 + 128 * n + l;
-            acc += (d * w[off + 192 + s] as i8 as f32) * q0 as f32 * x[o];
-            acc += (d * w[off + 192 + s + 2] as i8 as f32) * q1 as f32 * x[o + 32];
-            acc += (d * w[off + 192 + s + 4] as i8 as f32) * q2 as f32 * x[o + 64];
-            acc += (d * w[off + 192 + s + 6] as i8 as f32) * q3 as f32 * x[o + 96];
-            l += 1;
-        }
-        n += 1;
-    }
-    acc
-}
-
-/// Partial dot of one IQ4_XS super-block (256 elements, 136 bytes) against
-/// `x[sb * 256 ..]`. Exact port of the `iq4xs_gemv` inner body.
-#[device]
-fn iq4xs_dot_sb(w: &[u8], off: usize, sb: usize, x: &[f32]) -> f32 {
-    let d = f16_bits_to_f32(read_u16_le(w, off));
-    let sh = read_u16_le(w, off + 2);
-    let mut acc = 0.0f32;
-    let mut ib = 0;
-    while ib < 8 {
-        let ls = (((w[off + 4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) as i32)
-            | ((((sh >> (2 * ib)) & 3) as i32) << 4);
-        let dl = d * ((ls - 32) as f32);
-        let xb = sb * 256 + 32 * ib;
-        let mut j = 0;
-        while j < 16 {
-            let q = w[off + 8 + 16 * ib + j];
-            acc += dl * KVALUES_IQ4NL[(q & 15) as usize] as f32 * x[xb + j];
-            acc += dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32 * x[xb + 16 + j];
-            j += 1;
-        }
-        ib += 1;
-    }
-    acc
-}
-
-/// Fused gate+up+silu for all experts of one MoE layer (IQ4_XS variant).
-/// Geometry as in `moe_gateup_silu_q4k`; super-blocks are 136 bytes.
+/// Fused gate+up+silu, IQ4_XS variant (layers 0-7). Geometry as in
+/// `moe_gateup_silu_q4k`; super-blocks are 136 bytes.
 #[kernel]
 pub fn moe_gateup_silu_iq4xs(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]) {
     const SB: usize = 8;
     const ROWS: usize = 512;
-    const RPB: usize = 256 / SB;
+    const RPB: usize = 8;
     const BPE: usize = ROWS / RPB;
     const BLOB: usize = ROWS * SB * 136;
 
@@ -1307,41 +1361,30 @@ pub fn moe_gateup_silu_iq4xs(table: &[u64], layer: u32, x: &[f32], act: &mut [f3
     let lane = warp::lane_id() as usize;
 
     let expert = blk / BPE;
-    let row = (blk % BPE) * RPB + tid / SB;
-    let sb = tid % SB;
+    let row = (blk % BPE) * RPB + tid / 32;
 
     let tbase = (layer as usize * 8 + expert) * 3;
     // SAFETY: table holds valid device pointers; BLOB is the IQ4_XS gate/up size
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
 
-    let off = row * SB * 136 + sb * 136;
-    let mut pg = iq4xs_dot_sb(w, off, sb, x);
-    let mut pu = iq4xs_dot_sb(u, off, sb, x);
+    let ro = row * SB * 136;
+    let pg = warp::reduce_sum_f32(iq4xs_row_dot(w, ro, x, lane, SB));
+    let pu = warp::reduce_sum_f32(iq4xs_row_dot(u, ro, x, lane, SB));
 
-    let mut delta = 4u32;
-    while delta >= 1 {
-        let og = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pg.to_bits(), delta));
-        let ou = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pu.to_bits(), delta));
-        if (lane % SB) + (delta as usize) < SB {
-            pg += og;
-            pu += ou;
-        }
-        delta /= 2;
-    }
-    if lane % SB == 0 {
+    if lane == 0 {
         let o = expert * ROWS + row;
         act[o] = pg * (1.0 / (1.0 + (-pg).exp())) * pu;
     }
 }
 
-/// Fused gate+up+silu for all experts of one MoE layer (Q5_K variant).
-/// Geometry as in `moe_gateup_silu_q4k`; super-blocks are 176 bytes.
+/// Fused gate+up+silu, Q5_K variant (layers 32-39). Geometry as in
+/// `moe_gateup_silu_q4k`; super-blocks are 176 bytes.
 #[kernel]
 pub fn moe_gateup_silu_q5k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]) {
     const SB: usize = 8;
     const ROWS: usize = 512;
-    const RPB: usize = 256 / SB;
+    const RPB: usize = 8;
     const BPE: usize = ROWS / RPB;
     const BLOB: usize = ROWS * SB * 176;
 
@@ -1351,29 +1394,18 @@ pub fn moe_gateup_silu_q5k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
     let lane = warp::lane_id() as usize;
 
     let expert = blk / BPE;
-    let row = (blk % BPE) * RPB + tid / SB;
-    let sb = tid % SB;
+    let row = (blk % BPE) * RPB + tid / 32;
 
     let tbase = (layer as usize * 8 + expert) * 3;
     // SAFETY: table holds valid device pointers; BLOB is the Q5_K gate/up size
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
 
-    let off = row * SB * 176 + sb * 176;
-    let mut pg = q5k_dot_sb(w, off, sb, x);
-    let mut pu = q5k_dot_sb(u, off, sb, x);
+    let ro = row * SB * 176;
+    let pg = warp::reduce_sum_f32(q5k_row_dot(w, ro, x, lane, SB));
+    let pu = warp::reduce_sum_f32(q5k_row_dot(u, ro, x, lane, SB));
 
-    let mut delta = 4u32;
-    while delta >= 1 {
-        let og = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pg.to_bits(), delta));
-        let ou = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pu.to_bits(), delta));
-        if (lane % SB) + (delta as usize) < SB {
-            pg += og;
-            pu += ou;
-        }
-        delta /= 2;
-    }
-    if lane % SB == 0 {
+    if lane == 0 {
         let o = expert * ROWS + row;
         act[o] = pg * (1.0 / (1.0 + (-pg).exp())) * pu;
     }
@@ -1382,17 +1414,17 @@ pub fn moe_gateup_silu_q5k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
 /// Fused down-proj for all experts of one MoE layer (Q5_K variant), writing
 /// straight into the contribs slot. Geometry: input n_ff_exp = 512 (2
 /// super-blocks per row), output n_embd = 2048 rows per expert, 8 experts.
-/// Block = 256 threads = 128 rows x 2 super-blocks; grid = 8 * 2048 / 128 =
-/// 128 blocks. `act` holds all experts' activations ([8 * 512]); expert `e`
-/// reads `act[e * 512 ..]` and writes `contribs[e * 2048 + row]`.
+/// Block = 256 threads = 8 rows, one warp per row; grid = 8 * 2048 / 8 = 2048.
+/// `act` holds all experts' activations ([8 * 512]); expert `e` reads
+/// `act[e * 512 ..]` and writes `contribs[e * 2048 + row]`.
 #[kernel]
 pub fn moe_down_q5k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]) {
-    const SB: usize = 2; // super-blocks per row (n_ff_exp / 256)
-    const ROWS: usize = 2048; // n_embd output rows per expert
-    const RPB: usize = 256 / SB; // rows per block = 128
-    const BPE: usize = ROWS / RPB; // blocks per expert = 16
+    const SB: usize = 2;
+    const ROWS: usize = 2048;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
     const BLOB: usize = ROWS * SB * 176;
-    const NIN: usize = SB * 256; // input dim = 512
+    const NIN: usize = SB * 256;
 
     let gid = thread::index_1d().get();
     let blk = (gid / 256) as usize;
@@ -1400,8 +1432,7 @@ pub fn moe_down_q5k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]
     let lane = warp::lane_id() as usize;
 
     let expert = blk / BPE;
-    let row = (blk % BPE) * RPB + tid / SB;
-    let sb = tid % SB;
+    let row = (blk % BPE) * RPB + tid / 32;
 
     let tbase = (layer as usize * 8 + expert) * 3;
     // SAFETY: table holds a valid device pointer; BLOB is the Q5_K down size
@@ -1409,26 +1440,19 @@ pub fn moe_down_q5k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]
     // SAFETY: the launcher guarantees act.len() >= 8 * 512
     let xa = &act[expert * NIN..expert * NIN + NIN];
 
-    let off = row * SB * 176 + sb * 176;
-    let mut pd = q5k_dot_sb(w, off, sb, xa);
-
-    // 2-lane group reduce (the two super-block partials of a row)
-    let og = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pd.to_bits(), 1));
-    if (lane % SB) + 1 < SB {
-        pd += og;
-    }
-    if lane % SB == 0 {
+    let pd = warp::reduce_sum_f32(q5k_row_dot(w, row * SB * 176, xa, lane, SB));
+    if lane == 0 {
         contribs[expert * ROWS + row] = pd;
     }
 }
 
-/// Fused down-proj for all experts of one MoE layer (Q6_K variant). Geometry
-/// as in `moe_down_q5k`; super-blocks are 210 bytes.
+/// Fused down-proj for all experts of one MoE layer (Q6_K variant, layers
+/// 32-39). Geometry as in `moe_down_q5k`; super-blocks are 210 bytes.
 #[kernel]
 pub fn moe_down_q6k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]) {
     const SB: usize = 2;
     const ROWS: usize = 2048;
-    const RPB: usize = 256 / SB;
+    const RPB: usize = 8;
     const BPE: usize = ROWS / RPB;
     const BLOB: usize = ROWS * SB * 210;
     const NIN: usize = SB * 256;
@@ -1439,8 +1463,7 @@ pub fn moe_down_q6k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]
     let lane = warp::lane_id() as usize;
 
     let expert = blk / BPE;
-    let row = (blk % BPE) * RPB + tid / SB;
-    let sb = tid % SB;
+    let row = (blk % BPE) * RPB + tid / 32;
 
     let tbase = (layer as usize * 8 + expert) * 3;
     // SAFETY: table holds a valid device pointer; BLOB is the Q6_K down size
@@ -1448,14 +1471,8 @@ pub fn moe_down_q6k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]
     // SAFETY: the launcher guarantees act.len() >= 8 * 512
     let xa = &act[expert * NIN..expert * NIN + NIN];
 
-    let off = row * SB * 210 + sb * 210;
-    let mut pd = q6k_dot_sb(w, off, sb, xa);
-
-    let og = f32::from_bits(warp::shuffle_down_sync(u32::MAX, pd.to_bits(), 1));
-    if (lane % SB) + 1 < SB {
-        pd += og;
-    }
-    if lane % SB == 0 {
+    let pd = warp::reduce_sum_f32(q6k_row_dot(w, row * SB * 210, xa, lane, SB));
+    if lane == 0 {
         contribs[expert * ROWS + row] = pd;
     }
 }

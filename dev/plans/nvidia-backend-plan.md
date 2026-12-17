@@ -406,7 +406,10 @@ P5 optimization series (each phase has its own plan document with results):
 `expert-upload-pooling-plan.md` (P5e, upload-buffer pooling), and
 `expert-prefill-plan.md` (P6, routing profile + ranked eviction + background
 prefill: +1% long decode, neutral bench, measured 44% fewer misses under cache
-overflow). P5d (CUDA graphs)
+overflow), and
+`gemv-coalescing-plan.md` (P8, warp-per-element dequant gemv: cold bench 12.91
+-> 16.91 tok/s on GPU1, kernel time 50.95 -> 29.82 ms/step, +18% on GPU0).
+Between them sits P7, QSA device selection (see its section below). P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,
 not stalled - so its follow-up on this card is reducing H2D bytes (cache
@@ -487,6 +490,23 @@ both numbers in the message. Also fixed here: `nvidia_load_and_cache`'s pool ass
 had been unsatisfiable since P6b (cap 0 evicts the blob still held by its consumer).
 
 Still not on GPU: batched prefill (long prompts are fed one token at a time) and MTP.
+
+## P8: dequant gemv coalescing (`gemv-coalescing-plan.md`)
+
+Every quantized gemv mapped one quant block per lane, so a warp's byte loads
+had a 34-210 byte inter-lane stride (32 sectors requested per 32 useful bytes)
+and the HC tensors left 24 of 32 lanes idle. Inverting the nest - lanes take
+element positions, the block loop strides forward - is layout-free and cut
+kernel time from 50.95 to 29.82 ms/step on GPU1: cold 64-token bench 12.91 ->
+16.91 tok/s (+31%), warm-profile 250-token 16.5 -> 24.9 (+51%), GPU0 +18%.
+lm_head went from 6088 to 2152 us per call, i.e. 256 GB/s = 89% of that card's
+peak, and `moe_down_q5k` from 4.66 to 1.39 ms/step. A host-chosen `seg`
+parameter then splits one row's block range across warps (shared-memory fold)
+for the few-rows/long-K HC projections (+2.8% on GPU0).
+
+GPU1 is now link-co-bound: 31.5 ms/step of H2D against 29.8 ms/step of kernels
+at 87% union busy, so the next byte on this card comes from the transfer path
+or from CUDA graphs, not from more kernel tuning.
 
 ## Resolved questions
 

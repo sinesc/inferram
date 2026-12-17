@@ -71,6 +71,19 @@ pub struct NvKernels {
     hc_bcast: Function,
 }
 
+/// Warps to split one Q8_0 row's block range across. Warp-per-element is
+/// optimal when the row count fills the device, but the HC projections are tiny
+/// (4 rows x 8192 inputs for `inject`, 256 x 8192 for `down`), where one warp
+/// per row serially scans hundreds of sub-blocks on a single SM. Split only
+/// that far: never below 8 sub-blocks per warp, since the fold costs a barrier.
+fn q8_seg(rows: usize, nb: usize) -> usize {
+    let mut seg = 1usize;
+    while seg < 8 && rows * seg < 1024 && nb / (seg * 2) >= 8 {
+        seg *= 2;
+    }
+    seg
+}
+
 impl NvKernels {
     pub fn load(gpu: &Gpu) -> R<Self> {
         gpu.ctx
@@ -189,7 +202,8 @@ impl NvKernels {
                 nb as usize * 32
             )));
         }
-        let blocks = (out_len * 32).div_ceil(256) as u32;
+        let seg = q8_seg(out_len, nb as usize) as u32;
+        let blocks = (out_len * seg as usize * 32).div_ceil(256) as u32;
         let mut p_w = w.cu_deviceptr();
         let mut p_wl = w_len;
         let mut p_x = x.cu_deviceptr();
@@ -197,7 +211,8 @@ impl NvKernels {
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out_len;
         let mut p_nb = nb;
-        let mut params: [*mut c_void; 7] = [
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 8] = [
             (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_wl as *mut usize).cast(),
             (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -205,6 +220,7 @@ impl NvKernels {
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
             (&mut p_nb as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q8_gemv, blocks, &mut params)
     }
@@ -1197,7 +1213,7 @@ impl NvKernels {
         {
             return Err(ModelError("moe_gateup_silu_q4k: bad shapes".into()));
         }
-        let blocks = ((NEXP * ROWS) / 32) as u32; // 128
+        let blocks = ((NEXP * ROWS) / 8) as u32; // 8 rows per block
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
         let mut p_layer = layer;
@@ -1234,7 +1250,7 @@ impl NvKernels {
         {
             return Err(ModelError("moe_gateup_silu_iq4xs: bad shapes".into()));
         }
-        let blocks = ((NEXP * ROWS) / 32) as u32;
+        let blocks = ((NEXP * ROWS) / 8) as u32;
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
         let mut p_layer = layer;
@@ -1271,7 +1287,7 @@ impl NvKernels {
         {
             return Err(ModelError("moe_gateup_silu_q5k: bad shapes".into()));
         }
-        let blocks = ((NEXP * ROWS) / 32) as u32;
+        let blocks = ((NEXP * ROWS) / 8) as u32;
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
         let mut p_layer = layer;
@@ -1311,7 +1327,7 @@ impl NvKernels {
         {
             return Err(ModelError("moe_down_q5k: bad shapes".into()));
         }
-        let blocks = ((NEXP * NOUT) / 128) as u32;
+        let blocks = ((NEXP * NOUT) / 8) as u32;
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
         let mut p_layer = layer;
@@ -1350,7 +1366,7 @@ impl NvKernels {
         {
             return Err(ModelError("moe_down_q6k: bad shapes".into()));
         }
-        let blocks = ((NEXP * NOUT) / 128) as u32;
+        let blocks = ((NEXP * NOUT) / 8) as u32;
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
         let mut p_layer = layer;
@@ -1645,7 +1661,8 @@ impl NvKernels {
         if x_len < nb as usize * 32 {
             return Err(ModelError("q8_gemv_ptr: x too short".into()));
         }
-        let blocks = (out_len * 32).div_ceil(256) as u32;
+        let seg = q8_seg(out_len, nb as usize) as u32;
+        let blocks = (out_len * seg as usize * 32).div_ceil(256) as u32;
         let mut p_w = w;
         let mut p_wl = w_len;
         let mut p_x = x.cu_deviceptr();
@@ -1653,7 +1670,8 @@ impl NvKernels {
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out_len;
         let mut p_nb = nb;
-        let mut params: [*mut c_void; 7] = [
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 8] = [
             (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_wl as *mut usize).cast(),
             (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1661,6 +1679,7 @@ impl NvKernels {
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
             (&mut p_nb as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q8_gemv, blocks, &mut params)
     }

@@ -31,6 +31,20 @@ fn max_rel_err(cpu: &[f32], gpu: &[f32]) -> f32 {
     max_rel
 }
 
+/// Scale-aware relative error: worst absolute deviation over the mean magnitude
+/// of the reference. `max_rel_err` divides by `|ref|.max(1e-3)`, which is
+/// meaningless for data spanning orders of magnitude with some outputs near
+/// zero (exactly what silu(gate) * up produces).
+fn norm_rel_err(cpu: &[f32], gpu: &[f32]) -> f32 {
+    let scale = cpu.iter().map(|v| v.abs()).sum::<f32>() / cpu.len() as f32;
+    let max_abs = cpu
+        .iter()
+        .zip(gpu)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    max_abs / scale.max(1e-30)
+}
+
 #[test]
 fn q8_gemv_matches_cpu() {
     if skip_msg() {
@@ -1609,8 +1623,8 @@ fn moe_gateup_silu_q4k_matches_reference() {
         }
     }
 
-    let err = max_rel_err(&act_ref, &act_gpu);
-    eprintln!("moe_gateup_silu_q4k max rel err: {err:.3e}");
+    let err = norm_rel_err(&act_ref, &act_gpu);
+    eprintln!("moe_gateup_silu_q4k norm rel err vs q4k_gemv reference: {err:.3e}");
     assert!(err < 1e-4, "fused gateup+silu diverges: {err}");
     eprintln!("PASS moe_gateup_silu_q4k_matches_reference");
 }
