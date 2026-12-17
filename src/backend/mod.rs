@@ -11,6 +11,7 @@ use crate::backend::cpu::model::ModelError;
 pub mod cpu;
 pub mod layout;
 pub mod nvidia;
+pub mod qsa_select;
 
 pub type R<T> = Result<T, ModelError>;
 

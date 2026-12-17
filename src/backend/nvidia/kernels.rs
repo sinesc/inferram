@@ -44,6 +44,8 @@ pub struct NvKernels {
     qk_prep: Function,
     kv_append: Function,
     attend_dense: Function,
+    indexer_pool: Function,
+    indexer_score: Function,
     gdn_conv: Function,
     gdn_beta_g: Function,
     gdn_recurrence: Function,
@@ -98,6 +100,8 @@ impl NvKernels {
             qk_prep: resolve("qk_prep")?,
             kv_append: resolve("kv_append")?,
             attend_dense: resolve("attend_dense")?,
+            indexer_pool: resolve("indexer_pool")?,
+            indexer_score: resolve("indexer_score")?,
             gdn_conv: resolve("gdn_conv")?,
             gdn_beta_g: resolve("gdn_beta_g")?,
             gdn_recurrence: resolve("gdn_recurrence")?,
@@ -735,9 +739,10 @@ impl NvKernels {
         self.launch(gpu, &self.kv_append, blocks, &mut params)
     }
 
-    /// Dense causal GQA attention over cells 0..n_cells (n_cells must be
-    /// <= 2051; QSA selection beyond that is not on GPU yet). One block per
-    /// q head; writes the gated [n_head * head_dim] row.
+    /// Causal GQA attention over `n_cells` cells. An empty `cells` buffer is the
+    /// dense case (cell c == cache row c); otherwise `cells[c]` picks the cache row,
+    /// i.e. the QSA-selected set. `n_cells` is bounded by the kernel's 2051-slot
+    /// shared-memory score array either way.
     #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
     pub fn attend_dense(
         &self,
@@ -745,6 +750,7 @@ impl NvKernels {
         qg: &DeviceBuffer<f32>,
         kv_k: &DeviceBuffer<u16>,
         kv_v: &DeviceBuffer<u16>,
+        cells: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
         n_cells: u32,
         n_head: u32,
@@ -755,7 +761,13 @@ impl NvKernels {
         const MAX_CELLS: u32 = 2051;
         if n_cells > MAX_CELLS {
             return Err(ModelError(format!(
-                "attend_dense: {n_cells} cells > {MAX_CELLS} (QSA selection not on GPU yet)"
+                "attend_dense: {n_cells} cells > {MAX_CELLS} (selection width bound)"
+            )));
+        }
+        if !cells.is_empty() && cells.len() < n_cells as usize {
+            return Err(ModelError(format!(
+                "attend_dense: {} cells for {n_cells}",
+                cells.len()
             )));
         }
         if qg.len() < n_head as usize * 2 * HD
@@ -771,19 +783,23 @@ impl NvKernels {
         let mut p_kkl = kv_k.len();
         let mut p_vv = kv_v.cu_deviceptr();
         let mut p_vvl = kv_v.len();
+        let mut p_cl = cells.cu_deviceptr();
+        let mut p_cll = cells.len();
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out.len();
         let mut p_nc = n_cells;
         let mut p_nh = n_head;
         let mut p_nkv = n_kv;
         let mut p_grp = gqa_group;
-        let mut params: [*mut c_void; 12] = [
+        let mut params: [*mut c_void; 14] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_kkl as *mut usize).cast(),
             (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_vvl as *mut usize).cast(),
+            (&mut p_cl as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cll as *mut usize).cast(),
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
             (&mut p_nc as *mut u32).cast(),
@@ -792,6 +808,126 @@ impl NvKernels {
             (&mut p_grp as *mut u32).cast(),
         ];
         self.launch(gpu, &self.attend_dense, n_head, &mut params)
+    }
+
+    /// Pool one indexer block of raw keys (mean -> rms_norm(k_norm) -> rope at the
+    /// block's first position) into `out`, a row of the session's pooled-block
+    /// buffer given as a device pointer + element count. Mirrors
+    /// `cpu::model::qsa_pool_block`; `dim` is capped at the kernel's 128-wide
+    /// shared array.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn indexer_pool(
+        &self,
+        gpu: &Gpu,
+        keys: &DeviceBuffer<f32>,
+        k_norm: &DeviceBuffer<f32>,
+        out: cuda_core::sys::CUdeviceptr,
+        out_len: usize,
+        start: u32,
+        end: u32,
+        dim: u32,
+        eps: f32,
+        theta_scale: f32,
+        n_rot: u32,
+        rope_pos: u32,
+    ) -> R<()> {
+        const MAX_DIM: usize = 128;
+        let dim = dim as usize;
+        if dim == 0 || dim > MAX_DIM {
+            return Err(ModelError(format!(
+                "indexer_pool: dim {dim} outside 1..={MAX_DIM}"
+            )));
+        }
+        if end <= start || end - start > 8 {
+            return Err(ModelError(format!(
+                "indexer_pool: bad row range {start}..{end}"
+            )));
+        }
+        if out_len < dim
+            || k_norm.len() < dim
+            || keys.len() < end as usize * dim
+            || (n_rot as usize) > dim
+        {
+            return Err(ModelError("indexer_pool: bad shapes".into()));
+        }
+        let mut p_k = keys.cu_deviceptr();
+        let mut p_kl = keys.len();
+        let mut p_n = k_norm.cu_deviceptr();
+        let mut p_nl = k_norm.len();
+        let mut p_o = out;
+        let mut p_ol = dim;
+        let mut p_s = start;
+        let mut p_e = end;
+        let mut p_d = dim as u32;
+        let mut p_eps = eps;
+        let mut p_ts = theta_scale;
+        let mut p_nr = n_rot;
+        let mut p_rp = rope_pos;
+        let mut params: [*mut c_void; 13] = [
+            (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kl as *mut usize).cast(),
+            (&mut p_n as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_nl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_s as *mut u32).cast(),
+            (&mut p_e as *mut u32).cast(),
+            (&mut p_d as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_ts as *mut f32).cast(),
+            (&mut p_nr as *mut u32).cast(),
+            (&mut p_rp as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.indexer_pool, 1, &mut params)
+    }
+
+    /// Score `n_blocks` pooled indexer blocks against the [n_heads][dim] query.
+    /// Mirrors the scoring part of `cpu::model::qsa_score_and_select`; the caller
+    /// reads `scores` back and selects the cells on the host.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper: arg list mirrors the kernel signature
+    pub fn indexer_score(
+        &self,
+        gpu: &Gpu,
+        blocks: cuda_core::sys::CUdeviceptr,
+        blocks_len: usize,
+        q_idx: &DeviceBuffer<f32>,
+        scores: &mut DeviceBuffer<f32>,
+        n_blocks: u32,
+        n_heads: u32,
+        dim: u32,
+    ) -> R<()> {
+        let (n_blocks, n_heads, dim) = (n_blocks as usize, n_heads as usize, dim as usize);
+        if n_blocks == 0 || dim == 0 || n_heads == 0 {
+            return Err(ModelError("indexer_score: empty shape".into()));
+        }
+        if scores.len() < n_blocks || q_idx.len() < n_heads * dim || blocks_len < n_blocks * dim {
+            return Err(ModelError(format!(
+                "indexer_score: bad shapes (scores {}, q {}, blocks {})",
+                scores.len(),
+                q_idx.len(),
+                blocks_len
+            )));
+        }
+        let mut p_b = blocks;
+        let mut p_bl = n_blocks * dim;
+        let mut p_q = q_idx.cu_deviceptr();
+        let mut p_ql = q_idx.len();
+        let mut p_s = scores.cu_deviceptr();
+        let mut p_sl = n_blocks;
+        let mut p_nh = n_heads as u32;
+        let mut p_d = dim as u32;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_d as *mut u32).cast(),
+        ];
+        let grid = n_blocks.div_ceil(BLOCK as usize);
+        self.launch(gpu, &self.indexer_score, grid as u32, &mut params)
     }
 
     /// Causal depthwise conv + silu over [hist | qkv], fused with the

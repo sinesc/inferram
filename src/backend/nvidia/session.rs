@@ -24,7 +24,7 @@ pub fn session_bytes(arch: &Arch, cap: usize) -> usize {
             bytes += 2 * kv_elems * 2; // K + V, f16
             if let Some(&r) = arch.compress_ratios.get(il).filter(|&&r| r > 0) {
                 bytes += cap * arch.indexer_dim * 4; // raw keys
-                bytes += (cap / r) * arch.indexer_dim * 4; // pooled blocks
+                bytes += n_blocks(cap, r) * arch.indexer_dim * 4; // pooled blocks
             }
         }
     }
@@ -32,6 +32,16 @@ pub fn session_bytes(arch: &Arch, cap: usize) -> usize {
         bytes += (arch.ple_conv_kernel - 1) * arch.ple_ngram * arch.hc_dim * 4;
     }
     bytes
+}
+
+/// How many pooled block rows a sequence of `n` positions occupies.
+///
+/// The partial tail block gets a row too (the nvidia path writes it there every
+/// step, and it is reused by the block that matures on the next multiple of `r`),
+/// so this is `ceil`, not `floor`: with cap 2051 and r 4, `n_full` reaches 512
+/// while a `cap / r` buffer would only have rows 0..511.
+pub fn n_blocks(n: usize, r: usize) -> usize {
+    n.div_ceil(r.max(1))
 }
 
 pub struct NvSession {
@@ -60,6 +70,19 @@ impl NvSession {
                 cap, arch.context_length
             )));
         }
+        // Preflight the whole session against what the driver reports free NOW
+        // (after the context and the resident weights exist). Without it an
+        // over-large --ctx walks into the 40th DeviceBuffer::zeroed and fails on
+        // an opaque alloc error, after having already fragmented the card.
+        let need = session_bytes(arch, cap);
+        let free = gpu.free_bytes().unwrap_or(usize::MAX);
+        if need + crate::backend::nvidia::device::CACHE_OVERHEAD_BYTES > free {
+            return Err(ModelError(format!(
+                "session of {cap} positions needs {} MiB but only {} MiB is free; lower --ctx or --vram-reserve-mib",
+                need / (1 << 20),
+                free / (1 << 20)
+            )));
+        }
         let kv_elems = cap * arch.n_head_kv * arch.head_dim;
         let mut kv = Vec::new();
         let mut indexer = Vec::new();
@@ -86,7 +109,7 @@ impl NvSession {
                     indexer.push((
                         DeviceBuffer::zeroed(&gpu.stream, cap * arch.indexer_dim)
                             .map_err(|e| ModelError(format!("indexer keys alloc: {e:?}")))?,
-                        DeviceBuffer::zeroed(&gpu.stream, (cap / r) * arch.indexer_dim)
+                        DeviceBuffer::zeroed(&gpu.stream, n_blocks(cap, r) * arch.indexer_dim)
                             .map_err(|e| ModelError(format!("indexer blocks alloc: {e:?}")))?,
                     ));
                 }

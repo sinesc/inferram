@@ -125,20 +125,20 @@ pub fn qsa_score_and_select(
         }
     }
 
-    // top-`width` cells by score; ties resolve by lower index. The comparator
-    // is a strict total order (distinct indices), so partial selection at
-    // width-1 yields exactly the sorted prefix's set - then sort ascending
-    // for deterministic attention order.
-    let mut order: Vec<u32> = (0..n_cached as u32).collect();
-    order.select_nth_unstable_by(width - 1, |&x, &y| {
-        cell_score[y as usize]
-            .partial_cmp(&cell_score[x as usize])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(x.cmp(&y))
-    });
-    order.truncate(width);
-    order.sort_unstable();
-    order
+    // top-`width` cells by score; ties resolve by lower index, then ascending
+    // order for deterministic attention. The ordering lives in qsa_select so the
+    // nvidia backend selects identically from its device-computed scores.
+    let sel = crate::backend::qsa_select::select_cells(&cell_score, width);
+    if std::env::var("INFERRAM_QSA_DUMP").is_ok() {
+        // every cell of a block shares its score, so any cell of the block is the
+        // block's score; this is what the nvidia path dumps, so the two match
+        let nb = n_cached.div_ceil(r);
+        let blocks: Vec<f32> = (0..nb)
+            .map(|b| cell_score[(b * r).min(n_cached - 1)])
+            .collect();
+        crate::backend::qsa_select::dump_selection(n_cached - 1, n_cached, &blocks, &sel);
+    }
+    sel
 }
 
 // ---- optional phase instrumentation (INFERRAM_PHASES=1) -------------------------

@@ -8,13 +8,18 @@
 //! -> HC combine -> HC mix (ffn side) -> MoE -> HC combine -> final HC mix
 //! (= output norm) -> output head.
 //!
-//! QSA selection beyond 2051 cached cells is not on GPU yet; `attend_dense`
-//! covers the selection-covers-everything regime and longer contexts are
-//! rejected up front.
+//! Past 2051 cached cells the QSA lightning indexer picks which cells the attention
+//! reads: the indexer projections, block pooling and block scoring run on device, the
+//! top-`width` cell selection runs on the host through the same ordering code the CPU
+//! backend uses (`backend::qsa_select`), and the attention kernel reads the selected
+//! rows through a cell list. While the selection covers every causal cell
+//! (n_cached <= width) the dense path runs unchanged.
 //!
 //! The step helpers are free functions over (gpu, kernels, weights, scratch)
 //! so the orchestrator can destructure `Forward` and borrow scratch mutably
 //! while the helpers borrow the rest immutably.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cuda_core::{CudaEvent, DeviceBuffer, PinnedHostBuffer};
 
@@ -22,13 +27,87 @@ use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::kernels::NvKernels;
-use crate::backend::nvidia::session::NvSession;
+use crate::backend::nvidia::session::{n_blocks, NvSession};
 use crate::backend::nvidia::weights::NvWeights;
+use crate::backend::qsa_select;
 use crate::backend::R;
 
-/// Dense attention covers at most this many cached cells (QSA top_k + ratio
-/// - 1); beyond that the selection path (not on GPU yet) would be needed.
+/// The QSA selection width this build can serve (`indexer_top_k + ratio - 1` for
+/// this artifact family). It is a kernel bound, not a context limit: the
+/// attention kernel's shared-memory score array and the cell buffer are sized for
+/// it, and the selected set never exceeds it. `NvWeights::load` rejects artifacts
+/// that would need a wider selection.
 pub const MAX_DENSE_CELLS: usize = 2051;
+
+/// Layer-steps served through the selection path (cumulative diagnostics).
+static QSA_SELECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Smallest observed boundary margin, as f32 bits (u64::MAX = none recorded).
+/// A margin near zero marks a cut that rounding could move - the evidence that a
+/// GPU/CPU token difference came from a tie instead of from a bug.
+static QSA_MIN_MARGIN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// (selections, smallest boundary margin seen) since process start.
+pub fn qsa_stats() -> (u64, f32) {
+    let bits = QSA_MIN_MARGIN.load(Ordering::Relaxed);
+    let margin = if bits == u64::MAX {
+        f32::NAN
+    } else {
+        f32::from_bits(bits as u32)
+    };
+    (QSA_SELECTIONS.load(Ordering::Relaxed), margin)
+}
+
+/// Diagnostics only: the counters always cost one atomic add; the margin scan
+/// (which allocates) runs when INFERRAM_STATS=1 or INFERRAM_QSA_DUMP is set.
+fn note_selection(scores: &[f32], sel: &[u32], r: usize) {
+    QSA_SELECTIONS.fetch_add(1, Ordering::Relaxed);
+    if !qsa_verbose() {
+        return;
+    }
+    if let Some(m) = boundary_margin(scores, sel, r) {
+        // the margin is non-negative here (selected scores dominate unselected
+        // ones) and f32 bit patterns are monotonic above zero, so comparing the
+        // bits is a valid min
+        QSA_MIN_MARGIN.fetch_min(m.to_bits() as u64, Ordering::Relaxed);
+    }
+}
+
+/// min(score of a selected block) - max(score of an unselected one). `sel` holds
+/// cell ids; `r` maps a cell back to the block that scored it.
+pub fn boundary_margin(scores: &[f32], sel: &[u32], r: usize) -> Option<f32> {
+    if sel.is_empty() || scores.is_empty() || r == 0 {
+        return None;
+    }
+    let mut picked = vec![false; scores.len()];
+    for &c in sel {
+        let b = (c as usize) / r;
+        if b < picked.len() {
+            picked[b] = true;
+        }
+    }
+    let mut lo_sel = f32::MAX;
+    let mut hi_unsel = f32::MIN;
+    let mut any_sel = false;
+    let mut any_unsel = false;
+    for (b, &sc) in scores.iter().enumerate() {
+        if picked[b] {
+            any_sel = true;
+            lo_sel = lo_sel.min(sc);
+        } else {
+            any_unsel = true;
+            hi_unsel = hi_unsel.max(sc);
+        }
+    }
+    (any_sel && any_unsel).then_some(lo_sel - hi_unsel)
+}
+
+fn qsa_verbose() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("INFERRAM_STATS").ok().as_deref() == Some("1")
+            || std::env::var("INFERRAM_QSA_DUMP").is_ok()
+    })
+}
 
 /// All per-token scratch buffers, allocated once per `forward()` call.
 struct Scratch {
@@ -69,6 +148,21 @@ struct Scratch {
     vv_a: DeviceBuffer<f32>,
     kn_a: DeviceBuffer<f32>,
     attn_gated: DeviceBuffer<f32>,
+    // QSA indexer: raw key + query for this position, block scores, chosen cells
+    idx_k: DeviceBuffer<f32>,
+    idx_q: DeviceBuffer<f32>,
+    /// idx_q after rms_norm (the norm kernel cannot read and write the same buffer)
+    idx_qn: DeviceBuffer<f32>,
+    scores: DeviceBuffer<f32>,
+    cells: DeviceBuffer<u32>,
+    /// zero-length buffer: the dense path's "no cell list" marker
+    cells_empty: DeviceBuffer<u32>,
+    scores_pinned: PinnedHostBuffer<f32>,
+    cells_pinned: PinnedHostBuffer<u32>,
+    /// biased block scores, reused per step (no allocation in the hot path)
+    scores_host: Vec<f32>,
+    /// marks the block-score D2H complete on the compute stream
+    scores_event: CudaEvent,
     // MoE
     logits_r: DeviceBuffer<f32>,
     sel: DeviceBuffer<u32>,
@@ -103,9 +197,23 @@ fn alloc_f(gpu: &Gpu, n: usize) -> R<DeviceBuffer<f32>> {
     DeviceBuffer::zeroed(&gpu.stream, n).map_err(|e| ModelError(format!("scratch alloc: {e:?}")))
 }
 
+fn alloc_u32(gpu: &Gpu, n: usize) -> R<DeviceBuffer<u32>> {
+    DeviceBuffer::zeroed(&gpu.stream, n).map_err(|e| ModelError(format!("scratch alloc: {e:?}")))
+}
+
 impl<'a> Forward<'a> {
-    pub fn new(gpu: &'a Gpu, kernels: &'a NvKernels, weights: &'a NvWeights) -> R<Self> {
+    /// `cap` is the session's position capacity: it bounds the indexer block-score
+    /// scratch (one score per pooled block).
+    pub fn new(
+        gpu: &'a Gpu,
+        kernels: &'a NvKernels,
+        weights: &'a NvWeights,
+        cap: usize,
+    ) -> R<Self> {
         let a = &weights.arch;
+        let idx_dim = a.indexer_dim.max(1);
+        let ratio_max = a.compress_ratios.iter().copied().max().unwrap_or(1).max(1);
+        let score_slots = n_blocks(cap, ratio_max).max(1);
         let s = Scratch {
             x: alloc_f(gpu, a.n_embd)?,
             res: alloc_f(gpu, a.hc_dim)?,
@@ -141,6 +249,21 @@ impl<'a> Forward<'a> {
             vv_a: alloc_f(gpu, a.head_dim * a.n_head_kv)?,
             kn_a: alloc_f(gpu, a.head_dim * a.n_head_kv)?,
             attn_gated: alloc_f(gpu, a.head_dim * a.n_head)?,
+            idx_k: alloc_f(gpu, idx_dim)?,
+            idx_q: alloc_f(gpu, a.indexer_n_heads.max(1) * idx_dim)?,
+            idx_qn: alloc_f(gpu, a.indexer_n_heads.max(1) * idx_dim)?,
+            scores: alloc_f(gpu, score_slots)?,
+            cells: alloc_u32(gpu, MAX_DENSE_CELLS)?,
+            cells_empty: alloc_u32(gpu, 0)?,
+            scores_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, score_slots)
+                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
+            cells_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, MAX_DENSE_CELLS)
+                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
+            scores_host: Vec::with_capacity(score_slots),
+            scores_event: gpu
+                .ctx
+                .new_event()
+                .map_err(|e| ModelError(format!("qsa event: {e:?}")))?,
             logits_r: alloc_f(gpu, a.n_expert)?,
             sel: DeviceBuffer::<u32>::zeroed(&gpu.stream, a.n_expert_used)
                 .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
@@ -208,6 +331,7 @@ impl<'a> Forward<'a> {
 
         let mut ssm_slot = 0usize;
         let mut kv_slot = 0usize;
+        let mut idx_slot = 0usize;
         for il in 0..a.n_layer {
             if a.ple_layers.contains(&il) {
                 ple_step(gpu, kernels, weights, scratch, sess, tok)?;
@@ -217,8 +341,13 @@ impl<'a> Forward<'a> {
                 gdn_step(gpu, kernels, weights, scratch, sess, il, ssm_slot, pos)?;
                 ssm_slot += 1;
             } else {
-                attn_step(gpu, kernels, weights, scratch, sess, il, kv_slot, pos)?;
+                attn_step(
+                    gpu, kernels, weights, scratch, sess, il, kv_slot, idx_slot, pos,
+                )?;
                 kv_slot += 1;
+                if a.compress_ratios.get(il).copied().unwrap_or(0) > 0 {
+                    idx_slot += 1;
+                }
             }
             hc_combine(gpu, kernels, weights, scratch)?;
             hc_mix(gpu, kernels, weights, scratch, il, "ffn")?;
@@ -509,7 +638,15 @@ fn gdn_step(
     Ok(())
 }
 
-/// Dense attention token mixer; writes `scratch.block_out`.
+/// Attention token mixer; writes `scratch.block_out`.
+///
+/// Below `width` cached cells the QSA selection covers every causal cell, so the
+/// dense path runs (identical arithmetic to sparse attention over all cells). Past
+/// it the indexer runs: raw key stored, block pooled when complete, query projected
+/// and normalised, blocks scored on device, and the top-`width` cells chosen on the
+/// host with the shared `qsa_select` ordering, then handed to the attention kernel
+/// as a cell list. The score fetch is event-gated and overlapped with the q/k/v
+/// projections, the same way `moe_step` overlaps the router selection.
 #[allow(clippy::too_many_arguments)]
 fn attn_step(
     gpu: &Gpu,
@@ -519,16 +656,136 @@ fn attn_step(
     sess: &mut NvSession,
     il: usize,
     kv_slot: usize,
+    idx_slot: usize,
     pos: usize,
 ) -> R<()> {
     let a = &w.arch;
     let b = format!("blk.{il}.");
     let nb = (a.n_embd / 32) as u32;
-
-    if pos + 1 > MAX_DENSE_CELLS {
+    let n_cached = pos + 1;
+    let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+    let width = a.indexer_top_k + ratio.saturating_sub(1);
+    // the attention kernel's score buffer is MAX_DENSE_CELLS wide (NvWeights::load
+    // rejects artifacts that would need a wider selection than this)
+    if width > MAX_DENSE_CELLS {
         return Err(ModelError(format!(
-            "nvidia backend: position {pos} needs QSA selection (> {MAX_DENSE_CELLS} cells), not implemented on GPU yet"
+            "selection width {width} exceeds the kernel bound {MAX_DENSE_CELLS}"
         )));
+    }
+    let select = ratio > 0 && n_cached > width;
+    if ratio == 0 && n_cached > MAX_DENSE_CELLS {
+        return Err(ModelError(format!(
+            "layer {il} has no indexer (compress ratio 0) and {n_cached} cells > {MAX_DENSE_CELLS}"
+        )));
+    }
+
+    // ---- indexer: key store + block pooling (needed from the first token) ----
+    if ratio > 0 {
+        let (keys, blocks) = &sess.indexer[idx_slot];
+        let dim = a.indexer_dim;
+        let k_norm = w.resident_f32(&format!("{b}indexer.k_norm.weight"))?;
+        k.bf16_gemv(
+            gpu,
+            w.resident(&format!("{b}indexer.k_proj.weight"))?,
+            &s.mixed,
+            &mut s.idx_k,
+            a.n_embd as u32,
+        )?;
+        // store the raw key at `pos` (no norm, no rope - the reference caches it raw)
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                keys.cu_deviceptr() + (pos * dim * 4) as u64,
+                s.idx_k.cu_deviceptr(),
+                dim * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("indexer key store: {e:?}")))?;
+        // a block that just completed is pooled once, into blocks[n_full - 1]
+        if n_cached.is_multiple_of(ratio) {
+            let blk = n_cached / ratio - 1;
+            k.indexer_pool(
+                gpu,
+                keys,
+                k_norm,
+                blocks.cu_deviceptr() + (blk * dim * 4) as u64,
+                dim,
+                (n_cached - ratio) as u32,
+                n_cached as u32,
+                dim as u32,
+                a.rms_eps,
+                w.theta_scale,
+                a.rope_dim_count as u32,
+                (blk * ratio) as u32,
+            )?;
+        }
+
+        // ---- query + block scoring, only once selection is actually needed ----
+        if select {
+            let q_norm = w.resident_f32(&format!("{b}indexer.q_norm.weight"))?;
+            k.bf16_gemv(
+                gpu,
+                w.resident(&format!("{b}indexer.q_proj.weight"))?,
+                &s.mixed,
+                &mut s.idx_q,
+                a.n_embd as u32,
+            )?;
+            // 4 rows of indexer_dim: rms_norm derives rows from len/n, rope from
+            // len/head_dim, so both existing kernels serve the query unchanged
+            k.rms_norm(gpu, &s.idx_q, q_norm, &mut s.idx_qn, dim as u32, a.rms_eps)?;
+            k.rope(
+                gpu,
+                &mut s.idx_qn,
+                dim as u32,
+                a.rope_dim_count as u32,
+                pos as u32,
+                w.theta_scale,
+            )?;
+            // the partial tail block gets a row too (slot n_full, reused by the
+            // block that matures on the next multiple of the ratio)
+            let n_full = n_cached / ratio;
+            if !n_cached.is_multiple_of(ratio) {
+                k.indexer_pool(
+                    gpu,
+                    keys,
+                    k_norm,
+                    blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
+                    dim,
+                    (n_full * ratio) as u32,
+                    n_cached as u32,
+                    dim as u32,
+                    a.rms_eps,
+                    w.theta_scale,
+                    a.rope_dim_count as u32,
+                    (n_full * ratio) as u32,
+                )?;
+            }
+            let nb_blocks = n_cached.div_ceil(ratio);
+            k.indexer_score(
+                gpu,
+                blocks.cu_deviceptr(),
+                blocks.len(),
+                &s.idx_qn,
+                &mut s.scores,
+                nb_blocks as u32,
+                a.indexer_n_heads as u32,
+                dim as u32,
+            )?;
+            // async D2H: the q/k/v projections below keep the GPU busy while the
+            // scores travel, and the host does not touch them until the event
+            unsafe {
+                cuda_core::memory::memcpy_dtoh_async(
+                    s.scores_pinned.as_mut_ptr(),
+                    s.scores.cu_deviceptr(),
+                    nb_blocks * 4,
+                    gpu.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("qsa score d2h: {e:?}")))?;
+            s.scores_event
+                .record(&gpu.stream)
+                .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
+        }
     }
 
     // projections
@@ -584,14 +841,55 @@ fn attn_step(
         a.head_dim as u32,
     )?;
 
-    // dense attend over cells 0..=pos
+    // ---- select the cells, then attend ----
+    let mut n_attend = n_cached;
+    if select {
+        // the scores D2H was recorded before the projections were queued, so this
+        // wait is normally already satisfied
+        s.scores_event
+            .synchronize()
+            .map_err(|e| ModelError(format!("qsa score wait: {e:?}")))?;
+        let nb_blocks = n_cached.div_ceil(ratio);
+        let host = &mut s.scores_host;
+        host.clear();
+        host.extend_from_slice(&s.scores_pinned.as_slice()[..nb_blocks]);
+        if !n_cached.is_multiple_of(ratio) {
+            // the reference's +1e9 tail-block bias, as an f32 add on the last block
+            let last = host.len() - 1;
+            host[last] += 1e9f32;
+        }
+        let sel = qsa_select::cells_from_blocks(host, ratio, n_cached, width);
+        if sel.len() != width {
+            return Err(ModelError(format!(
+                "qsa selection returned {} cells, expected {width}",
+                sel.len()
+            )));
+        }
+        note_selection(host, &sel, ratio);
+        qsa_select::dump_selection(pos, n_cached, host, &sel);
+        // pinned upload of the cell list; the compute stream orders it before the
+        // attention kernel that reads it
+        s.cells_pinned.as_mut_slice()[..width].copy_from_slice(&sel);
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                s.cells.cu_deviceptr(),
+                s.cells_pinned.as_ptr(),
+                width * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("qsa cells h2d: {e:?}")))?;
+        n_attend = width;
+    }
+    let cell_buf = if select { &s.cells } else { &s.cells_empty };
     k.attend_dense(
         gpu,
         &s.qg,
         kbuf,
         vbuf,
+        cell_buf,
         &mut s.attn_gated,
-        (pos + 1) as u32,
+        n_attend as u32,
         a.n_head as u32,
         a.n_head_kv as u32,
         a.gqa_group as u32,

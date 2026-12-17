@@ -102,11 +102,11 @@ inferram serve --weights T [--engram E] [--backend cpu|nvidia] [--host H] [--por
 `--backend` selects the compute backend (default `cpu`). The `nvidia` backend needs a
 build with `--features nvidia` (pulls in NVIDIA's `cuda-core` runtime; requires libclang
 to build): decode forward pass, VRAM residency for the non-expert weights, a byte-budgeted
-LRU expert cache over the mmap with background prefill, and device sessions. It is decode
-only (no batched prefill) and its attention is dense, so a session is capped at **2051
-cached cells** until QSA selection lands on GPU - `serve`/`generate` clamp `--ctx` to that
-and print a note, so long GPU turns end at `finish_reason: length` rather than erroring
-mid-answer. The CPU backend has no such cap.
+LRU expert cache over the mmap with background prefill, the QSA indexer (device block
+scoring, host cell selection) and device sessions. It is decode only - there is no batched
+prefill, so feeding a long prompt costs one token each (~25 tok/s on an RTX 5070 Ti);
+`session_bytes` must fit the VRAM free at session creation, and a `--ctx` that does not is
+refused with both numbers in the message.
 
 VRAM: the expert-cache budget is measured from what the driver reports **free** after the
 context, the resident weights and the session exist, minus `--vram-reserve-mib` (default
@@ -116,13 +116,16 @@ One backend per process - there is no live backend switching.
 `generate` prints `ids:` (the sampled stream, stop token excluded), `reasoning:` when the model
 emitted a think block, `text:` (the answer) and a `finished: stop|length` line on stderr.
 
-Context: default `--ctx 16384`; the full model context length is supported (up to
-`context_length` from the artifact, 1M positions) on the CPU backend; the nvidia backend
-currently serves up to 2051 positions (see above). Full-attention layers use **QSA sparse
-attention** (lightning indexer: blocks of 4 positions pooled/normed/roped, scored per indexer
-head, top-2051 cells selected per step; below ~2051 cached cells the selection covers every
-cell, i.e. dense attention exactly). The KV cache stores **f16** (converted on read), halving
-the long-context footprint. Caps beyond `context_length` are rejected at session creation.
+Context: default `--ctx 16384`, on both backends, up to `context_length` from the artifact
+(1M positions) as far as VRAM allows. Full-attention layers use **QSA sparse attention**
+(lightning indexer: blocks of 4 positions pooled/normed/roped, scored per indexer head,
+top-2051 cells selected per step; below ~2051 cached cells the selection covers every cell,
+i.e. dense attention exactly). On GPU the pooling and scoring run on device and the top-k
+runs on the host through the same ordering code (`backend::qsa_select`), so the two backends
+select the same cells. The KV cache stores **f16** (converted on read), halving the
+long-context footprint; past the threshold the attention kernel reads selected rows through a
+cell list instead of walking the cache. Caps beyond `context_length` are rejected at session
+creation.
 
 Performance knobs: `INFERRAM_THREADS=N` overrides the pool size (default: physical cores -
 SMT siblings hurt this dequant-bound workload); `INFERRAM_PHASES=1` dumps per-phase forward
@@ -173,7 +176,9 @@ INFERRAM_LONG_CTX=1 cargo test --release --test long_ctx          # QSA smoke, 2
 
 Env overrides: `INFERRAM_GGUF`, `INFERRAM_ENGRAM`, `INFERRAM_GOLDEN`, `INFERRAM_THREADS`,
 `INFERRAM_PHASES`, `INFERRAM_LONG_CTX`, `INFERRAM_LONG_TOKENS`, `INFERRAM_INCLUDE_LONG`,
-`INFERRAM_STATS` (per-request backend counters in `generate` and in `serve`).
+`INFERRAM_STATS` (per-request backend counters in `generate` and in `serve`),
+`INFERRAM_QSA_DUMP` (trace device selections to a file), `INFERRAM_NVIDIA_CROSSOVER` +
+`INFERRAM_CROSSOVER_TOKENS` (the ~5 min CPU/GPU 2051-cell crossover comparison).
 GPU probes (need a free card): `INFERRAM_NVIDIA_TEST=1 CUDA_VISIBLE_DEVICES=1 cargo test
 --release --features nvidia --test nvidia_load -- --nocapture` (load + cache accounting),
 `INFERRAM_VRAM_PROBE=1 ... -- nvidia_vram_wall` (where the driver actually refuses memory -
@@ -196,7 +201,8 @@ Synthetic kernel probes (no model files needed): `cargo test --release --test qs
   pressure), `expert_cache.rs` (pure LRU bookkeeping + stats), `session.rs` (device
   KV/GDN/indexer/PLE state), `device.rs` (context + compute/copy streams, free-VRAM
   measurement and the cache capacity rule), `forward.rs` (per-token decode graph).
-  Not on GPU yet: batched prefill, QSA selection beyond 2051 cells, MTP.
+  `forward.rs` also keeps the selection diagnostics (`INFERRAM_QSA_DUMP=<file>` traces
+  per-step block scores and selected cells). Not on GPU yet: batched prefill, MTP.
 - `src/arch.rs` - model config from GGUF metadata
 - `src/tokenizer.rs`, `src/template.rs`, `src/unicode_tables.rs` - BPE tokenizer + chat template
   (`StreamEncoder` for prefix-stable streaming text, `AnswerStream` for the reasoning split)

@@ -23,6 +23,7 @@ use crate::backend::cpu::model::ModelError;
 use crate::backend::layout;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::expert_cache::{CacheStats, LruCache};
+use crate::backend::nvidia::forward;
 use crate::backend::nvidia::profile::ExpertProfile;
 use crate::backend::R;
 use crate::gguf::GgufFile;
@@ -259,6 +260,27 @@ impl NvWeights {
         };
         // shared structural validation (same list the CPU backend runs)
         layout::validate_layout(&trunk, engram.as_ref(), &arch)?;
+
+        // The attention kernel's shared-memory score array and the cell buffer are
+        // sized forward::MAX_DENSE_CELLS, which must cover the artifact's selection
+        // width (top_k + ratio - 1). Checking it here turns "new artifact needs a
+        // wider kernel" into a load error instead of a mid-generation failure.
+        if arch.compress_ratios.iter().any(|&r| r > 0) {
+            let ratio_max = arch.compress_ratios.iter().copied().max().unwrap_or(1);
+            let width = arch.indexer_top_k + ratio_max.saturating_sub(1);
+            if width > forward::MAX_DENSE_CELLS {
+                return Err(ModelError(format!(
+                    "QSA selection width {width} (top_k {} + ratio {ratio_max} - 1) exceeds the kernel bound {}; this build cannot serve the artifact",
+                    arch.indexer_top_k, forward::MAX_DENSE_CELLS
+                )));
+            }
+            if arch.indexer_dim == 0 || arch.indexer_n_heads == 0 || arch.indexer_dim > 128 {
+                return Err(ModelError(format!(
+                    "unsupported indexer shape (dim {}, heads {})",
+                    arch.indexer_dim, arch.indexer_n_heads
+                )));
+            }
+        }
 
         let mut resident = HashMap::new();
         let mut resident_f32 = HashMap::new();

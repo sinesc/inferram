@@ -434,6 +434,119 @@ pub fn rope(x: &mut [f32], head_dim: u32, n_rot: u32, pos: u32, theta_scale: f32
         }
     }
 }
+// ---- QSA lightning indexer (block pooling + scoring) ---------------------------
+
+/// Pool one indexer block's raw keys: mean over rows `start..end`, then
+/// `rms_norm(k_norm)`, then rope at the block's FIRST position. Mirrors
+/// `cpu::model::qsa_pool_block` (including the single-thread ascending sum for the
+/// rms scale, so pooled keys match the host within libdevice tolerance).
+/// One block of 256 threads; `dim <= 128` (shared-array size, host-checked).
+#[kernel]
+pub fn indexer_pool(
+    keys: &[f32],         // raw keys, [position][dim]
+    k_norm: &[f32],       // [dim]
+    out: &mut [f32],      // [dim] pooled key row (a row inside the session's blocks buffer)
+    start: u32,           // first row of the block
+    end: u32,             // one past the last present row
+    dim: u32,
+    eps: f32,
+    theta_scale: f32,
+    n_rot: u32,
+    rope_pos: u32,        // the block's first position
+) {
+    let tid = thread::index_1d().get() % 256;
+    let d = dim as usize;
+    let rows = (end - start) as usize;
+    static mut X: SharedArray<f32, 128> = SharedArray::UNINIT;
+    static mut SCALE: SharedArray<f32, 1> = SharedArray::UNINIT;
+    if tid < d {
+        // column-wise mean, rows in ascending order (the CPU's loop order)
+        let mut sum = 0.0f32;
+        let mut m = 0;
+        while m < rows {
+            sum += keys[(start as usize + m) * d + tid];
+            m += 1;
+        }
+        // SAFETY: tid < d <= 128 = shared array size
+        unsafe { X[tid] = sum / rows as f32 };
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        // one thread over the dims, squares summed in f64: exactly
+        // cpu::kernels::rms_scale, whose f32-of-f64 mean a plain f32 block
+        // reduction would not reproduce. The pooled keys drive selection, where
+        // agreement with the reference matters more than on any other path.
+        let mut ss = 0.0f64;
+        let mut i = 0;
+        while i < d {
+            // SAFETY: i < d <= 128
+            let v = unsafe { X[i] };
+            ss += (v * v) as f64;
+            i += 1;
+        }
+        let mean = (ss / d as f64) as f32;
+        // SAFETY: single writer, read after the barrier below
+        unsafe { SCALE[0] = 1.0 / (mean + eps).sqrt() };
+    }
+    thread::sync_threads();
+    if tid < d {
+        // SAFETY: barrier above; tid < d <= 128
+        let s = unsafe { SCALE[0] };
+        // rms_norm_gamma operand order: x * scale * gamma
+        out[tid] = unsafe { X[tid] } * s * k_norm[tid];
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        // NEOX rope over the first n_rot dims, same theta sequence as `rope`
+        let half = (n_rot / 2) as usize;
+        let mut theta = rope_pos as f32;
+        let mut p = 0;
+        while p < half {
+            let c = theta.cos();
+            let sn = theta.sin();
+            let x0 = out[p];
+            let x1 = out[p + half];
+            out[p] = x0 * c - x1 * sn;
+            out[p + half] = x0 * sn + x1 * c;
+            theta *= theta_scale;
+            p += 1;
+        }
+    }
+}
+
+/// Score pooled indexer blocks against the query:
+/// `scores[b] = sum_h relu(dot(q_h, block_b))` - relu per head, then summed, the
+/// reference's order. One thread per block with heads and dims ascending, so the
+/// accumulation sequence matches `cpu::model::qsa_score_and_select`'s `score_of`.
+/// Selection itself runs on the host (`qsa_select::cells_from_blocks`); the partial
+/// tail block's `+1e9` bias is applied there, not here.
+#[kernel]
+pub fn indexer_score(
+    blocks: &[f32],       // [n_blocks][dim] pooled block keys
+    q_idx: &[f32],        // [n_heads][dim] normed + roped query
+    scores: &mut [f32],   // [n_blocks]
+    n_heads: u32,
+    dim: u32,
+) {
+    let t = thread::index_1d().get();
+    if t < scores.len() {
+        let d = dim as usize;
+        let mut score = 0.0f32;
+        let mut h = 0;
+        while h < n_heads as usize {
+            let mut dot = 0.0f32;
+            let mut i = 0;
+            while i < d {
+                dot += q_idx[h * d + i] * blocks[t * d + i];
+                i += 1;
+            }
+            score += dot.max(0.0);
+            h += 1;
+        }
+        scores[t] = score;
+    }
+}
+
 // ---- attention (dense decode path; QSA selection beyond 2051 cells is later) ----
 
 /// Block-wide max over 256 threads (two-phase, same shape as block_sum_256).
@@ -563,16 +676,19 @@ pub fn kv_append(
     }
 }
 
-/// Dense causal GQA attention over cells 0..n_cells (the selection-covers-
-/// everything case, n_cells <= 2051). One block (256 threads) per q head:
-/// warp-per-cell score dots, block softmax, per-dim v accumulation, output
-/// gate. `qg` heads must already be normed+roped ([q | gate] interleaved);
-/// KV cache is f16 bits laid out [cell][n_kv * head_dim]. head_dim = 256.
+/// Causal GQA attention over `n_cells` cells of the KV cache. `cells` selects
+/// which: an empty slice is the dense case (cell `c` is cache row `c`, the
+/// selection-covers-everything regime), otherwise `cells[c]` is the cache row for
+/// slot `c` - the QSA-selected set, always ascending and at most 2051 long.
+/// One block (256 threads) per q head: warp-per-cell score dots, block softmax,
+/// per-dim v accumulation, output gate. `qg` heads must already be
+/// normed+roped ([q | gate] interleaved); KV cache is f16 bits [cell][n_kv*hd].
 #[kernel]
 pub fn attend_dense(
     qg: &[f32],
     kv_k: &[u16],
     kv_v: &[u16],
+    cells: &[u32],
     out: &mut [f32],
     n_cells: u32,
     n_head: u32,
@@ -591,6 +707,8 @@ pub fn attend_dense(
     let n_cells = n_cells as usize;
     let kvh = (h / gqa_group as usize) as u32;
     let kq_scale = 1.0 / (HD as f32).sqrt();
+    // uniform for the whole block: one predicate, no duplicated attention body
+    let use_cells = cells.len() > 0;
 
     static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
     static mut SCORES: SharedArray<f32, MAX_CELLS> = SharedArray::UNINIT;
@@ -606,10 +724,12 @@ pub fn attend_dense(
     while c < n_cells {
         let mut partial = 0.0f32;
         let mut j = 0;
+        // the selected cell's cache row (identity when no cell list was passed)
+        let cc = if use_cells { cells[c] as usize } else { c };
         while j < 8 {
             let d = lane * 8 + j;
-            // SAFETY: c < n_cells; d < 256 = head_dim
-            let kb = kv_k[c * n_kv as usize * HD + kvh as usize * HD + d];
+            // SAFETY: c < n_cells <= cells.len(); d < 256 = head_dim
+            let kb = kv_k[cc * n_kv as usize * HD + kvh as usize * HD + d];
             let kf = cuda_device::convert::cvt_f32_f16x2_lo(kb as u32);
             // SAFETY: d < HD = shared size
             partial += unsafe { SQ[d] } * kf;
@@ -662,7 +782,8 @@ pub fn attend_dense(
     while c < n_cells {
         // SAFETY: c < n_cells < MAX_CELLS; dim tid < HD
         let p = unsafe { SCORES[c] };
-        let vb = unsafe { kv_v[c * n_kv as usize * HD + kvh as usize * HD + tid] };
+        let cc = if use_cells { cells[c] as usize } else { c };
+        let vb = unsafe { kv_v[cc * n_kv as usize * HD + kvh as usize * HD + tid] };
         let vf = cuda_device::convert::cvt_f32_f16x2_lo(vb as u32);
         acc += p * vf;
         c += 1;

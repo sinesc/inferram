@@ -530,12 +530,14 @@ fn attention_dense_matches_cpu() {
             HD as u32,
         )
         .expect("kv_append");
+    let no_cells = DeviceBuffer::<u32>::zeroed(&gpu.stream, 0).expect("alloc empty");
     kernels
         .attend_dense(
             &gpu,
             &qg_dev,
             &kvk_dev,
             &kvv_dev,
+            &no_cells,
             &mut out_dev,
             N_CELLS as u32,
             NH as u32,
@@ -633,6 +635,83 @@ fn attention_dense_matches_cpu() {
     }
     eprintln!("attend_dense max rel err: {out_max:.3e}");
     assert!(out_max < 1e-4, "attend_dense diverges: {out_max}");
+
+    // ---- selected-cell attention (the QSA path's indirection) --------------
+    // (a) an identity list must reproduce the dense result bit for bit: the kernel
+    // only changes which cache row a slot reads, never the arithmetic.
+    let ident: Vec<u32> = (0..N_CELLS as u32).collect();
+    let ident_dev = DeviceBuffer::<u32>::from_host(&gpu.stream, &ident).expect("upload ident");
+    let mut out_ident = DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * HD).expect("alloc");
+    kernels
+        .attend_dense(
+            &gpu,
+            &qg_dev,
+            &kvk_dev,
+            &kvv_dev,
+            &ident_dev,
+            &mut out_ident,
+            N_CELLS as u32,
+            NH as u32,
+            NKV as u32,
+            GROUP as u32,
+        )
+        .expect("attend ident");
+    let out_ident = out_ident.to_host_vec(&gpu.stream).expect("d2h");
+    let diffs = (0..out_gpu.len())
+        .filter(|&i| out_ident[i].to_bits() != out_gpu[i].to_bits())
+        .count();
+    assert_eq!(diffs, 0, "identity cell list changed the dense output");
+    eprintln!("attend_dense(identity cells): bit-identical to the dense run");
+
+    // (b) a real subset (ascending, with holes, like cells_from_blocks returns)
+    let sel: Vec<u32> = (0..N_CELLS as u32).filter(|&c| c % 3 != 1).collect();
+    let sel_dev = DeviceBuffer::<u32>::from_host(&gpu.stream, &sel).expect("upload cells");
+    let mut out_sel_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * HD).expect("alloc");
+    kernels
+        .attend_dense(
+            &gpu,
+            &qg_dev,
+            &kvk_dev,
+            &kvv_dev,
+            &sel_dev,
+            &mut out_sel_dev,
+            sel.len() as u32,
+            NH as u32,
+            NKV as u32,
+            GROUP as u32,
+        )
+        .expect("attend sel");
+    let out_sel_gpu = out_sel_dev.to_host_vec(&gpu.stream).expect("d2h");
+
+    let mut scores_sel = vec![0.0f32; sel.len()];
+    let mut out_sel_cpu = vec![0.0f32; NH * HD];
+    for h in 0..NH {
+        let kvh = h / GROUP;
+        for (j, &cc) in sel.iter().enumerate() {
+            let cb = cc as usize * NKV * HD + kvh * HD;
+            let mut dot = 0.0f32;
+            for i in 0..HD {
+                dot += q_cpu[h * 2 * HD + i] * fp16_to_fp32(kv_k[cb + i]);
+            }
+            scores_sel[j] = dot * kq_scale;
+        }
+        inferram::backend::cpu::kernels::softmax(&mut scores_sel);
+        for i in 0..HD {
+            let mut acc = 0.0f32;
+            for (j, &cc) in sel.iter().enumerate() {
+                let cb = cc as usize * NKV * HD + kvh * HD;
+                acc += scores_sel[j] * fp16_to_fp32(kv_v[cb + i]);
+            }
+            let gate = q_cpu[h * 2 * HD + HD + i];
+            out_sel_cpu[h * HD + i] = acc * sigmoid(gate);
+        }
+    }
+    let sel_max = max_rel_err(&out_sel_cpu, &out_sel_gpu);
+    eprintln!("attend_dense(selected cells) max rel err: {sel_max:.3e}");
+    assert!(
+        sel_max < 1e-4,
+        "selected-cell attention diverges: {sel_max}"
+    );
 
     eprintln!("PASS attention_dense_matches_cpu");
 }
@@ -1534,4 +1613,227 @@ fn moe_gateup_silu_q4k_matches_reference() {
     eprintln!("moe_gateup_silu_q4k max rel err: {err:.3e}");
     assert!(err < 1e-4, "fused gateup+silu diverges: {err}");
     eprintln!("PASS moe_gateup_silu_q4k_matches_reference");
+}
+
+/// QSA indexer kernels vs the CPU reference: block pooling, block scoring, and the
+/// cell selection that consumes them. The selection agreement is the point - a
+/// different cell set changes the attention output and can change a sampled token -
+/// so this compares `qsa_select::cells_from_blocks` on device-computed scores against
+/// `cpu::model::qsa_score_and_select` on the same data.
+#[test]
+fn qsa_indexer_matches_cpu() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::cpu::kernels::{rms_norm_gamma, rope_text};
+    use inferram::backend::cpu::model::{qsa_pool_block, qsa_score_and_select};
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+    use inferram::backend::nvidia::session::n_blocks;
+    use inferram::backend::qsa_select::cells_from_blocks;
+
+    const DIM: usize = 128;
+    const NH: usize = 4;
+    const R: usize = 4;
+    const N_ROT: usize = 64;
+    // 16 full blocks plus a 3-cell tail, so both pooling paths are exercised
+    const N_POS: usize = 67;
+    const WIDTH: usize = 20;
+    const EPS: f32 = 1e-6;
+    const TS: f32 = 0.001f32;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let rand = |n: usize, seed: u32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    };
+
+    let keys = rand(N_POS * DIM, 4711);
+    let k_norm = {
+        let mut v = rand(DIM, 4712);
+        for x in v.iter_mut() {
+            *x = 0.5 + x.abs();
+        }
+        v
+    };
+    let q_raw = rand(NH * DIM, 4713);
+    let q_norm = {
+        let mut v = rand(DIM, 4714);
+        for x in v.iter_mut() {
+            *x = 0.5 + x.abs();
+        }
+        v
+    };
+
+    // ---- host reference: query prep + pooled blocks ------------------------
+    let mut q_idx = vec![0.0f32; NH * DIM];
+    for h in 0..NH {
+        let mut t = vec![0.0f32; DIM];
+        rms_norm_gamma(&q_raw[h * DIM..(h + 1) * DIM], &q_norm, EPS, &mut t);
+        rope_text(&mut t, N_POS - 1, TS, N_ROT);
+        q_idx[h * DIM..(h + 1) * DIM].copy_from_slice(&t);
+    }
+    let n_full = N_POS / R;
+    let nb = n_blocks(N_POS, R);
+    let mut blocks = vec![0.0f32; nb * DIM];
+    for blk in 0..n_full {
+        qsa_pool_block(
+            &keys,
+            blk * R,
+            (blk + 1) * R,
+            &k_norm,
+            &mut blocks[blk * DIM..(blk + 1) * DIM],
+            EPS,
+            TS,
+            N_ROT,
+        );
+    }
+    // the tail block's own row (slot n_full), as the device path writes it
+    qsa_pool_block(
+        &keys,
+        n_full * R,
+        N_POS,
+        &k_norm,
+        &mut blocks[n_full * DIM..(n_full + 1) * DIM],
+        EPS,
+        TS,
+        N_ROT,
+    );
+
+    // ---- device: pool every block into its row ----------------------------
+    let keys_dev = DeviceBuffer::<f32>::from_host(&gpu.stream, &keys).expect("upload keys");
+    let knorm_dev = DeviceBuffer::<f32>::from_host(&gpu.stream, &k_norm).expect("upload kn");
+    let blocks_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, nb * DIM).expect("alloc blocks");
+    for blk in 0..nb {
+        let start = blk * R;
+        let end = ((blk + 1) * R).min(N_POS);
+        kernels
+            .indexer_pool(
+                &gpu,
+                &keys_dev,
+                &knorm_dev,
+                blocks_dev.cu_deviceptr() + (blk * DIM * 4) as u64,
+                DIM,
+                start as u32,
+                end as u32,
+                DIM as u32,
+                EPS,
+                TS,
+                N_ROT as u32,
+                start as u32,
+            )
+            .expect("indexer_pool");
+    }
+    let blocks_gpu = blocks_dev.to_host_vec(&gpu.stream).expect("d2h blocks");
+    let pool_err = max_rel_err(&blocks, &blocks_gpu);
+    let pool_abs = blocks
+        .iter()
+        .zip(&blocks_gpu)
+        .fold(0.0f32, |m, (&c, &g)| m.max((c - g).abs()));
+    eprintln!("indexer_pool max rel err: {pool_err:.3e} | max abs err: {pool_abs:.3e}");
+    // the pooled row is unit-scaled before rope, so absolute error is the honest
+    // measure: relative error inflates where the rotation cancels
+    assert!(pool_abs < 1e-5, "indexer_pool diverges (abs): {pool_abs}");
+    assert!(pool_err < 1e-4, "indexer_pool diverges (rel): {pool_err}");
+
+    // ---- device: score the blocks -----------------------------------------
+    let q_dev = DeviceBuffer::<f32>::from_host(&gpu.stream, &q_idx).expect("upload q");
+    let mut scores_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, nb).expect("alloc scores");
+    kernels
+        .indexer_score(
+            &gpu,
+            blocks_dev.cu_deviceptr(),
+            blocks_dev.len(),
+            &q_dev,
+            &mut scores_dev,
+            nb as u32,
+            NH as u32,
+            DIM as u32,
+        )
+        .expect("indexer_score");
+    let scores_gpu = scores_dev.to_host_vec(&gpu.stream).expect("d2h scores");
+
+    // host scores, the reference way: relu(dot) summed over heads, tail biased
+    let score_of = |bk: &[f32]| -> f32 {
+        let mut acc = 0.0f32;
+        for h in 0..NH {
+            let mut dot = 0.0f32;
+            for i in 0..DIM {
+                dot += q_idx[h * DIM + i] * bk[i];
+            }
+            acc += dot.max(0.0);
+        }
+        acc
+    };
+    let mut scores_host = vec![0.0f32; nb];
+    for blk in 0..nb {
+        scores_host[blk] = score_of(&blocks[blk * DIM..(blk + 1) * DIM]);
+    }
+    let score_err = max_rel_err(&scores_host, &scores_gpu);
+    eprintln!("indexer_score max rel err: {score_err:.3e}");
+    assert!(score_err < 1e-4, "indexer_score diverges: {score_err}");
+    // the order scores are consumed in must survive the rounding differences
+    let ord_host = order_desc(&scores_host);
+    let ord_gpu = order_desc(&scores_gpu);
+    assert_eq!(
+        ord_host, ord_gpu,
+        "score ranking changed between host and device"
+    );
+
+    // ---- selection agreement ----------------------------------------------
+    // the CPU reference selects from raw keys + blocks + query, with its own tail
+    // pooling and the +1e9 bias
+    let sel_cpu = qsa_score_and_select(
+        &keys, &blocks, &q_idx, &k_norm, NH, DIM, R, N_POS, WIDTH, EPS, TS, N_ROT,
+    );
+    let mut biased = scores_gpu.clone();
+    if !N_POS.is_multiple_of(R) {
+        biased[nb - 1] += 1e9f32;
+    }
+    let sel_from_device_scores = cells_from_blocks(&biased, R, N_POS, WIDTH);
+    let sel_from_host_scores = cells_from_blocks(
+        &{
+            let mut b = scores_host.clone();
+            if !N_POS.is_multiple_of(R) {
+                b[nb - 1] += 1e9f32;
+            }
+            b
+        },
+        R,
+        N_POS,
+        WIDTH,
+    );
+    assert_eq!(
+        sel_from_host_scores, sel_cpu,
+        "cells_from_blocks disagrees with the CPU reference"
+    );
+    assert_eq!(
+        sel_from_device_scores, sel_cpu,
+        "device scores select a different cell set (tie? check margins)"
+    );
+    assert_eq!(sel_cpu.len(), WIDTH);
+    assert!(sel_cpu.windows(2).all(|w| w[0] < w[1]));
+    // the tail cells are always in (the +1e9 bias)
+    for c in n_full * R..N_POS {
+        assert!(sel_cpu.contains(&(c as u32)), "tail cell {c} missing");
+    }
+    eprintln!("qsa selection: {WIDTH} cells over {N_POS} positions match the CPU reference");
+    eprintln!("PASS qsa_indexer_matches_cpu");
+}
+
+/// Indices sorted by (value desc, index asc): the order selection consumes.
+fn order_desc(v: &[f32]) -> Vec<usize> {
+    let mut o: Vec<usize> = (0..v.len()).collect();
+    o.sort_by(|&a, &b| {
+        v[b].partial_cmp(&v[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .cmp(&a.cmp(&b))
+    });
+    o
 }

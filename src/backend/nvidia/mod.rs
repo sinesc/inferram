@@ -83,17 +83,7 @@ impl Backend for NvidiaBackend {
     fn set_prefill_batch(&mut self, _n: usize) {
         // batched prefill is a P5 concern; single-token chunks for now
     }
-    fn context_limit(&self) -> Option<(usize, &'static str)> {
-        Some((
-            forward::MAX_DENSE_CELLS,
-            "dense attention only; QSA selection is not on the GPU yet",
-        ))
-    }
     fn new_session(&self, cap: usize) -> R<Box<dyn BackendSession>> {
-        // Capped to what the device attention kernels can serve (the CLI clamps
-        // --ctx to the same number and says so); a session longer than this could
-        // only ever fail mid-layer. Drop this once the selection path lands.
-        let cap = cap.min(forward::MAX_DENSE_CELLS);
         let sess = session::NvSession::new(&self.weights.arch, cap, &self.weights.gpu)?;
         // The session just took its VRAM, so the expert cache ceiling has to be
         // re-measured against what the driver reports free now. The old rule
@@ -131,7 +121,8 @@ impl Backend for NvidiaBackend {
                 s.cap
             )));
         }
-        let mut fwd = forward::Forward::new(&self.weights.gpu, &self.kernels, &self.weights)?;
+        let mut fwd =
+            forward::Forward::new(&self.weights.gpu, &self.kernels, &self.weights, s.cap)?;
         let mut last = Vec::new();
         for &tok in tokens {
             last = fwd.forward_token(s, tok)?;
@@ -179,6 +170,17 @@ impl Backend for NvidiaBackend {
                 p.held_bytes / mib,
                 self.weights.prefetch_failures()
             ),
+            {
+                let (sels, margin) = forward::qsa_stats();
+                let margin = if margin.is_nan() {
+                    "n/a".to_string()
+                } else {
+                    format!("{margin:.3e}")
+                };
+                format!(
+                    "qsa: {sels} layer-steps served by cell selection | smallest boundary margin {margin}"
+                )
+            },
             self.weights.profile_report(),
         ])
     }

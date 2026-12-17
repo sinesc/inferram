@@ -462,8 +462,31 @@ silence. Parity: 3 goldens token-exact on both backends; fmt, clippy and the ful
 suite clean. The VRAM numbers can be re-measured with
 `INFERRAM_VRAM_PROBE=1 ... --test nvidia_load -- nvidia_vram_wall`.
 
-Remaining gap this exposed (not a defect): QSA selection on GPU. Until it lands, the
-nvidia backend serves at most 2051 cached cells; the CPU backend serves the full window.
+Remaining gap this exposed (not a defect): QSA selection on GPU. It landed in P7
+(`qsa-device-selection-plan.md`); the 2051 clamp described above is gone.
+
+## P7: QSA selection on the GPU (`qsa-device-selection-plan.md`)
+
+Removes the last functional gap from P6b: the nvidia backend now serves the full context
+window. Ten device-side pieces: `indexer_pool` (mean -> rms_norm -> rope, f64 square sum to
+match `rms_scale`), `indexer_score` (per-head relu dots, one thread per block, reference
+accumulation order) and a `cells` indirection added to `attend_dense` (identity list is
+bit-identical to the old dense read). Selection itself runs on the host through
+`backend::qsa_select::select_cells`, which the CPU reference now calls too - one definition of
+the (score desc, index asc) order instead of two that could drift - and the `+1e9` tail bias is
+applied as an f32 add host-side. The block-score D2H is event-gated and overlapped with the
+q/k/v projections (the `moe_step` pattern); measured cost is 24.3 tok/s past the threshold vs
+25.4 before it.
+
+Results: parity token-exact on both backends, crossover lockstep 2179 steps with 0 mismatches,
+GPU runs deterministic, `INFERRAM_QSA_DUMP` traces both backends' selections in one format (that
+is how the one real CPU/GPU divergence was classified as activation drift + a tie: cell sets
+agree exactly in the first three QSA layers and degrade with depth). `Backend::context_limit`
+is unused by nvidia again; `NvSession::new` refuses a `cap` that does not fit free VRAM with
+both numbers in the message. Also fixed here: `nvidia_load_and_cache`'s pool assertion, which
+had been unsatisfiable since P6b (cap 0 evicts the blob still held by its consumer).
+
+Still not on GPU: batched prefill (long prompts are fed one token at a time) and MTP.
 
 ## Resolved questions
 

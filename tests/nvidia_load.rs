@@ -112,12 +112,29 @@ fn nvidia_load_and_cache() {
     // out-of-range expert is a clean error
     assert!(w.expert_blob(0, n_expert as u32).is_err());
 
-    // recycling: hold the cache to nothing at all, then stream experts through it
-    // so every load evicts. Upload buffers must come back off the free list
-    // instead of being allocated per upload - that allocator churn is what the
-    // pool exists to remove.
+    // First the degenerate cap: a reservation larger than the card must saturate
+    // to zero and still serve blobs. Nothing can be pooled here - `insert` evicts
+    // the blob it was just given, and that blob is still borrowed by its consumer,
+    // so recycling it would free memory that is in use. Correct behaviour, but it
+    // proves nothing about the pool, which is why the real check follows.
     w.resize_cache(usize::MAX / 4, false);
     assert_eq!(w.cache_cap(), 0, "a huge reservation must saturate the cap");
+    let _ = w.expert_blob(1, 0).expect("expert blob with a zero cap");
+
+    // recycling: hold the cache to a couple of blobs and stream 48 experts through
+    // it, so every load evicts the *previous* blob - which by then has no other
+    // reference. Upload buffers must come back off the free list instead of being
+    // allocated per upload; that allocator churn is what the pool exists to remove.
+    let one = first_size;
+    // measure the unreserved capacity, then reserve all but two blobs of it
+    w.resize_cache(0, false);
+    let open_cap = w.cache_cap();
+    w.resize_cache(open_cap.saturating_sub(2 * one), false);
+    let cap = w.cache_cap();
+    assert!(
+        cap >= one && cap < 12 * one,
+        "expected a cap of a few blobs, got {cap} (blob {one})"
+    );
     for e in 0..48 {
         let _ = w.expert_blob(1, e).expect("expert blob under pressure");
     }
@@ -132,10 +149,17 @@ fn nvidia_load_and_cache() {
         ps.held_bytes as f64 / mib
     );
     assert!(cs.evictions > 0, "expected evictions under the tiny cap");
-    assert!(ps.reuses > 0, "evicted buffers were never recycled");
+    // every evicted blob hands back 3 buffers, so at least half of the 144 uploads
+    // should have been served from the pool rather than the allocator
     assert!(
-        ps.allocs < 48 * 3,
-        "pool absorbed no allocations ({} of {})",
+        ps.reuses >= 3 * 24,
+        "pool recycled only {} of {} uploads",
+        ps.reuses,
+        48 * 3
+    );
+    assert!(
+        ps.allocs < 48 * 3 / 2,
+        "allocator churn survived pooling ({} of {})",
         ps.allocs,
         48 * 3
     );
