@@ -77,10 +77,13 @@ struct Scratch {
     /// marks the selection D2H complete on the compute stream
     sel_event: CudaEvent,
     weights_m: DeviceBuffer<f32>,
+    /// [n_expert_used * n_ff_exp] fused gateup output / down input
     act: DeviceBuffer<f32>,
-    upv: DeviceBuffer<f32>,
-    down_o: DeviceBuffer<f32>,
     contribs: DeviceBuffer<f32>,
+    /// per-(layer, expert-slot) gate/up/down base pointers for the fused kernels
+    expert_table: DeviceBuffer<u64>,
+    /// pinned H2D staging for the per-layer expert-table slice
+    table_pinned: PinnedHostBuffer<u64>,
     g_sh: DeviceBuffer<f32>,
     u_sh: DeviceBuffer<f32>,
     sh: DeviceBuffer<f32>,
@@ -148,10 +151,12 @@ impl<'a> Forward<'a> {
                 .new_event()
                 .map_err(|e| ModelError(format!("sel event: {e:?}")))?,
             weights_m: alloc_f(gpu, a.n_expert_used)?,
-            act: alloc_f(gpu, a.n_ff_exp)?,
-            upv: alloc_f(gpu, a.n_ff_exp)?,
-            down_o: alloc_f(gpu, a.n_embd)?,
+            act: alloc_f(gpu, a.n_expert_used * a.n_ff_exp)?,
             contribs: alloc_f(gpu, a.n_expert_used * a.n_embd)?,
+            expert_table: DeviceBuffer::<u64>::zeroed(&gpu.stream, a.n_layer * a.n_expert_used * 3)
+                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
+            table_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, a.n_layer * a.n_expert_used * 3)
+                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
             g_sh: alloc_f(gpu, a.n_ff_shexp)?,
             u_sh: alloc_f(gpu, a.n_ff_shexp)?,
             sh: alloc_f(gpu, a.n_embd)?,
@@ -684,44 +689,48 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
     assert!(a.n_expert_used <= sel_ids.len());
     sel_ids[..a.n_expert_used].copy_from_slice(&s.sel_pinned.as_slice()[..a.n_expert_used]);
 
-    // Unsloth Dynamic: expert formats vary per layer. All the formats below
-    // are 256 elements/block, so the block counts are dtype-independent.
-    let (gd, ud, dd) = w.expert_dtypes(il as u32)?;
-    let gu_nb = (a.n_embd / 256) as u32;
-    let dn_nb = (a.n_ff_exp / 256) as u32;
-    for (ei, &expert) in sel_ids[..a.n_expert_used].iter().enumerate() {
+    // Resolve the selected experts (LRU; each miss uploads and stream-waits
+    // internally), then publish their base pointers into the per-layer slice
+    // of the expert table so the fused kernels indirection through it. The
+    // small H2D is stream-ordered ahead of the kernel launches below. The
+    // fused kernels hardcode 8 experts (qwen4exp n_expert_used).
+    let (gd, _, dd) = w.expert_dtypes(il as u32)?;
+    let nused = a.n_expert_used;
+    let stride = nused * 3;
+    let off = il * stride;
+    let mut tvals = [0u64; 24];
+    for (ei, &expert) in sel_ids[..nused].iter().enumerate() {
         let blob = w.expert_blob(il as u32, expert)?;
-        // dtype ids in this artifact family: 12 = Q4_K, 13 = Q5_K,
-        // 14 = Q6_K, 23 = IQ4_XS
-        match gd {
-            23 => k.iq4xs_gemv(gpu, &blob.gate, &s.mixed, &mut s.act, gu_nb)?,
-            12 => k.q4k_gemv(gpu, &blob.gate, &s.mixed, &mut s.act, gu_nb)?,
-            13 => k.q5k_gemv(gpu, &blob.gate, &s.mixed, &mut s.act, gu_nb)?,
-            d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
-        }
-        match ud {
-            23 => k.iq4xs_gemv(gpu, &blob.up, &s.mixed, &mut s.upv, gu_nb)?,
-            12 => k.q4k_gemv(gpu, &blob.up, &s.mixed, &mut s.upv, gu_nb)?,
-            13 => k.q5k_gemv(gpu, &blob.up, &s.mixed, &mut s.upv, gu_nb)?,
-            d => return Err(ModelError(format!("unsupported expert up dtype {d}"))),
-        }
-        k.silu_mul(gpu, &mut s.act, &s.upv)?;
-        match dd {
-            13 => k.q5k_gemv(gpu, &blob.down, &s.act, &mut s.down_o, dn_nb)?,
-            14 => k.q6k_gemv(gpu, &blob.down, &s.act, &mut s.down_o, dn_nb)?,
-            d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
-        }
-        // contribs slot ei = raw down_o (weighted_add applies the weights in
-        // top-k order, matching the CPU's sequential accumulation)
-        unsafe {
-            cuda_core::memory::memcpy_dtod_async(
-                s.contribs.cu_deviceptr() + (ei * a.n_embd * 4) as u64,
-                s.down_o.cu_deviceptr(),
-                a.n_embd * 4,
-                gpu.stream.cu_stream(),
-            )
-        }
-        .map_err(|e| ModelError(format!("contrib copy: {e:?}")))?;
+        tvals[ei * 3] = blob.gate.cu_deviceptr();
+        tvals[ei * 3 + 1] = blob.up.cu_deviceptr();
+        tvals[ei * 3 + 2] = blob.down.cu_deviceptr();
+    }
+    s.table_pinned.as_mut_slice()[off..off + stride].copy_from_slice(&tvals[..stride]);
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            s.expert_table.cu_deviceptr() + (off * 8) as u64,
+            s.table_pinned.as_slice()[off..].as_ptr(),
+            stride * 8,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("table h2d: {e:?}")))?;
+
+    // dtype ids in this artifact family: 12 = Q4_K, 13 = Q5_K, 14 = Q6_K,
+    // 23 = IQ4_XS. gate/up share a dtype per layer (Unsloth Dynamic); the
+    // fused gateup writes act[expert * n_ff_exp + row] and down writes the
+    // contribs slot directly (weighted_add applies the top-k weights in
+    // selection order, matching the CPU's sequential accumulation).
+    match gd {
+        23 => k.moe_gateup_silu_iq4xs(gpu, &s.expert_table, il as u32, &s.mixed, &mut s.act)?,
+        12 => k.moe_gateup_silu_q4k(gpu, &s.expert_table, il as u32, &s.mixed, &mut s.act)?,
+        13 => k.moe_gateup_silu_q5k(gpu, &s.expert_table, il as u32, &s.mixed, &mut s.act)?,
+        d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
+    }
+    match dd {
+        13 => k.moe_down_q5k(gpu, &s.expert_table, il as u32, &s.act, &mut s.contribs)?,
+        14 => k.moe_down_q6k(gpu, &s.expert_table, il as u32, &s.act, &mut s.contribs)?,
+        d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
     }
     k.weighted_add(
         gpu,

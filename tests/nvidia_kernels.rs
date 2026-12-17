@@ -1437,3 +1437,101 @@ fn embedding_ple_matches_cpu() {
     let _ = EPS;
     eprintln!("PASS embedding_ple_matches_cpu");
 }
+
+#[test]
+fn moe_gateup_silu_q4k_matches_reference() {
+    if skip_msg() {
+        return;
+    }
+    // Fixed geometry for qwen4exp: n_embd = 2048 (8 Q4_K super-blocks per
+    // row), n_ff_exp = 512 output rows per expert, 8 experts.
+    const NEXP: usize = 8;
+    const ROWS: usize = 512;
+    const NIN: usize = 2048;
+    const SB: usize = NIN / 256; // 8 super-blocks per row
+    const BLOB: usize = ROWS * SB * 144;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+
+    // splitmix-style hash for reproducible pseudo-random bytes / values
+    let hash = |mut x: u64| -> u64 {
+        x = x.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    };
+
+    // Random Q4_K blobs with distinct data per expert/slot. Force the f16
+    // scale fields (d, dmin) to 1.0 so random bits cannot produce NaN/Inf.
+    let mut gate_dev = Vec::new();
+    let mut up_dev = Vec::new();
+    for e in 0..NEXP {
+        for which in [0u64, 1] {
+            let seed = (e as u64) * 2 + which;
+            let mut blob = vec![0u8; BLOB];
+            for (i, b) in blob.iter_mut().enumerate() {
+                *b = (hash((i as u64) ^ (seed << 40)) & 0xFF) as u8;
+            }
+            for sb in 0..(ROWS * SB) {
+                let o = sb * 144;
+                blob[o] = 0x00;
+                blob[o + 1] = 0x3C; // d = f16 1.0 (LE)
+                blob[o + 2] = 0x00;
+                blob[o + 3] = 0x3C; // dmin = f16 1.0 (LE)
+            }
+            let dev = DeviceBuffer::from_host(&gpu.stream, &blob).expect("h2d blob");
+            if which == 0 {
+                gate_dev.push(dev);
+            } else {
+                up_dev.push(dev);
+            }
+        }
+    }
+
+    // Expert table for layer 0: per selection slot, the gate/up base pointers
+    // (down is unused by this kernel).
+    let mut table_vals: Vec<u64> = Vec::with_capacity(NEXP * 3);
+    for e in 0..NEXP {
+        table_vals.push(gate_dev[e].cu_deviceptr());
+        table_vals.push(up_dev[e].cu_deviceptr());
+        table_vals.push(0);
+    }
+    let table = DeviceBuffer::from_host(&gpu.stream, &table_vals).expect("h2d table");
+
+    let x: Vec<f32> = (0..NIN)
+        .map(|i| (hash((i as u64) ^ 0x5151) % 2000) as f32 / 1000.0 - 1.0)
+        .collect();
+    let x_dev = DeviceBuffer::from_host(&gpu.stream, &x).expect("h2d x");
+
+    let mut act = DeviceBuffer::<f32>::zeroed(&gpu.stream, NEXP * ROWS).expect("alloc act");
+    kernels
+        .moe_gateup_silu_q4k(&gpu, &table, 0, &x_dev, &mut act)
+        .expect("gateup");
+    let act_gpu = act.to_host_vec(&gpu.stream).expect("d2h act");
+
+    // Reference: per-expert q4k_gemv (exact same dequant), then host silu(g)*u.
+    let mut act_ref = vec![0.0f32; NEXP * ROWS];
+    for e in 0..NEXP {
+        let mut g = DeviceBuffer::<f32>::zeroed(&gpu.stream, ROWS).expect("alloc g");
+        let mut u = DeviceBuffer::<f32>::zeroed(&gpu.stream, ROWS).expect("alloc u");
+        kernels
+            .q4k_gemv(&gpu, &gate_dev[e], &x_dev, &mut g, SB as u32)
+            .expect("ref gate");
+        kernels
+            .q4k_gemv(&gpu, &up_dev[e], &x_dev, &mut u, SB as u32)
+            .expect("ref up");
+        let g_ref = g.to_host_vec(&gpu.stream).expect("d2h g");
+        let u_ref = u.to_host_vec(&gpu.stream).expect("d2h u");
+        for r in 0..ROWS {
+            let gv = g_ref[r];
+            act_ref[e * ROWS + r] = gv * (1.0 / (1.0 + (-gv).exp())) * u_ref[r];
+        }
+    }
+
+    let err = max_rel_err(&act_ref, &act_gpu);
+    eprintln!("moe_gateup_silu_q4k max rel err: {err:.3e}");
+    assert!(err < 1e-4, "fused gateup+silu diverges: {err}");
+    eprintln!("PASS moe_gateup_silu_q4k_matches_reference");
+}

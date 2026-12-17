@@ -50,6 +50,11 @@ pub struct NvKernels {
     sigmoid_mul: Function,
     softmax_1d: Function,
     moe_router_topk: Function,
+    moe_gateup_silu_q4k: Function,
+    moe_gateup_silu_iq4xs: Function,
+    moe_gateup_silu_q5k: Function,
+    moe_down_q5k: Function,
+    moe_down_q6k: Function,
     silu_mul: Function,
     vec_dot: Function,
     weighted_add: Function,
@@ -99,6 +104,11 @@ impl NvKernels {
             sigmoid_mul: resolve("sigmoid_mul")?,
             softmax_1d: resolve("softmax_1d")?,
             moe_router_topk: resolve("moe_router_topk")?,
+            moe_gateup_silu_q4k: resolve("moe_gateup_silu_q4k")?,
+            moe_gateup_silu_iq4xs: resolve("moe_gateup_silu_iq4xs")?,
+            moe_gateup_silu_q5k: resolve("moe_gateup_silu_q5k")?,
+            moe_down_q5k: resolve("moe_down_q5k")?,
+            moe_down_q6k: resolve("moe_down_q6k")?,
             silu_mul: resolve("silu_mul")?,
             vec_dot: resolve("vec_dot")?,
             weighted_add: resolve("weighted_add")?,
@@ -1030,6 +1040,204 @@ impl NvKernels {
             (&mut p_k as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_router_topk, 1, &mut params)
+    }
+
+    /// Fused gate+up+silu for all 8 experts of one MoE layer (Q4_K variant).
+    /// Fixed geometry (qwen4exp): n_embd = 2048, n_ff_exp = 512, 8 experts.
+    /// `table` holds the per-slot gate/up base pointers at
+    /// `[(layer * 8 + e) * 3 + {0,1}]`; see the kernel doc for the layout.
+    pub fn moe_gateup_silu_q4k(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        layer: u32,
+        x: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+    ) -> R<()> {
+        const NEXP: usize = 8;
+        const ROWS: usize = 512;
+        const NIN: usize = 2048;
+        if x.len() < NIN
+            || act.len() < NEXP * ROWS
+            || table.len() < (layer as usize + 1) * NEXP * 3
+        {
+            return Err(ModelError("moe_gateup_silu_q4k: bad shapes".into()));
+        }
+        let blocks = ((NEXP * ROWS) / 32) as u32; // 128
+        let mut p_tp = table.cu_deviceptr();
+        let mut p_tn = table.len();
+        let mut p_layer = layer;
+        let mut p_xp = x.cu_deviceptr();
+        let mut p_xn = x.len();
+        let mut p_ap = act.cu_deviceptr();
+        let mut p_an = act.len();
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tn as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_xp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xn as *mut usize).cast(),
+            (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_an as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_gateup_silu_q4k, blocks, &mut params)
+    }
+
+    /// Fused gate+up+silu for all 8 experts of one MoE layer (IQ4_XS variant).
+    /// Same fixed geometry and table layout as `moe_gateup_silu_q4k`.
+    pub fn moe_gateup_silu_iq4xs(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        layer: u32,
+        x: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+    ) -> R<()> {
+        const NEXP: usize = 8;
+        const ROWS: usize = 512;
+        const NIN: usize = 2048;
+        if x.len() < NIN
+            || act.len() < NEXP * ROWS
+            || table.len() < (layer as usize + 1) * NEXP * 3
+        {
+            return Err(ModelError("moe_gateup_silu_iq4xs: bad shapes".into()));
+        }
+        let blocks = ((NEXP * ROWS) / 32) as u32;
+        let mut p_tp = table.cu_deviceptr();
+        let mut p_tn = table.len();
+        let mut p_layer = layer;
+        let mut p_xp = x.cu_deviceptr();
+        let mut p_xn = x.len();
+        let mut p_ap = act.cu_deviceptr();
+        let mut p_an = act.len();
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tn as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_xp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xn as *mut usize).cast(),
+            (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_an as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_gateup_silu_iq4xs, blocks, &mut params)
+    }
+
+    /// Fused gate+up+silu for all 8 experts of one MoE layer (Q5_K variant).
+    /// Same fixed geometry and table layout as `moe_gateup_silu_q4k`.
+    pub fn moe_gateup_silu_q5k(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        layer: u32,
+        x: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+    ) -> R<()> {
+        const NEXP: usize = 8;
+        const ROWS: usize = 512;
+        const NIN: usize = 2048;
+        if x.len() < NIN
+            || act.len() < NEXP * ROWS
+            || table.len() < (layer as usize + 1) * NEXP * 3
+        {
+            return Err(ModelError("moe_gateup_silu_q5k: bad shapes".into()));
+        }
+        let blocks = ((NEXP * ROWS) / 32) as u32;
+        let mut p_tp = table.cu_deviceptr();
+        let mut p_tn = table.len();
+        let mut p_layer = layer;
+        let mut p_xp = x.cu_deviceptr();
+        let mut p_xn = x.len();
+        let mut p_ap = act.cu_deviceptr();
+        let mut p_an = act.len();
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tn as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_xp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xn as *mut usize).cast(),
+            (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_an as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_gateup_silu_q5k, blocks, &mut params)
+    }
+
+    /// Fused down-proj for all 8 experts of one MoE layer (Q5_K variant),
+    /// writing straight into the contribs slots. Fixed geometry: `act` is
+    /// [8 * 512] (n_ff_exp), `contribs` is [8 * 2048] (n_embd).
+    pub fn moe_down_q5k(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        layer: u32,
+        act: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+    ) -> R<()> {
+        const NEXP: usize = 8;
+        const NIN: usize = 512;
+        const NOUT: usize = 2048;
+        if act.len() < NEXP * NIN
+            || contribs.len() < NEXP * NOUT
+            || table.len() < (layer as usize + 1) * NEXP * 3
+        {
+            return Err(ModelError("moe_down_q5k: bad shapes".into()));
+        }
+        let blocks = ((NEXP * NOUT) / 128) as u32;
+        let mut p_tp = table.cu_deviceptr();
+        let mut p_tn = table.len();
+        let mut p_layer = layer;
+        let mut p_ap = act.cu_deviceptr();
+        let mut p_an = act.len();
+        let mut p_cp = contribs.cu_deviceptr();
+        let mut p_cn = contribs.len();
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tn as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_an as *mut usize).cast(),
+            (&mut p_cp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cn as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_down_q5k, blocks, &mut params)
+    }
+
+    /// Fused down-proj for all 8 experts of one MoE layer (Q6_K variant).
+    /// Same geometry as `moe_down_q5k`.
+    pub fn moe_down_q6k(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        layer: u32,
+        act: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+    ) -> R<()> {
+        const NEXP: usize = 8;
+        const NIN: usize = 512;
+        const NOUT: usize = 2048;
+        if act.len() < NEXP * NIN
+            || contribs.len() < NEXP * NOUT
+            || table.len() < (layer as usize + 1) * NEXP * 3
+        {
+            return Err(ModelError("moe_down_q6k: bad shapes".into()));
+        }
+        let blocks = ((NEXP * NOUT) / 128) as u32;
+        let mut p_tp = table.cu_deviceptr();
+        let mut p_tn = table.len();
+        let mut p_layer = layer;
+        let mut p_ap = act.cu_deviceptr();
+        let mut p_an = act.len();
+        let mut p_cp = contribs.cu_deviceptr();
+        let mut p_cn = contribs.len();
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tn as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_an as *mut usize).cast(),
+            (&mut p_cp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cn as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_down_q6k, blocks, &mut params)
     }
 
     /// In-place `x[i] = silu(x[i]) * y[i]`.
