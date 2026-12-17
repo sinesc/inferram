@@ -54,13 +54,29 @@ pub trait Backend: Send + Sync {
     /// Run `tokens` (non-empty), advancing the session state; returns the
     /// logits of the last token.
     fn forward(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<f32>>;
+    /// Optional one-line-per-entry diagnostic (printed by `generate` when
+    /// INFERRAM_STATS=1). Backends without counters return None.
+    fn stats_lines(&self) -> Option<Vec<String>> {
+        None
+    }
+    /// Persist any learned backend state (nvidia: the expert routing profile).
+    /// Only meaningful when LoadOpts::expert_profile named a file.
+    fn persist(&self) -> R<()> {
+        Ok(())
+    }
 }
 
 /// Load-time options. Backends ignore what does not apply to them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LoadOpts {
     /// MiB of VRAM to leave unallocated (nvidia only).
     pub vram_reserve_mib: usize,
+    /// File holding the routing-frequency profile (nvidia only). Loaded at
+    /// open when it exists - that is what makes background prefill useful from
+    /// the first token of a later run - and written back by `generate`.
+    pub expert_profile: Option<String>,
+    /// Stream profile-ranked experts into VRAM during decode (nvidia only).
+    pub expert_prefill: bool,
 }
 
 impl Default for LoadOpts {
@@ -68,6 +84,8 @@ impl Default for LoadOpts {
         // matches Strata's default --vram-reserve-mib 512
         LoadOpts {
             vram_reserve_mib: 512,
+            expert_profile: None,
+            expert_prefill: true,
         }
     }
 }

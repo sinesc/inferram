@@ -25,6 +25,7 @@ use crate::backend::{BackendKind, BackendSession};
 pub use cuda_core as cuda;
 
 pub mod expert_cache;
+pub mod profile;
 
 #[cfg(feature = "nvidia")]
 pub mod device;
@@ -41,13 +42,31 @@ pub mod weights;
 pub struct NvidiaBackend {
     weights: weights::NvWeights,
     kernels: kernels::NvKernels,
+    /// where `persist` writes the learned routing profile, if configured
+    profile_path: Option<String>,
 }
 
 #[cfg(feature = "nvidia")]
 pub fn open(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<Box<dyn Backend>> {
     let weights = weights::NvWeights::load(trunk, engram, opts.vram_reserve_mib)?;
+    weights.set_prefill_enabled(opts.expert_prefill);
+    if let Some(p) = opts.expert_profile.as_deref() {
+        // A missing file is the normal first run; a mismatched or corrupt one
+        // is worth reporting but must not stop the load, because the profile is
+        // a cache hint and not model data.
+        if std::path::Path::new(p).exists() {
+            match weights.load_expert_profile(std::path::Path::new(p)) {
+                Ok(()) => eprintln!("nvidia: expert profile loaded from {p}"),
+                Err(e) => eprintln!("nvidia: ignoring expert profile {p}: {e}"),
+            }
+        }
+    }
     let kernels = kernels::NvKernels::load(&weights.gpu)?;
-    Ok(Box::new(NvidiaBackend { weights, kernels }))
+    Ok(Box::new(NvidiaBackend {
+        weights,
+        kernels,
+        profile_path: opts.expert_profile.clone(),
+    }))
 }
 
 #[cfg(feature = "nvidia")]
@@ -94,6 +113,41 @@ impl Backend for NvidiaBackend {
             last = fwd.forward_token(s, tok)?;
         }
         Ok(last)
+    }
+    fn persist(&self) -> crate::backend::R<()> {
+        match self.profile_path.as_deref() {
+            Some(p) => self.weights.save_expert_profile(std::path::Path::new(p)),
+            None => Ok(()),
+        }
+    }
+    fn stats_lines(&self) -> Option<Vec<String>> {
+        let c = self.weights.cache_stats();
+        let p = self.weights.pool_stats();
+        let mib = 1024 * 1024;
+        let lookups = c.hits + c.misses;
+        let hit_rate = if lookups > 0 {
+            c.hits as f64 / lookups as f64
+        } else {
+            0.0
+        };
+        Some(vec![
+            format!(
+                "expert cache: hits {} misses {} ({:.1}% hit) evictions {} used {} MiB",
+                c.hits,
+                c.misses,
+                100.0 * hit_rate,
+                c.evictions,
+                self.weights.cache_used() / mib
+            ),
+            format!(
+                "upload pool: reuses {} allocs {} refused {} held {} MiB",
+                p.reuses,
+                p.allocs,
+                p.drops,
+                p.held_bytes / mib
+            ),
+            self.weights.profile_report(),
+        ])
     }
 }
 

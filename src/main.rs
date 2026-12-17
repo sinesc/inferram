@@ -69,6 +69,11 @@ fn main() -> ExitCode {
             eprintln!("  backend needs a build with --features nvidia and a CUDA GPU.");
             eprintln!("  One backend per process.");
             eprintln!("  --vram-reserve-mib (nvidia only, default 512) leaves VRAM unallocated.");
+            eprintln!("  --expert-profile FILE (nvidia only) loads/saves the routing-frequency");
+            eprintln!("    profile that drives background expert prefill; a missing FILE is the");
+            eprintln!("    normal first run and is not an error.");
+            eprintln!("  --expert-prefill on|off (nvidia only, default on) streams profile-ranked");
+            eprintln!("    experts into VRAM on the copy stream during decode.");
             ExitCode::FAILURE
         }
     }
@@ -246,6 +251,8 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut topk: usize = 10;
     let mut backend_kind = BackendKind::Cpu;
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
+    let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
+    let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
 
     let mut i = 0;
     while i < args.len() {
@@ -287,6 +294,21 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--expert-profile" => match next(&mut i) {
+                Some(v) => expert_profile = Some(v),
+                None => {
+                    eprintln!("ERROR: --expert-profile expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--expert-prefill" => match next(&mut i).as_deref() {
+                Some("on") | Some("1") => expert_prefill = true,
+                Some("off") | Some("0") => expert_prefill = false,
+                _ => {
+                    eprintln!("ERROR: --expert-prefill expects on or off");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--topk" => match next(&mut i).and_then(|s| s.parse().ok()) {
                 Some(n) => topk = n,
                 None => {
@@ -322,7 +344,11 @@ fn cmd_forward(args: &[String]) -> ExitCode {
         backend_kind,
         Path::new(&weights),
         engram.as_deref().map(Path::new),
-        &inferram::backend::LoadOpts { vram_reserve_mib },
+        &inferram::backend::LoadOpts {
+            vram_reserve_mib,
+            expert_profile: expert_profile.clone(),
+            expert_prefill,
+        },
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -443,6 +469,8 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut quiet = false;
     let mut backend_kind = BackendKind::Cpu;
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
+    let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
+    let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
 
     let mut i = 0;
     while i < args.len() {
@@ -544,6 +572,21 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--expert-profile" => match next(&mut i) {
+                Some(v) => expert_profile = Some(v),
+                None => {
+                    eprintln!("ERROR: --expert-profile expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--expert-prefill" => match next(&mut i).as_deref() {
+                Some("on") | Some("1") => expert_prefill = true,
+                Some("off") | Some("0") => expert_prefill = false,
+                _ => {
+                    eprintln!("ERROR: --expert-prefill expects on or off");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--quiet" => quiet = true,
             _ => {
                 eprintln!("generate: unknown argument {}", a);
@@ -584,7 +627,11 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         backend_kind,
         Path::new(&weights),
         engram.as_deref().map(Path::new),
-        &inferram::backend::LoadOpts { vram_reserve_mib },
+        &inferram::backend::LoadOpts {
+            vram_reserve_mib,
+            expert_profile: expert_profile.clone(),
+            expert_prefill,
+        },
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -796,6 +843,16 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             inferram::backend::cpu::model::phase_report()
         );
     }
+    if let Err(e) = model.persist() {
+        eprintln!("WARNING: could not save expert profile: {e}");
+    }
+    if std::env::var("INFERRAM_STATS").ok().as_deref() == Some("1") {
+        if let Some(lines) = model.stats_lines() {
+            for l in lines {
+                eprintln!("stats: {l}");
+            }
+        }
+    }
     if std::env::var("INFERRAM_ATTN_PHASES").ok().as_deref() == Some("1") {
         eprintln!(
             "attention breakdown:\n{}",
@@ -821,6 +878,8 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut prefill_batch: Option<usize> = None;
     let mut backend_kind = BackendKind::Cpu;
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
+    let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
+    let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
 
     let mut i = 0;
@@ -869,6 +928,21 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--expert-profile" => match next(&mut i) {
+                Some(v) => expert_profile = Some(v),
+                None => {
+                    eprintln!("ERROR: --expert-profile expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--expert-prefill" => match next(&mut i).as_deref() {
+                Some("on") | Some("1") => expert_prefill = true,
+                Some("off") | Some("0") => expert_prefill = false,
+                _ => {
+                    eprintln!("ERROR: --expert-prefill expects on or off");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--model" => model_name = next(&mut i).unwrap_or_else(|| model_name.clone()),
             _ => {
                 eprintln!("serve: unknown argument {}", a);
@@ -890,7 +964,11 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         backend_kind,
         Path::new(&weights),
         engram.as_deref().map(Path::new),
-        &inferram::backend::LoadOpts { vram_reserve_mib },
+        &inferram::backend::LoadOpts {
+            vram_reserve_mib,
+            expert_profile: expert_profile.clone(),
+            expert_prefill,
+        },
     ) {
         Ok(m) => m,
         Err(e) => {

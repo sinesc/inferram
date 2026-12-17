@@ -13,15 +13,21 @@ pub struct CacheStats {
     pub evicted_bytes: u64,
 }
 
-/// Byte-budgeted LRU cache. `size_of` reports an entry's byte cost; inserts
-/// evict least-recently-used entries until the entry fits.
+/// Byte-budgeted, priority-aware LRU cache. `size_of` reports an entry's byte
+/// cost; inserts evict until the entry fits, preferring the lowest-priority
+/// (and within that, least-recently-used) entry.
+///
+/// Priority is what makes the expert cache survive a workload whose distinct
+/// working set exceeds capacity: routing frequencies span orders of magnitude,
+/// so a never-seen-before expert must not displace one that fires every token.
+/// With every priority equal this is exactly an LRU.
 pub struct LruCache<K: Ord + Clone + std::hash::Hash, V> {
     cap_bytes: usize,
     used_bytes: usize,
     tick: u64,
-    entries: HashMap<K, (V, usize, u64)>,
-    // (last-used tick, key) - BTreeSet gives O(log n) recency order
-    order: BTreeSet<(u64, K)>,
+    entries: HashMap<K, (V, usize, u64, u64)>,
+    // (priority, last-used tick, key) - BTreeSet gives O(log n) eviction order
+    order: BTreeSet<(u64, u64, K)>,
     size_of: fn(&V) -> usize,
     stats: CacheStats,
 }
@@ -42,35 +48,47 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
     /// Look up without touching recency or counting stats (internal use:
     /// re-checks after a slow load must not distort the counters).
     pub fn peek(&self, k: &K) -> Option<&V> {
-        self.entries.get(k).map(|(v, _, _)| v)
+        self.entries.get(k).map(|(v, _, _, _)| v)
     }
 
-    pub fn get(&mut self, k: &K) -> Option<&V> {
-        match self.entries.get(k) {
-            Some((_, _, tick)) => {
-                let tick = *tick;
-                self.tick += 1;
-                // move to most-recent
-                self.order.remove(&(tick, k.clone()));
-                self.order.insert((self.tick, k.clone()));
-                if let Some((_, _, t)) = self.entries.get_mut(k) {
-                    *t = self.tick;
-                }
-                self.stats.hits += 1;
-                Some(&self.entries.get(k).unwrap().0)
-            }
-            None => {
-                self.stats.misses += 1;
-                None
-            }
+    /// Look up, count a hit/miss, and refresh both recency and priority (the
+    /// caller passes the entry's current usage score so a hot entry that has
+    /// aged is still not the first to go).
+    pub fn get(&mut self, k: &K, prio: u64) -> Option<&V> {
+        let Some((old_prio, old_tick)) = self.entries.get(k).map(|e| (e.3, e.2)) else {
+            self.stats.misses += 1;
+            return None;
+        };
+        self.tick += 1;
+        self.order.remove(&(old_prio, old_tick, k.clone()));
+        self.order.insert((prio, self.tick, k.clone()));
+        if let Some(e) = self.entries.get_mut(k) {
+            e.2 = self.tick;
+            e.3 = prio;
+        }
+        self.stats.hits += 1;
+        Some(&self.entries.get(k).unwrap().0)
+    }
+
+    /// Would an entry of `size` bytes and this priority survive an insert?
+    /// False means the cache is full of strictly hotter entries, so uploading
+    /// it would be wasted work - it would be the first thing evicted.
+    pub fn admits(&self, size: usize, prio: u64) -> bool {
+        if self.used_bytes + size <= self.cap_bytes {
+            return true;
+        }
+        match self.order.iter().next() {
+            Some((coldest, _, _)) => prio > *coldest,
+            None => true,
         }
     }
 
-    /// Insert, evicting LRU entries (including a just-inserted one if it
-    /// alone exceeds capacity) until it fits. Returns the evicted values so
-    /// the owner can recycle (or explicitly release) them instead of letting
-    /// them drop unseen.
-    pub fn insert(&mut self, k: K, v: V) -> Vec<V> {
+    /// Insert, evicting the coldest entries (including a just-inserted one if
+    /// it alone exceeds capacity, or if it is colder than everything else and
+    /// the cache is full) until it fits. Returns the evicted values so the
+    /// owner can recycle (or explicitly release) them instead of letting them
+    /// drop unseen.
+    pub fn insert(&mut self, k: K, v: V, prio: u64) -> Vec<V> {
         let mut evicted = Vec::new();
         // drop an existing entry for the key first
         if let Some(old) = self.remove(&k) {
@@ -78,8 +96,8 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         }
         let sz = (self.size_of)(&v);
         self.tick += 1;
-        self.entries.insert(k.clone(), (v, sz, self.tick));
-        self.order.insert((self.tick, k.clone()));
+        self.entries.insert(k.clone(), (v, sz, self.tick, prio));
+        self.order.insert((prio, self.tick, k.clone()));
         self.used_bytes += sz;
         while self.used_bytes > self.cap_bytes {
             match self.evict_lru() {
@@ -91,19 +109,20 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
     }
 
     fn remove(&mut self, k: &K) -> Option<V> {
-        if let Some((v, sz, tick)) = self.entries.remove(k) {
+        if let Some((v, sz, tick, prio)) = self.entries.remove(k) {
             self.used_bytes -= sz;
-            self.order.remove(&(tick, k.clone()));
+            self.order.remove(&(prio, tick, k.clone()));
             return Some(v);
         }
         None
     }
 
+    /// Evict the lowest-priority entry, oldest first within a priority class.
     fn evict_lru(&mut self) -> Option<V> {
-        let (t, key) = self.order.iter().next().cloned()?;
-        if let Some((v, sz, _)) = self.entries.remove(&key) {
+        let (prio, t, key) = self.order.iter().next().cloned()?;
+        if let Some((v, sz, _, _)) = self.entries.remove(&key) {
             self.used_bytes -= sz;
-            self.order.remove(&(t, key.clone()));
+            self.order.remove(&(prio, t, key.clone()));
             self.stats.evictions += 1;
             self.stats.evicted_bytes += sz as u64;
             return Some(v);
@@ -111,8 +130,19 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         None
     }
 
+    /// Priority of the coldest resident entry, if any (callers use this to
+    /// decide whether a candidate is worth uploading at all).
+    pub fn coldest(&self) -> Option<u64> {
+        self.order.iter().next().map(|(p, _, _)| *p)
+    }
+
+    /// Keys currently resident, for the prefill diff (what must be loaded).
+    pub fn keys(&self) -> Vec<K> {
+        self.entries.keys().cloned().collect()
+    }
+
     /// Shrink the capacity (e.g. when a session allocation eats the budget),
-    /// evicting LRU entries until the cache fits. Returns the evicted values.
+    /// evicting the coldest entries until the cache fits. Returns them.
     pub fn set_capacity(&mut self, cap_bytes: usize) -> Vec<V> {
         self.cap_bytes = cap_bytes;
         let mut evicted = Vec::new();
@@ -149,20 +179,21 @@ mod tests {
     #[test]
     fn hit_miss_and_eviction_order() {
         let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
-        c.insert(1, vec![0; 10]);
-        c.insert(2, vec![0; 10]);
-        c.insert(3, vec![0; 10]);
+        c.insert(1, vec![0; 10], 1);
+        c.insert(2, vec![0; 10], 1);
+        c.insert(3, vec![0; 10], 1);
         // inserts never count as misses; only get() does
         assert_eq!(c.stats().misses, 0);
         assert_eq!(c.used_bytes(), 30);
 
-        // touch 1 -> 2 becomes LRU
-        assert!(c.get(&1).is_some());
-        c.insert(4, vec![0; 10]); // must evict 2
-        assert!(c.get(&2).is_none());
-        assert!(c.get(&1).is_some());
-        assert!(c.get(&3).is_some());
-        assert!(c.get(&4).is_some());
+        // touch 1 -> 2 becomes LRU (equal priorities, so recency decides)
+        assert!(c.get(&1, 1).is_some());
+        let ev = c.insert(4, vec![0; 10], 1); // must evict 2
+        assert_eq!(ev.len(), 1);
+        assert!(c.get(&2, 1).is_none());
+        assert!(c.get(&1, 1).is_some());
+        assert!(c.get(&3, 1).is_some());
+        assert!(c.get(&4, 1).is_some());
         let s = c.stats();
         // hits: get(&1) twice + get(&3) + get(&4); miss: get(&2) (evicted)
         assert_eq!(
@@ -172,57 +203,177 @@ mod tests {
     }
 
     #[test]
+    fn hot_entries_survive_a_cold_flood() {
+        // three 10-byte slots, four entries wanted: the cold newcomer must be
+        // the one that goes, never a hot resident (scan resistance)
+        let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
+        c.insert(1, vec![0; 10], 100);
+        c.insert(2, vec![0; 10], 100);
+        c.insert(3, vec![0; 10], 100);
+        assert!(!c.admits(10, 5), "a colder entry must not be admitted");
+        assert!(c.admits(10, 500), "a hotter entry is always admitted");
+        // full means full: even one byte must out-rank the coldest resident
+        assert!(!c.admits(1, 5));
+        assert!(c.admits(1, 101));
+        // a cold insert evicts itself, not a hot resident
+        let ev = c.insert(4, vec![9; 10], 5);
+        assert_eq!(ev, vec![vec![9; 10]]);
+        assert!(c.peek(&1).is_some() && c.peek(&2).is_some() && c.peek(&3).is_some());
+        assert!(c.peek(&4).is_none());
+        // and raising a resident entry's priority protects it
+        let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
+        c.insert(1, vec![0; 10], 1);
+        c.insert(2, vec![0; 10], 1);
+        c.insert(3, vec![0; 10], 1);
+        assert!(c.get(&1, 999).is_some());
+        c.insert(4, vec![0; 10], 50);
+        assert!(
+            c.peek(&1).is_some(),
+            "hot entry was evicted by a middling one"
+        );
+        assert!(c.peek(&2).is_none(), "expected the coldest to go");
+    }
+
+    #[test]
     fn oversized_entry_evicts_everything() {
         let mut c = LruCache::<u32, Vec<u8>>::new(10, |v| v.len());
-        c.insert(1, vec![0; 5]);
-        c.insert(2, vec![0; 25]); // alone exceeds cap -> evicted too
+        c.insert(1, vec![0; 5], 1);
+        let ev = c.insert(2, vec![0; 25], 1); // alone exceeds cap -> evicted too
+        assert_eq!(ev.len(), 2, "both the oversized entry and 1 must come back");
         assert_eq!(c.len(), 0);
-        assert!(c.get(&1).is_none());
-        assert!(c.get(&2).is_none());
+        assert!(c.get(&1, 1).is_none());
+        assert!(c.get(&2, 1).is_none());
         assert_eq!(c.used_bytes(), 0);
     }
 
     #[test]
     fn capacity_shrink_evicts() {
         let mut c = LruCache::<u32, Vec<u8>>::new(100, |v| v.len());
-        c.insert(1, vec![0; 30]);
-        c.insert(2, vec![0; 30]);
-        c.insert(3, vec![0; 30]);
-        c.set_capacity(40);
+        c.insert(1, vec![0; 30], 1);
+        c.insert(2, vec![0; 30], 1);
+        c.insert(3, vec![0; 30], 1);
+        let ev = c.set_capacity(40);
+        assert_eq!(ev.len(), 2);
         assert_eq!(c.used_bytes(), 30);
-        assert!(c.get(&1).is_none());
-        assert!(c.get(&3).is_some());
+        assert!(c.get(&1, 1).is_none());
+        assert!(c.get(&3, 1).is_some());
         assert_eq!(c.stats().evictions, 2);
     }
 
     #[test]
     fn reinsert_replaces() {
         let mut c = LruCache::<u32, Vec<u8>>::new(100, |v| v.len());
-        c.insert(1, vec![0; 30]);
-        c.insert(1, vec![0; 20]);
+        c.insert(1, vec![0; 30], 1);
+        let ev = c.insert(1, vec![0; 20], 7);
+        assert_eq!(ev, vec![vec![0; 30]]);
         assert_eq!(c.used_bytes(), 20);
         assert_eq!(c.len(), 1);
+        assert_eq!(c.coldest(), Some(7));
+        // a replace must not leave the old priority key behind
+        assert_eq!(c.order.len(), 1);
+    }
+
+    #[test]
+    fn keys_reports_resident_set() {
+        let mut c = LruCache::<u32, Vec<u8>>::new(100, |v| v.len());
+        c.insert(5, vec![0; 10], 3);
+        c.insert(9, vec![0; 10], 4);
+        let mut k = c.keys();
+        k.sort_unstable();
+        assert_eq!(k, vec![5, 9]);
+        assert_eq!(c.coldest(), Some(3));
+    }
+
+    /// When the working set fits in VRAM the eviction policy is irrelevant (the
+    /// real model showed 0 evictions over 311 tokens), so the ranked policy has
+    /// to earn its keep where it does not fit: a long multi-user session, or a
+    /// card whose cache is a fraction of the expert set. This drives the same
+    /// skewed routing stream through two caches holding 20% of the experts.
+    #[test]
+    fn ranked_eviction_beats_recency_when_the_working_set_overflows() {
+        const LAYERS: u32 = 4;
+        const NEXP: u32 = 256;
+        const TOKENS: u32 = 600;
+        const TOPK: u32 = 8;
+        const BLOB: usize = 10;
+        // 20% of the expert set fits
+        let cap = (LAYERS as usize * NEXP as usize * BLOB) / 5;
+        let mut lru = LruCache::<u32, u8>::new(cap, |_| BLOB);
+        let mut ranked = LruCache::<u32, u8>::new(cap, |_| BLOB);
+        let mut counts = vec![0u32; (LAYERS * NEXP) as usize];
+
+        let mut state = 0x2545F4914F6CDD1Du64;
+        let mut rand = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f64) / ((1u64 << 24) as f64)
+        };
+
+        let mut lru_hits = 0u64;
+        let mut ranked_hits = 0u64;
+        for _ in 0..TOKENS {
+            for l in 0..LAYERS {
+                for _ in 0..TOPK {
+                    // cube of a uniform draw: heavily skewed to low ids, like
+                    // real routing where a few experts per layer carry most
+                    // tokens, with a long tail that must not evict them
+                    let r = rand();
+                    let e = (((r * r * r) * NEXP as f64) as u32).min(NEXP - 1);
+                    let key = l * NEXP + e;
+                    counts[key as usize] += 1;
+                    let prio = (counts[key as usize] / 8) as u64;
+                    if lru.get(&key, 0).is_none() {
+                        let _ = lru.insert(key, 0, 0);
+                    } else {
+                        lru_hits += 1;
+                    }
+                    if ranked.get(&key, prio).is_none() {
+                        let _ = ranked.insert(key, 0, prio);
+                    } else {
+                        ranked_hits += 1;
+                    }
+                }
+            }
+        }
+        let lookups = u64::from(TOKENS * LAYERS * TOPK);
+        let total = lookups as f64;
+        eprintln!(
+            "overflow policy ({} lookups, cache holds 20% of {} experts): LRU {:.3} vs ranked {:.3} hit rate",
+            lookups,
+            LAYERS * NEXP,
+            lru_hits as f64 / total,
+            ranked_hits as f64 / total
+        );
+        assert!(
+            ranked_hits > lru_hits + lookups / 20,
+            "ranked {} must beat LRU {} by a clear margin",
+            ranked_hits,
+            lru_hits
+        );
+        // and both must stay inside the byte budget
+        assert!(lru.used_bytes() <= cap && ranked.used_bytes() <= cap);
     }
 
     #[test]
     fn evicted_values_are_returned_for_recycling() {
         let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
-        assert!(c.insert(1, vec![7; 10]).is_empty());
-        assert!(c.insert(2, vec![8; 10]).is_empty());
-        assert!(c.insert(3, vec![9; 10]).is_empty());
+        assert!(c.insert(1, vec![7; 10], 1).is_empty());
+        assert!(c.insert(2, vec![8; 10], 1).is_empty());
+        assert!(c.insert(3, vec![9; 10], 1).is_empty());
         // inserting a 4th must evict key 1 (LRU) and hand the value back
-        let out = c.insert(4, vec![0; 10]);
+        let out = c.insert(4, vec![0; 10], 1);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0], vec![7; 10]);
         // replacing a live key hands back the old value
-        let out = c.insert(2, vec![42; 5]);
+        let out = c.insert(2, vec![42; 5], 1);
         assert_eq!(out, vec![vec![8; 10]]);
         // shrinking hands back everything it evicts
         let mut c = LruCache::<u32, Vec<u8>>::new(200, |v| v.len());
-        c.insert(1, vec![1; 50]);
-        c.insert(2, vec![2; 50]);
-        c.insert(3, vec![3; 50]);
-        c.insert(4, vec![4; 50]);
+        c.insert(1, vec![1; 50], 1);
+        c.insert(2, vec![2; 50], 1);
+        c.insert(3, vec![3; 50], 1);
+        c.insert(4, vec![4; 50], 1);
         let mut out = c.set_capacity(100);
         out.sort_by_key(|v| v[0]);
         assert_eq!(out, vec![vec![1; 50], vec![2; 50]]);

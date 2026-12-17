@@ -236,10 +236,13 @@ impl<'a> Forward<'a> {
             (a.n_embd / 32) as u32,
         )?;
         sess.pos += 1;
-        scratch
+        let logits = scratch
             .logits
             .to_host_vec(&gpu.stream)
-            .map_err(|e| ModelError(format!("logits d2h: {e:?}")))
+            .map_err(|e| ModelError(format!("logits d2h: {e:?}")))?;
+        // token complete: slide the routing-frequency window the cache ranks by
+        weights.profile_end_token();
+        Ok(logits)
     }
 }
 
@@ -605,6 +608,11 @@ fn attn_step(
     Ok(())
 }
 
+/// Bytes of expert weights handed to the copy stream per layer as background
+/// prefetch (~2 blobs). Sized so a layer's hot set can be streamed inside a
+/// token without monopolising a narrow PCIe link.
+const PREFILL_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+
 /// MoE token mixer; writes `scratch.block_out`.
 fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize) -> R<()> {
     let a = &w.arch;
@@ -679,6 +687,15 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         a.n_embd as u32,
     )?;
 
+    // The host is about to block on the selection. Use that window to stream
+    // the profile's ranked experts in ahead of demand: issuing here costs
+    // nothing (the copy stream is otherwise idle) and the transfers overlap
+    // the wait, so by the time a later token needs one it is already resident.
+    // service_prefetch never blocks and never makes the compute stream wait.
+    if w.prefill_enabled() {
+        w.service_prefetch(PREFILL_BUDGET_BYTES)?;
+    }
+
     // wait for the selection, then run the routed experts
     s.sel_event
         .synchronize()
@@ -698,6 +715,10 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
     let nused = a.n_expert_used;
     let stride = nused * 3;
     let off = il * stride;
+    // Feed the residency profile with what this token actually routes to here.
+    // This is a hint only - an expert that is not resident is fetched and used
+    // identically - so it cannot change results, only miss rates.
+    w.profile_record(il, &sel_ids[..nused]);
     let mut tvals = [0u64; 24];
     for (ei, &expert) in sel_ids[..nused].iter().enumerate() {
         let blob = w.expert_blob(il as u32, expert)?;

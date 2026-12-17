@@ -403,7 +403,10 @@ P5 optimization series (each phase has its own plan document with results):
 `moe-device-routing-plan.md` (P5a, async selection fetch + parallel router topk),
 `fused-expert-gemv-plan.md` (P5b, fused batched expert gemv),
 `q8-vectorize-plan.md` (P5c, dead end, reverted), and
-`expert-upload-pooling-plan.md` (P5e, upload-buffer pooling). P5d (CUDA graphs)
+`expert-upload-pooling-plan.md` (P5e, upload-buffer pooling), and
+`expert-prefill-plan.md` (P6, routing profile + ranked eviction + background
+prefill: +1% long decode, neutral bench, measured 44% fewer misses under cache
+overflow). P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,
 not stalled - so its follow-up on this card is reducing H2D bytes (cache
