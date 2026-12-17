@@ -11,7 +11,10 @@
 //! Endpoints: `GET /health`, `GET /` (embedded web UI), `GET /v1/models`,
 //! `POST /v1/chat/completions` (SSE + JSON), `POST /v1/completions`.
 //! `tools` is recognised but returns 501 until the request path grows a test
-//! for it.
+//! for it. `finish_reason` is `stop`, `length` or `error`, and a stream always
+//! ends with a finish chunk plus `[DONE]` - also when the engine failed, so a
+//! client can tell a truncation from a completed answer. `INFERRAM_STATS=1` logs
+//! the backend counters after every request.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -57,10 +60,7 @@ struct Job {
 
 enum Out {
     /// one decoded step; at most one field is non-empty
-    Delta {
-        reasoning: String,
-        content: String,
-    },
+    Delta { reasoning: String, content: String },
     Finished {
         text: String,
         reasoning: String,
@@ -70,7 +70,18 @@ enum Out {
         /// "length" (max_tokens reached while the model still had more to say)
         finish: &'static str,
     },
-    Failed(String),
+    /// The engine stopped the job with an error (context exhausted, a device
+    /// allocation failure, ...). Whatever was decoded before it is kept: an
+    /// error mid-answer is not a reason to throw away half a reply, and the old
+    /// behaviour of dropping the text plus the error message left clients with a
+    /// silently truncated answer they could not explain.
+    Failed {
+        message: String,
+        text: String,
+        reasoning: String,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    },
 }
 
 fn stop_hit(text: &str, stop: &[String]) -> Option<usize> {
@@ -132,7 +143,13 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
     let mut logits = match model.forward(sess, &ids) {
         Ok(l) => l,
         Err(e) => {
-            let _ = out.send(Out::Failed(e.to_string()));
+            let _ = out.send(Out::Failed {
+                message: e.to_string(),
+                text: String::new(),
+                reasoning: String::new(),
+                prompt_tokens,
+                completion_tokens: 0,
+            });
             return;
         }
     };
@@ -207,7 +224,17 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
         logits = match model.forward(sess, &[next]) {
             Ok(l) => l,
             Err(e) => {
-                let _ = out.send(Out::Failed(e.to_string()));
+                // keep the partial answer: the error explains the cut-off.
+                // finish() flushes a half-emitted character into the stored
+                // text, so read the complete strings after it.
+                let _ = ans.finish();
+                let _ = out.send(Out::Failed {
+                    message: e.to_string(),
+                    text: ans.content().to_string(),
+                    reasoning: ans.reasoning().to_string(),
+                    prompt_tokens,
+                    completion_tokens: generated,
+                });
                 return;
             }
         };
@@ -282,6 +309,22 @@ fn max_tokens_field(body: &Value, cfg: &ServerConfig) -> Result<usize, (u16, Str
         Some(v) if !v.is_null() => int_field(body, key, 0).map(|n| n as usize),
         _ => Ok(cfg.max_tokens_default),
     }
+}
+
+/// Completion budget for a request: what was asked for (0 or absent means the
+/// server default), clamped to the room the context window actually has left.
+/// Without the clamp a `max_tokens` at or above `--ctx` walked the session past
+/// the end of the cache and the request died on a backend error instead of
+/// ending the way a full budget should: `finish_reason: "length"`.
+fn clamp_max_tokens(requested: usize, prompt_len: usize, cfg: &ServerConfig) -> usize {
+    let want = if requested == 0 {
+        cfg.max_tokens_default
+    } else {
+        requested
+    };
+    // the caller rejects a prompt that leaves no room, so `room >= 1`
+    let room = cfg.ctx.saturating_sub(prompt_len).max(1);
+    want.min(room)
 }
 
 fn job_params(body: &Value, cfg: &ServerConfig) -> Result<JobParams, (u16, String)> {
@@ -378,6 +421,46 @@ fn respond_json(stream: &mut TcpStream, status: u16, value: &Value) -> std::io::
     respond(stream, status, "application/json", body.as_bytes())
 }
 
+/// One SSE frame.
+fn sse(stream: &mut TcpStream, value: &Value) -> std::io::Result<()> {
+    stream.write_all(format!("data: {}\n\n", value).as_bytes())?;
+    stream.flush()
+}
+
+/// The terminating chunk of a stream: an explicit `finish_reason` plus usage.
+/// `finish` is "stop", "length" or "error" (the engine gave up mid-turn).
+fn final_chunk_json(created: i64, model: &str, finish: &str, pt: usize, ct: usize) -> Value {
+    json!({
+        "id": format!("chatcmpl-{}", created),
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+        "usage": {
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": pt + ct,
+        }
+    })
+}
+
+/// Close a stream the way a normal turn closes: finish chunk, then the `[DONE]`
+/// sentinel. Sent on every exit path, success or failure, so a client can always
+/// tell "the engine said stop" from "the connection went away".
+fn finish_stream(
+    stream: &mut TcpStream,
+    created: i64,
+    model: &str,
+    finish: &str,
+    pt: usize,
+    ct: usize,
+) -> std::io::Result<()> {
+    let r = sse(stream, &final_chunk_json(created, model, finish, pt, ct));
+    let _ = stream.write_all(b"data: [DONE]\n\n");
+    let _ = stream.flush();
+    r
+}
+
 // ---- connection handling ------------------------------------------------------------------------
 
 const WEB_UI: &str = include_str!("../webui/index.html");
@@ -450,7 +533,7 @@ fn serve_connection(
         }
     }
 
-    let params = match job_params(&body, cfg) {
+    let mut params = match job_params(&body, cfg) {
         Ok(p) => p,
         Err((code, msg)) => {
             let body = error_body(&msg);
@@ -558,6 +641,8 @@ fn serve_connection(
         ));
         return respond_json(&mut stream, 400, &body);
     }
+    // the window decides how much of the requested budget is real
+    params.max_tokens = clamp_max_tokens(params.max_tokens, prompt_ids.len(), cfg);
 
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -591,12 +676,14 @@ fn serve_connection(
         stream.write_all(format!("data: {}\n\n", role_chunk).as_bytes())?;
         stream.flush()?;
 
+        let mut deltas = 0usize;
         loop {
             match out_rx.recv() {
                 Ok(Out::Delta { reasoning, content }) => {
                     if reasoning.is_empty() && content.is_empty() {
                         continue;
                     }
+                    deltas += 1;
                     // empty fields are omitted, so clients never see a null
                     // content alongside a reasoning-only chunk
                     let mut delta = serde_json::Map::new();
@@ -623,30 +710,57 @@ fn serve_connection(
                     completion_tokens: ct,
                     finish,
                 }) => {
-                    let final_chunk = json!({
-                        "id": format!("chatcmpl-{}", created),
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": cfg.model_name,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-                        "usage": {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": ct,
-                            "total_tokens": prompt_tokens + ct,
-                        }
-                    });
-                    stream.write_all(format!("data: {}\n\n", final_chunk).as_bytes())?;
-                    stream.write_all(b"data: [DONE]\n\n")?;
-                    stream.flush()?;
-                    return Ok(());
+                    return finish_stream(
+                        &mut stream,
+                        created,
+                        &cfg.model_name,
+                        finish,
+                        prompt_tokens,
+                        ct,
+                    );
                 }
-                Ok(Out::Failed(e)) => {
-                    let chunk = json!({"error": {"message": e}});
-                    stream.write_all(format!("data: {}\n\n", chunk).as_bytes())?;
-                    stream.flush()?;
-                    return Ok(());
+                Ok(Out::Failed {
+                    message,
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                }) => {
+                    // Name the failure, then close the stream normally. Writing
+                    // only an error frame (the old behaviour) left clients that
+                    // read `choices[].delta` staring at a mid-sentence answer
+                    // with no finish_reason and no [DONE].
+                    let _ = sse(
+                        &mut stream,
+                        &json!({"error": {"message": message, "type": "server_error",
+                                           "code": "generation_failed"}}),
+                    );
+                    return finish_stream(
+                        &mut stream,
+                        created,
+                        &cfg.model_name,
+                        "error",
+                        prompt_tokens,
+                        completion_tokens,
+                    );
                 }
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    // the worker died or the job was dropped without a result:
+                    // say so rather than ending the stream quietly
+                    let _ = sse(
+                        &mut stream,
+                        &json!({"error": {"message": "generation produced no result (worker stopped)",
+                                           "type": "server_error",
+                                           "code": "worker_stopped"}}),
+                    );
+                    return finish_stream(
+                        &mut stream,
+                        created,
+                        &cfg.model_name,
+                        "error",
+                        0,
+                        deltas,
+                    );
+                }
             }
         }
     } else {
@@ -685,11 +799,46 @@ fn serve_connection(
                     });
                     return respond_json(&mut stream, 200, &resp);
                 }
-                Ok(Out::Failed(e)) => {
-                    let body = error_body(&e);
+                Ok(Out::Failed {
+                    message,
+                    text,
+                    reasoning,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => {
+                    // Same contract as the stream: report the failure, keep the
+                    // answer that was produced. finish_reason "error" says the
+                    // turn was cut short by the engine, not by the model.
+                    let mut msg = json!({"role": "assistant", "content": text});
+                    if !reasoning.is_empty() {
+                        msg.as_object_mut()
+                            .unwrap()
+                            .insert("reasoning_content".into(), json!(reasoning));
+                    }
+                    let resp = json!({
+                        "id": format!("chatcmpl-{}", created),
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": cfg.model_name,
+                        "error": {"message": message, "type": "server_error",
+                                  "code": "generation_failed"},
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": "error",
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                        }
+                    });
+                    return respond_json(&mut stream, 200, &resp);
+                }
+                Err(_) => {
+                    let body = error_body("generation produced no result (worker stopped)");
                     return respond_json(&mut stream, 500, &body);
                 }
-                Err(_) => return Ok(()),
             }
         }
     }
@@ -709,6 +858,7 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
 
     // worker: owns the model + session, runs generation jobs serially
     let tok_worker = tok.clone();
+    let stats = std::env::var("INFERRAM_STATS").ok().as_deref() == Some("1");
     thread::spawn(move || {
         let mut sess = match model.new_session(cfg.ctx) {
             Ok(s) => s,
@@ -718,7 +868,42 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
             }
         };
         while let Ok(job) = job_rx.recv() {
-            generate_job(&*model, sess.as_mut(), &tok_worker, &job);
+            // A panicking job must not take the worker down with it: if it did,
+            // the connection thread would see its delta channel close with no
+            // result at all and every later request would be served by a dead
+            // thread. `generate_job` reports engine errors itself; this catches
+            // the bugs it cannot.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                generate_job(&*model, sess.as_mut(), &tok_worker, &job)
+            }));
+            if let Err(p) = r {
+                let msg = if let Some(s) = p.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = p.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                let _ = job.out.send(Out::Failed {
+                    message: format!("worker panic: {}", msg),
+                    text: String::new(),
+                    reasoning: String::new(),
+                    prompt_tokens: job.prompt_ids.len(),
+                    completion_tokens: 0,
+                });
+                // the session may have been left mid-turn; the next job resets it
+            }
+            // per-request counters: the VRAM/cache numbers are what tell a
+            // truncated answer (cache pressure, context exhausted) apart from a
+            // model that stopped on its own
+            if stats {
+                if let Some(lines) = model.stats_lines() {
+                    eprintln!("stats: after {} prompt tokens", job.prompt_ids.len());
+                    for l in lines {
+                        eprintln!("stats: {l}");
+                    }
+                }
+            }
         }
     });
 
@@ -797,5 +982,46 @@ mod tests {
         // neither the stop string nor a fragment of it ever went out
         assert_eq!(&released[..sent], "go now ");
         assert_eq!(sent, stop_hit(&released, &stop).unwrap());
+    }
+
+    fn cfg(ctx: usize) -> ServerConfig {
+        ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            model_name: "test".into(),
+            ctx,
+            max_tokens_default: 256,
+        }
+    }
+
+    #[test]
+    fn max_tokens_is_clamped_to_the_context_window() {
+        let c = cfg(16384);
+        // a request for the whole window against a 30-token prompt cannot fit
+        assert_eq!(clamp_max_tokens(16384, 30, &c), 16384 - 30);
+        // smaller requests pass through untouched
+        assert_eq!(clamp_max_tokens(200, 30, &c), 200);
+        // 0 / absent falls back to the server default, then gets clamped
+        assert_eq!(clamp_max_tokens(0, 30, &c), 256);
+        assert_eq!(clamp_max_tokens(0, 16384 - 100, &c), 100);
+        // never zero: a request must be able to produce at least one token
+        assert_eq!(clamp_max_tokens(5000, 16383, &c), 1);
+    }
+
+    #[test]
+    fn final_chunk_reports_finish_reason_and_usage() {
+        let v = final_chunk_json(7, "m", "error", 1200, 274);
+        assert_eq!(v["choices"][0]["finish_reason"], json!("error"));
+        assert_eq!(v["choices"][0]["delta"], json!({}));
+        assert_eq!(v["model"], json!("m"));
+        assert_eq!(v["usage"]["prompt_tokens"], json!(1200));
+        assert_eq!(v["usage"]["completion_tokens"], json!(274));
+        assert_eq!(v["usage"]["total_tokens"], json!(1474));
+        // an error is a terminal reason like any other, so a client that only
+        // watches finish_reason still sees the turn end
+        assert_eq!(
+            final_chunk_json(1, "m", "stop", 1, 1)["choices"][0]["finish_reason"],
+            json!("stop")
+        );
     }
 }

@@ -79,6 +79,24 @@ fn main() -> ExitCode {
     }
 }
 
+/// Clamp a requested context length to what the selected backend can actually
+/// serve, and say so when the backend is the reason. Without this the limit only
+/// surfaces as an error in the middle of a generation (the GPU backend's attention
+/// kernels stop at `MAX_DENSE_CELLS` cached cells until QSA selection lands), which
+/// looks to a user like the model running out of things to say.
+fn effective_ctx(model: &dyn inferram::backend::Backend, want: usize) -> usize {
+    match model.context_limit() {
+        Some((limit, reason)) if want > limit => {
+            eprintln!(
+                "note: context capped at {} positions by the backend ({}); requested {}",
+                limit, reason, want
+            );
+            limit
+        }
+        _ => want,
+    }
+}
+
 /// tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]
 fn cmd_tokenize(args: &[String]) -> ExitCode {
     let mut weights: Option<String> = None;
@@ -359,6 +377,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     if let Some(n) = prefill_batch {
         model.set_prefill_batch(n);
     }
+    let ctx = effective_ctx(&*model, ctx);
 
     // token ids
     let ids: Vec<u32> = if let Some(t) = tokens_arg {
@@ -642,6 +661,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     if let Some(n) = prefill_batch {
         model.set_prefill_batch(n);
     }
+    let ctx = effective_ctx(&*model, ctx);
     let arch = model.arch().clone();
     let vocab = arch.vocab;
 
@@ -979,6 +999,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     if let Some(n) = prefill_batch {
         model.set_prefill_batch(n);
     }
+    let ctx = effective_ctx(&*model, ctx);
 
     let g = match GgufFile::open(Path::new(&weights)) {
         Ok(g) => g,

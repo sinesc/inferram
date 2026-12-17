@@ -40,10 +40,10 @@ fn nvidia_load_and_cache() {
         w.gpu.budget_bytes as f64 / mib
     );
     eprintln!(
-        "resident: {:.0} MiB in {:.1}s | cache cap {:.0} MiB",
+        "resident: {:.0} MiB in {:.1}s | expert cache cap {:.0} MiB (free-measured)",
         w.resident_bytes as f64 / mib,
         load_s,
-        (w.gpu.budget_bytes - w.resident_bytes) as f64 / mib
+        w.cache_cap() as f64 / mib
     );
     assert!(
         w.resident_bytes < w.gpu.budget_bytes,
@@ -78,32 +78,46 @@ fn nvidia_load_and_cache() {
     }
     assert_eq!(w.cache_stats().hits, 4);
 
-    // session allocation shrinks the cache budget
+    // session allocation shrinks the cache: the cap follows the memory the
+    // driver reports free, not an arithmetic budget off the card total
     let before = w.cache_used();
     let sess_bytes = inferram::backend::nvidia::session::session_bytes(&w.arch, 16384);
+    let free = w.gpu.free_bytes().expect("free vram");
     eprintln!(
-        "session(16384) would need {:.0} MiB; cache used {:.0} MiB before shrink",
+        "session(16384) needs {:.0} MiB | cache used {:.0} MiB, cap {:.0} MiB, free {:.0} MiB",
         sess_bytes as f64 / mib,
-        before as f64 / mib
+        before as f64 / mib,
+        w.cache_cap() as f64 / mib,
+        free as f64 / mib
     );
-    w.shrink_cache_for_session(sess_bytes);
-    let cap = w.gpu.budget_bytes - w.resident_bytes - sess_bytes;
     assert!(
-        w.cache_used() <= cap,
+        w.cache_cap() <= free,
+        "cap {} exceeds the free {} the cache was sized from",
+        w.cache_cap(),
+        free
+    );
+    assert!(
+        free > w.gpu.reserve_bytes,
+        "nothing left for the cache on a card with {} free",
+        free
+    );
+    w.resize_cache(sess_bytes, false);
+    assert!(
+        w.cache_used() <= w.cache_cap(),
         "cache {} over shrunk cap {}",
         w.cache_used(),
-        cap
+        w.cache_cap()
     );
 
     // out-of-range expert is a clean error
     assert!(w.expert_blob(0, n_expert as u32).is_err());
 
-    // recycling: shrink the cache until it can only hold a handful of blobs,
-    // then stream experts through it so every load evicts. Upload buffers must
-    // come back off the free list instead of being allocated per upload -
-    // that allocator churn is what the pool exists to remove.
-    let tiny = w.gpu.budget_bytes - w.resident_bytes - (20 * 1024 * 1024);
-    w.shrink_cache_for_session(tiny);
+    // recycling: hold the cache to nothing at all, then stream experts through it
+    // so every load evicts. Upload buffers must come back off the free list
+    // instead of being allocated per upload - that allocator churn is what the
+    // pool exists to remove.
+    w.resize_cache(usize::MAX / 4, false);
+    assert_eq!(w.cache_cap(), 0, "a huge reservation must saturate the cap");
     for e in 0..48 {
         let _ = w.expert_blob(1, e).expect("expert blob under pressure");
     }
@@ -127,4 +141,101 @@ fn nvidia_load_and_cache() {
     );
 
     eprintln!("PASS nvidia_load_and_cache");
+}
+
+/// Where does the driver actually refuse memory? The expert-cache budget is
+/// derived from `cuMemGetInfo`'s free bytes, so the gap between what the driver
+/// reports and what it really hands out is what the headroom has to cover. Gated
+/// probe:
+///
+///   INFERRAM_VRAM_PROBE=1 CUDA_VISIBLE_DEVICES=1 \
+///     cargo test --release --features nvidia --test nvidia_load -- --nocapture
+///
+/// Measured on an RTX 5070 Ti (16 GiB card): `cuMemGetInfo` total 15842 MiB while
+/// nvidia-smi says 16303, so ~460 MiB is reserved before any context exists; a
+/// fresh context costs ~230 MiB; 8 MiB allocations then succeed down to ~240 MiB
+/// reported free, for synchronous `cuMemAlloc` and stream-ordered pool
+/// allocations alike. Memory freed by the probe is not all back in `free`
+/// immediately (cuda-core defers the free to a worker, and the async pool keeps
+/// what it handed out), which is why the cache budget keeps a fixed overhead
+/// allowance instead of chasing the free number token by token.
+#[cfg(feature = "nvidia")]
+#[test]
+fn nvidia_vram_wall() {
+    if std::env::var("INFERRAM_VRAM_PROBE").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_VRAM_PROBE=1 (fills the card with probe allocations)");
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+
+    let mib = 1024.0 * 1024.0;
+    let g = Gpu::new(0, 512).expect("gpu");
+    eprintln!(
+        "{} | total {:.0} MiB | free at context start {:.0} MiB",
+        g.device_name,
+        g.total_vram as f64 / mib,
+        g.free_bytes().unwrap() as f64 / mib
+    );
+
+    let step = 8 * 1024 * 1024;
+    let probe = |name: &str, async_alloc: bool| {
+        let mut keep: Vec<DeviceBuffer<u8>> = Vec::new();
+        let mut bytes = 0usize;
+        let mut err = String::new();
+        loop {
+            let r = if async_alloc {
+                unsafe { DeviceBuffer::<u8>::uninitialized_async(&g.copy_stream, step) }
+            } else {
+                DeviceBuffer::<u8>::zeroed(&g.stream, step)
+            };
+            match r {
+                Ok(b) => {
+                    keep.push(b);
+                    bytes += step;
+                }
+                Err(e) => {
+                    err = format!("{e:?}");
+                    break;
+                }
+            }
+            if bytes > g.total_vram {
+                err.push_str("(stopped at the probe guard)");
+                break;
+            }
+        }
+        let free_at_wall = g.free_bytes().unwrap_or(0);
+        // the async pool keeps what it handed out until the stream syncs, so
+        // what is free again right after the drop says what the pool retained
+        keep.clear();
+        let _ = g.stream.synchronize();
+        let _ = g.copy_stream.synchronize();
+        eprintln!(
+            "{name}: allocated {:.0} MiB before refusing | free at wall {:.0} MiB | free after release {:.0} MiB | {err}",
+            bytes as f64 / mib,
+            free_at_wall as f64 / mib,
+            g.free_bytes().unwrap_or(0) as f64 / mib
+        );
+        (bytes, free_at_wall)
+    };
+
+    let (sync_bytes, sync_free) = probe("sync cuMemAlloc", false);
+    let (async_bytes, async_free) = probe("stream-ordered pool", true);
+
+    // the numbers the budget code needs: how far below `total` the first
+    // refusal lands (context + driver reservation + allocation rounding)
+    let slack_sync = g.total_vram.saturating_sub(sync_bytes);
+    let slack_async = g.total_vram.saturating_sub(async_bytes);
+    eprintln!(
+        "unusable at the wall: sync {:.0} MiB, async {:.0} MiB (free reported {:.0} / {:.0} MiB)",
+        slack_sync as f64 / mib,
+        slack_async as f64 / mib,
+        sync_free as f64 / mib,
+        async_free as f64 / mib
+    );
+    assert!(
+        sync_bytes > 12 * 1024 * 1024 * 1024,
+        "probe allocated only {:.0} MiB, the card was not really exercised",
+        sync_bytes as f64 / mib
+    );
 }

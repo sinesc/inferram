@@ -412,6 +412,59 @@ the list above was also measured and rejected - the steady state is GPU-busy,
 not stalled - so its follow-up on this card is reducing H2D bytes (cache
 capacity/admission), not overlapping them.
 
+## P6b: VRAM budget measured from free + honest failure reporting (fix, not a perf phase)
+
+Reported symptom: a webui answer cut off after ~270 tokens with no error, and the
+follow-up "Continue" returned nothing at all. Reproduced exactly: the expert cache
+filled the card, the first upload that could not be served failed with
+CUDA_ERROR_OUT_OF_MEMORY, and the request died. Three separate defects stacked up:
+
+1. `Gpu::new` queried `cuMemGetInfo_v2(&mut free, &mut total)` and used only `total`:
+   `budget = total - 512 MiB`. On this card the driver hands out 15842 MiB of the 16303
+   nvidia-smi reports (~460 MiB reserved before any context exists) and a context costs
+   ~230 MiB more, so the budget was optimistic by ~700 MiB and the cache ceiling
+   (`budget - resident`, then `- session`) was unreachable.
+2. `LruCache::insert` can only evict a value that already exists, and the demand path
+   allocated before inserting, so "cache full" had no way back: every later request
+   failed at its first miss and the server never recovered.
+3. `server.rs` wrote a bare `{"error":...}` SSE frame with no finish chunk and no
+   `[DONE]`, and the webui reads only `choices[].delta` - so a failure looked exactly
+   like a model that had finished talking.
+
+Fixed:
+
+- `device.rs`: `free_bytes()` plus a pure `cache_capacity(free, headroom)` rule; the
+  ceiling is measured after the resident upload and again after the session allocation,
+  holding back `--vram-reserve-mib` plus 192 MiB of named overhead (upload pool,
+  in-flight prefill blobs, per-forward scratch). `budget_bytes` is informational only.
+- `weights.rs`: `load_expert` releases the coldest blobs on an out-of-memory (recycled
+  upload buffers first, then cache entries, fenced by the same compute-stream event the
+  pool uses) and retries, then holds the cap to the size that demonstrably fits.
+  Background prefill failures are counted and turn prefill off instead of failing a
+  token, and the in-flight queue is bounded (`PENDING_MAX_BLOBS`, derived from the
+  headroom; compile-time checks tie the two together).
+- `server.rs`: `max_tokens` clamped to `ctx - prompt`; a failed job now streams
+  `{error}` + `finish_reason: "error"` + `[DONE]` (non-streaming: 200 with the partial
+  answer plus the error object), a panicking job no longer takes the worker down, and
+  `INFERRAM_STATS=1` logs VRAM/cache/pool counters after every request.
+- `webui/index.html`: renders the failure inside the turn ("stopped: ...") and the
+  max-tokens field goes up to 16384.
+- `Backend::context_limit()` + `effective_ctx()` in the CLI: the GPU attention window
+  (2051 cells, dense only until QSA selection lands on device) is applied to `--ctx` at
+  startup with a printed note, so long GPU turns end at `length` instead of erroring
+  mid-answer, and the session costs 116 MiB instead of 483 MiB.
+
+Measured after the fix (RTX 5070 Ti, `serve --backend nvidia`, the original request):
+2018 completion tokens ending `finish_reason: length`, expert cache 11466/11466 MiB with
+9044 evictions and zero allocation failures, 362 MiB free at the end, 25.4 tok/s. The
+follow-up "Continue" is an immediate 400 naming the context limit instead of 60 s of
+silence. Parity: 3 goldens token-exact on both backends; fmt, clippy and the full test
+suite clean. The VRAM numbers can be re-measured with
+`INFERRAM_VRAM_PROBE=1 ... --test nvidia_load -- nvidia_vram_wall`.
+
+Remaining gap this exposed (not a defect): QSA selection on GPU. Until it lands, the
+nvidia backend serves at most 2051 cached cells; the CPU backend serves the full window.
+
 ## Resolved questions
 
 1. Kernel route: **cuda-oxide**, verified by the P0 spike (above); nvcc only as a

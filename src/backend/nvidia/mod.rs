@@ -83,10 +83,34 @@ impl Backend for NvidiaBackend {
     fn set_prefill_batch(&mut self, _n: usize) {
         // batched prefill is a P5 concern; single-token chunks for now
     }
+    fn context_limit(&self) -> Option<(usize, &'static str)> {
+        Some((
+            forward::MAX_DENSE_CELLS,
+            "dense attention only; QSA selection is not on the GPU yet",
+        ))
+    }
     fn new_session(&self, cap: usize) -> R<Box<dyn BackendSession>> {
+        // Capped to what the device attention kernels can serve (the CLI clamps
+        // --ctx to the same number and says so); a session longer than this could
+        // only ever fail mid-layer. Drop this once the selection path lands.
+        let cap = cap.min(forward::MAX_DENSE_CELLS);
         let sess = session::NvSession::new(&self.weights.arch, cap, &self.weights.gpu)?;
-        self.weights
-            .shrink_cache_for_session(session::session_bytes(&self.weights.arch, cap));
+        // The session just took its VRAM, so the expert cache ceiling has to be
+        // re-measured against what the driver reports free now. The old rule
+        // derived the cap from `total - reserve` and overcommitted the card, and
+        // the first upload that could not be served ended the request (and every
+        // one after it) with CUDA_ERROR_OUT_OF_MEMORY.
+        self.weights.resize_cache(0, false);
+        let mib = 1024.0 * 1024.0;
+        eprintln!(
+            "nvidia: {} | resident {:.0} MiB | session({}) {:.0} MiB | free now {:.0} MiB | expert cache cap {:.0} MiB",
+            self.weights.gpu.device_name,
+            self.weights.resident_bytes as f64 / mib,
+            cap,
+            session::session_bytes(&self.weights.arch, cap) as f64 / mib,
+            self.weights.gpu.free_bytes().unwrap_or(0) as f64 / mib,
+            self.weights.cache_cap() as f64 / mib
+        );
         Ok(Box::new(sess))
     }
     fn forward(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<f32>> {
@@ -132,19 +156,28 @@ impl Backend for NvidiaBackend {
         };
         Some(vec![
             format!(
-                "expert cache: hits {} misses {} ({:.1}% hit) evictions {} used {} MiB",
+                "vram: device {} MiB | free now {} MiB | resident {} MiB | held back for reserve+overhead {} MiB",
+                self.weights.gpu.total_vram / mib,
+                self.weights.gpu.free_bytes().unwrap_or(0) / mib,
+                self.weights.resident_bytes / mib,
+                (self.weights.gpu.reserve_bytes + device::CACHE_OVERHEAD_BYTES) / mib
+            ),
+            format!(
+                "expert cache: hits {} misses {} ({:.1}% hit) evictions {} used {} MiB of cap {} MiB",
                 c.hits,
                 c.misses,
                 100.0 * hit_rate,
                 c.evictions,
-                self.weights.cache_used() / mib
+                self.weights.cache_used() / mib,
+                self.weights.cache_cap() / mib
             ),
             format!(
-                "upload pool: reuses {} allocs {} refused {} held {} MiB",
+                "upload pool: reuses {} allocs {} refused {} held {} MiB | prefill upload failures {}",
                 p.reuses,
                 p.allocs,
                 p.drops,
-                p.held_bytes / mib
+                p.held_bytes / mib,
+                self.weights.prefetch_failures()
             ),
             self.weights.profile_report(),
         ])

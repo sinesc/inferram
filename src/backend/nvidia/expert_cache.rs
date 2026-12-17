@@ -155,6 +155,20 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         evicted
     }
 
+    /// Evict up to `n` coldest entries regardless of the byte cap. For the
+    /// out-of-memory path: `insert` can only evict once the new value exists,
+    /// so a cache that already fills the device needs room made first.
+    pub fn evict_coldest(&mut self, n: usize) -> Vec<V> {
+        let mut out = Vec::with_capacity(n.min(self.entries.len()));
+        for _ in 0..n {
+            match self.evict_lru() {
+                Some(v) => out.push(v),
+                None => break,
+            }
+        }
+        out
+    }
+
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
     }
@@ -378,5 +392,24 @@ mod tests {
         out.sort_by_key(|v| v[0]);
         assert_eq!(out, vec![vec![1; 50], vec![2; 50]]);
         assert_eq!(c.used_bytes(), 100);
+    }
+
+    #[test]
+    fn evict_coldest_frees_room_beyond_the_cap() {
+        // the cache is exactly full and a new upload needs device bytes: the
+        // out-of-memory path evicts regardless of the byte accounting
+        let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
+        c.insert(1, vec![1; 10], 5);
+        c.insert(2, vec![2; 10], 4);
+        c.insert(3, vec![3; 10], 9);
+        // coldest priority first (key 2), then key 1; the hot key 3 survives
+        let out = c.evict_coldest(2);
+        assert_eq!(out, vec![vec![2; 10], vec![1; 10]]);
+        assert_eq!(c.used_bytes(), 10);
+        assert!(c.peek(&3).is_some());
+        // asking for more than exists is not an error
+        assert_eq!(c.evict_coldest(8).len(), 1);
+        assert!(c.evict_coldest(4).is_empty());
+        assert_eq!(c.used_bytes(), 0);
     }
 }

@@ -99,7 +99,41 @@ pub struct PoolStats {
 /// silently grow the footprint (the expert cache's byte budget stays the
 /// accounting authority; this is a small bounded reserve on top of it).
 const POOL_PER_LEN: usize = 12;
-const POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Attempts to make room for one expert upload before the request fails.
+const ALLOC_RETRIES: usize = 3;
+/// Blobs released per attempt. One blob is ~1.8 MiB, so a round frees ~14 MiB
+/// against the ~1.8 MiB the upload needs: the retry is meant to succeed on the
+/// first attempt, the extra rounds only cover a card that is already tight.
+const EVICT_PER_RETRY: usize = 8;
+/// Largest expert blob in this artifact family: Q5_K gate + Q5_K up + Q6_K down
+/// for a [512, 2048] expert (2.19 MiB).
+const MAX_BLOB_BYTES: usize = 720_896 * 2 + 860_160;
+/// Ceiling on background prefill uploads in flight, derived from the headroom the
+/// cache leaves for them. Their VRAM is not in the cache's accounting until they
+/// are published, so an unbounded queue would be an unaccounted footprint.
+const PENDING_MAX_BLOBS: usize =
+    crate::backend::nvidia::device::PENDING_HEADROOM_BYTES / MAX_BLOB_BYTES;
+
+/// The headroom the expert cache leaves behind must really cover what the upload
+/// pool and the in-flight prefill queue can hold. If it does not, the accounting
+/// lies and the card runs dry mid-generation - which is exactly how long GPU
+/// answers used to get cut off with CUDA_ERROR_OUT_OF_MEMORY. Checked at compile
+/// time so the invariant cannot rot with the constants.
+const _: () = assert!(POOL_MAX_BYTES <= crate::backend::nvidia::device::POOL_HEADROOM_BYTES);
+const _: () = assert!(
+    PENDING_MAX_BLOBS * MAX_BLOB_BYTES <= crate::backend::nvidia::device::PENDING_HEADROOM_BYTES
+);
+// the derived queue size must not silently collapse to something useless
+const _: () = assert!(PENDING_MAX_BLOBS >= 8);
+
+/// Did this error come from the driver being out of memory (worth making room
+/// and retrying) rather than from a bug?
+fn is_out_of_memory(e: &ModelError) -> bool {
+    let s = e.0.to_lowercase();
+    s.contains("out of memory") || s.contains("insufficient")
+}
 
 impl BlobPool {
     fn new() -> Self {
@@ -118,6 +152,19 @@ impl BlobPool {
         self.held_bytes -= len;
         self.reuses += 1;
         Some(hit)
+    }
+
+    /// Hand every recycled upload buffer back to the driver. Only the pressure
+    /// path calls this: pooling exists to avoid re-allocating, but under an
+    /// out-of-memory the held bytes are the cheapest room to make.
+    fn drain(&mut self) -> Vec<PooledBuf> {
+        let mut out = Vec::new();
+        for v in self.free.values_mut() {
+            out.append(v);
+        }
+        self.held_bytes = 0;
+        self.drops += out.len() as u64;
+        out
     }
 
     /// Return a buffer; `false` means the pool is full and the caller should
@@ -184,6 +231,9 @@ pub struct NvWeights {
     profile: Mutex<ExpertProfile>,
     /// background expert prefill on/off (--expert-prefill)
     prefetch: std::sync::atomic::AtomicBool,
+    /// uploads the background prefill had to abandon (VRAM/driver errors); it
+    /// never fails a token, so the count is the only visible trace
+    prefetch_fails: std::sync::atomic::AtomicU64,
     /// prefetch targets in ranked order, most wanted first
     targets: Mutex<VecDeque<(u32, u32)>>,
     /// prefetches in flight on the copy stream
@@ -288,7 +338,16 @@ impl NvWeights {
         }
 
         let prof_dims = (arch.n_layer, arch.n_expert);
-        let cache_cap = gpu.budget_bytes.saturating_sub(resident_bytes);
+        // Size the expert cache from the memory the driver reports free AFTER
+        // the context exists and the resident weights are uploaded. Sizing it
+        // from `total - reserve` (the old rule) double-spent the ~700 MiB of
+        // CUDA context/module overhead, so the cache grew past the card and the
+        // first upload after that failed with CUDA_ERROR_OUT_OF_MEMORY - which
+        // killed the running request and every one that followed.
+        let cache_cap = match gpu.cache_capacity_bytes() {
+            Ok(c) => c,
+            Err(_) => gpu.budget_bytes.saturating_sub(resident_bytes),
+        };
         let cache = Mutex::new(LruCache::new(cache_cap, blob_bytes_arc));
 
         let theta_scale = (arch.rope_freq_base as f32).powf(-2.0 / arch.rope_dim_count as f32);
@@ -306,6 +365,7 @@ impl NvWeights {
             pool: Mutex::new(BlobPool::new()),
             profile: Mutex::new(ExpertProfile::new(prof_dims.0, prof_dims.1)),
             prefetch: std::sync::atomic::AtomicBool::new(true),
+            prefetch_fails: std::sync::atomic::AtomicU64::new(0),
             targets: Mutex::new(VecDeque::new()),
             pending: Mutex::new(Vec::new()),
         })
@@ -408,13 +468,114 @@ impl NvWeights {
     /// The expert gemv kernels launch on gpu.stream and read these buffers via
     /// raw cuLaunchKernel, which bypasses cuda-core's lease tracking, so the
     /// wait must be explicit or they race the copy-stream uploads.
+    ///
+    /// An upload can still fail when the cache already occupies the card,
+    /// because `LruCache::insert` only evicts a value that exists: the bytes for
+    /// the new blob have to come from somewhere. So release the coldest blobs and
+    /// retry, and hold the cap to the size that demonstrably fits - otherwise one
+    /// out-of-memory turns into a permanently broken backend (every later request
+    /// fails at its first miss with no way back).
     fn load_expert(&self, layer: u32, expert: u32, geom: &ExpertGeom) -> R<ExpertBlob> {
-        let (blob, ev) = self.upload_expert(layer, expert, geom)?;
-        self.gpu
-            .stream
-            .wait(&ev)
-            .map_err(|e| ModelError(format!("stream wait: {e:?}")))?;
-        Ok(blob)
+        let mut last: Option<ModelError> = None;
+        for attempt in 0..ALLOC_RETRIES.max(1) {
+            match self.upload_expert(layer, expert, geom) {
+                Ok((blob, ev)) => {
+                    self.gpu
+                        .stream
+                        .wait(&ev)
+                        .map_err(|e| ModelError(format!("stream wait: {e:?}")))?;
+                    return Ok(blob);
+                }
+                Err(e) => {
+                    if attempt + 1 >= ALLOC_RETRIES || !is_out_of_memory(&e) {
+                        return Err(e);
+                    }
+                    let freed = self.make_room(EVICT_PER_RETRY * (attempt + 1));
+                    if freed == 0 {
+                        return Err(e);
+                    }
+                    // the configured cap proved unreachable; keep it where the
+                    // cache actually stands instead of re-growing into the wall
+                    let used = self.cache_used();
+                    self.cache.lock().unwrap().set_capacity(used);
+                    eprintln!(
+                        "nvidia: expert upload out of memory, released {} MiB of cold experts (cache cap now {} MiB)",
+                        freed / (1024 * 1024),
+                        used / (1024 * 1024)
+                    );
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.expect("the retry loop sets an error before falling out"))
+    }
+
+    /// Force `n` coldest blobs out of the cache and hand their bytes to the
+    /// driver, starting with the recycled upload buffers (they cost nothing to
+    /// give up). Returns the bytes released (0 when nothing was left to evict).
+    fn make_room(&self, n: usize) -> usize {
+        let mut bytes = 0usize;
+        let drained = { self.pool.lock().unwrap().drain() };
+        for (buf, ev) in drained {
+            let len = buf.num_bytes();
+            if !self.release_buf(buf, ev) {
+                continue;
+            }
+            bytes += len;
+        }
+        let evicted = self.cache.lock().unwrap().evict_coldest(n);
+        bytes + self.release(evicted)
+    }
+
+    /// Release one recycled buffer, honouring the event that fences the compute
+    /// work still reading it.
+    fn release_buf(&self, buf: DeviceBuffer<u8>, ev: Option<Arc<CudaEvent>>) -> bool {
+        if let Some(ev) = ev {
+            if self.gpu.copy_stream.wait(&ev).is_err() {
+                return false;
+            }
+        }
+        // SAFETY: the pooled event was recorded on the compute stream after every
+        // kernel this thread had queued, so waiting on it orders the pending raw
+        // launches before the free that `drop_async` puts on the copy stream.
+        unsafe { buf.drop_async(&self.gpu.copy_stream) }.is_ok()
+    }
+
+    /// Give evicted blobs back to the driver instead of pooling them - under
+    /// memory pressure a free list is the opposite of what is needed.
+    ///
+    /// Ordering matches the pool's rule (see the module docs): the expert pointer
+    /// table holds raw device pointers, so compute already queued on the compute
+    /// stream may still be reading these bytes. Fence it with an event, make the
+    /// copy stream wait on that event, then enqueue stream-ordered frees.
+    fn release(&self, evicted: Vec<Arc<ExpertBlob>>) -> usize {
+        if evicted.is_empty() {
+            return 0;
+        }
+        let Ok(ev) = self.gpu.stream.record_event(None) else {
+            return 0;
+        };
+        if self.gpu.copy_stream.wait(&ev).is_err() {
+            return 0;
+        }
+        let mut bytes = 0usize;
+        for blob in evicted {
+            let Ok(blob) = Arc::try_unwrap(blob) else {
+                continue;
+            };
+            let n = blob_bytes(&blob);
+            // SAFETY: the event wait above orders every pending compute read
+            // before the copy stream, which is the stream these frees go on; the
+            // buffers were allocated on it (see `take_buf`).
+            let mut ok = true;
+            ok &= unsafe { blob.gate.drop_async(&self.gpu.copy_stream) }.is_ok();
+            ok &= unsafe { blob.up.drop_async(&self.gpu.copy_stream) }.is_ok();
+            ok &= unsafe { blob.down.drop_async(&self.gpu.copy_stream) }.is_ok();
+            if ok {
+                bytes += n;
+            }
+        }
+        bytes
     }
 
     /// A device buffer of `len` bytes for an expert upload: recycled from the
@@ -469,18 +630,31 @@ impl NvWeights {
         Ok(())
     }
 
-    /// Shrink the cache capacity (called when a session allocation eats into
-    /// the budget).
-    pub fn shrink_cache_for_session(&self, session_bytes: usize) {
-        let cap = self
-            .gpu
-            .budget_bytes
-            .saturating_sub(self.resident_bytes + session_bytes);
+    /// Re-measure free VRAM and re-size the expert cache to what is left after
+    /// the reserve, the pool/scratch allowance and `extra_reserved` (bytes the
+    /// caller wants held back for something else). Called after anything large is
+    /// allocated - the resident upload, then the device session - and by the
+    /// out-of-memory path in `load_expert`. `release` says what to do with the
+    /// blobs that no longer fit: pool them (normal shrink) or hand the bytes to
+    /// the driver (pressure).
+    pub fn resize_cache(&self, extra_reserved: usize, release: bool) {
+        let cap = match self.gpu.cache_capacity_bytes() {
+            Ok(c) => crate::backend::nvidia::device::cache_capacity(c, extra_reserved),
+            Err(_) => self
+                .gpu
+                .budget_bytes
+                .saturating_sub(self.resident_bytes + extra_reserved),
+        };
         // in-flight prefetches were sized against the old budget; dropping them
         // keeps the reservation honest (the demand path reloads if needed)
         self.clear_prefetch();
         let evicted = self.cache.lock().unwrap().set_capacity(cap);
-        if let Err(e) = self.recycle(evicted) {
+        if evicted.is_empty() {
+            return;
+        }
+        if release {
+            self.release(evicted);
+        } else if let Err(e) = self.recycle(evicted) {
             eprintln!("nvidia: cache shrink recycle: {e}");
         }
     }
@@ -557,6 +731,11 @@ impl NvWeights {
     /// never makes the compute stream wait, so the only cost is link bandwidth
     /// that the demand path would not have used in this window anyway.
     /// `budget` bounds the bytes issued per call.
+    ///
+    /// An upload that fails here (a tight card, a driver error) is counted in
+    /// `prefetch_failures`, ends this round and returns Ok: background prefill is
+    /// an optimisation and must never cost a token, unlike the demand path whose
+    /// miss the caller has to report.
     pub fn service_prefetch(&self, budget: usize) -> R<()> {
         // 1. publish uploads whose copy has completed
         let mut done: Vec<((u32, u32), Arc<ExpertBlob>)> = Vec::new();
@@ -590,6 +769,10 @@ impl NvWeights {
         let blob = self.avg_blob_bytes();
         let mut issued = 0usize;
         while issued + blob <= budget {
+            // the queue is VRAM the cache does not count yet
+            if self.pending.lock().unwrap().len() >= PENDING_MAX_BLOBS {
+                break;
+            }
             let Some(key) = self.targets.lock().unwrap().pop_front() else {
                 break;
             };
@@ -616,7 +799,21 @@ impl NvWeights {
             if resident || inflight || !fits {
                 continue;
             }
-            let (b, ev) = self.upload_expert(key.0, key.1, geom)?;
+            let (b, ev) = match self.upload_expert(key.0, key.1, geom) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let n = self
+                        .prefetch_fails
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n == 0 {
+                        eprintln!(
+                            "nvidia: background expert prefill disabled itself after a failed upload ({e}); the demand path still loads experts on request"
+                        );
+                        self.set_prefill_enabled(false);
+                    }
+                    break;
+                }
+            };
             issued += blob;
             self.pending.lock().unwrap().push(PendingUpload {
                 key,
@@ -703,6 +900,17 @@ impl NvWeights {
 
     pub fn cache_used(&self) -> usize {
         self.cache.lock().unwrap().used_bytes()
+    }
+
+    /// Byte ceiling the expert cache is currently allowed to occupy.
+    pub fn cache_cap(&self) -> usize {
+        self.cache.lock().unwrap().cap_bytes()
+    }
+
+    /// Uploads the background prefill abandoned (it never fails a token).
+    pub fn prefetch_failures(&self) -> u64 {
+        self.prefetch_fails
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn resident(&self, name: &str) -> R<&DeviceBuffer<u8>> {

@@ -28,7 +28,7 @@ use crate::backend::R;
 
 /// Dense attention covers at most this many cached cells (QSA top_k + ratio
 /// - 1); beyond that the selection path (not on GPU yet) would be needed.
-const MAX_DENSE_CELLS: usize = 2051;
+pub const MAX_DENSE_CELLS: usize = 2051;
 
 /// All per-token scratch buffers, allocated once per `forward()` call.
 struct Scratch {

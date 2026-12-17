@@ -27,6 +27,7 @@
   .msg.assistant { align-self: flex-start; background: var(--assistant); border: 1px solid var(--border); }
   .msg .role { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
   .msg .think { color: var(--dim); font-style: italic; border-left: 2px solid var(--border); padding-left: 8px; margin: 4px 0; }
+  .msg .err { color: #f7768e; border-left: 2px solid #f7768e; padding-left: 8px; margin: 4px 0; white-space: pre-wrap; }
   #controls { border-top: 1px solid var(--border); padding: 10px 16px; display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
   #controls label { font-size: 12px; color: var(--dim); display: flex; flex-direction: column; gap: 2px; }
   #controls input, #controls select {
@@ -62,7 +63,7 @@
   <label>temp<input id="temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
   <label>top-p<input id="top-p" type="number" step="0.05" min="0" max="1" value="0.9"></label>
   <label>top-k<input id="top-k" type="number" step="1" min="0" value="20"></label>
-  <label>max tokens<input id="max-tokens" type="number" step="8" min="1" max="2048" value="256"></label>
+  <label>max tokens<input id="max-tokens" type="number" step="8" min="1" max="16384" value="256"></label>
   <label>thinking<input id="thinking" type="checkbox" checked></label>
   <div id="prompt-wrap">
     <textarea id="prompt" placeholder="Type a message... (Enter to send, Shift+Enter for newline)"></textarea>
@@ -114,11 +115,12 @@ function thinkBlock(el, text) {
   el.appendChild(d);
 }
 
-function renderAssistant(bodyEl, text, reasoning) {
+function renderAssistant(bodyEl, text, reasoning, error) {
   bodyEl.textContent = "";
   if (reasoning) {
     thinkBlock(bodyEl, reasoning);
     if (text) bodyEl.appendChild(document.createTextNode(text));
+    if (error) errorBlock(bodyEl, error);
     transcript.scrollTop = transcript.scrollHeight;
     return;
   }
@@ -142,7 +144,17 @@ function renderAssistant(bodyEl, text, reasoning) {
     bodyEl.appendChild(thinkDiv);
   }
   if (rest) bodyEl.appendChild(document.createTextNode(rest));
+  if (error) errorBlock(bodyEl, error);
   transcript.scrollTop = transcript.scrollHeight;
+}
+
+// An engine failure must be visible: a stream that stops mid-sentence because
+// the backend gave up looked exactly like a normal short answer.
+function errorBlock(el, msg) {
+  const d = document.createElement("div");
+  d.className = "err";
+  d.textContent = "stopped: " + msg;
+  el.appendChild(d);
 }
 
 function setBusy(busy) {
@@ -181,6 +193,7 @@ async function send() {
   let full = "";
   let reasoning = "";
   let finish = null;
+  let error = null;
 
   try {
     const res = await fetch("/v1/chat/completions", {
@@ -211,6 +224,9 @@ async function send() {
         if (data === "[DONE]") continue;
         try {
           const chunk = JSON.parse(data);
+          if (chunk.error) {
+            error = chunk.error.message || JSON.stringify(chunk.error);
+          }
           const choice = chunk.choices?.[0];
           if (choice?.finish_reason) finish = choice.finish_reason;
           const delta = choice?.delta?.content || "";
@@ -219,9 +235,11 @@ async function send() {
             full += delta;
             reasoning += think;
             tokens++;
-            renderAssistant(bodyEl, full, reasoning);
+            renderAssistant(bodyEl, full, reasoning, error);
             const dt = (performance.now() - t0) / 1000;
             perfEl.textContent = tokens + " tokens, " + (tokens / dt).toFixed(2) + " tok/s";
+          } else if (error) {
+            renderAssistant(bodyEl, full, reasoning, error);
           }
         } catch (e) { /* partial line, ignore */ }
       }
@@ -231,6 +249,7 @@ async function send() {
       if (reasoning) msg.reasoning_content = reasoning;
       history.push(msg);
     }
+    if (error) renderAssistant(bodyEl, full, reasoning, error);
     const dt = (performance.now() - t0) / 1000;
     perfEl.textContent = tokens + " tokens in " + dt.toFixed(1) + "s (" + (tokens / dt).toFixed(2)
       + " tok/s)" + (finish ? ", finished: " + finish : "");

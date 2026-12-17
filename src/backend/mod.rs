@@ -59,6 +59,13 @@ pub trait Backend: Send + Sync {
     fn stats_lines(&self) -> Option<Vec<String>> {
         None
     }
+    /// A ceiling the backend imposes on the session length below the model's own
+    /// context length, with the reason. `serve`/`generate`/`forward` clamp
+    /// `--ctx` to it and say so up front, which turns "the answer stops
+    /// mid-sentence on a backend error" into a clean stop at a known limit.
+    fn context_limit(&self) -> Option<(usize, &'static str)> {
+        None
+    }
     /// Persist any learned backend state (nvidia: the expert routing profile).
     /// Only meaningful when LoadOpts::expert_profile named a file.
     fn persist(&self) -> R<()> {

@@ -58,8 +58,21 @@ generates at a time (single model state machine); one HTTP request per connectio
 
 Sampling defaults: greedy (`temperature: 0`), no top-k/p truncation unless requested. Nothing is
 masked inside the sampler: the model stops by sampling its own end-of-turn token, and the
-generation loop turns that into a stop. `finish_reason` is `stop` for a stop token or stop string
-and `length` when `max_tokens` cut the turn.
+generation loop turns that into a stop. `finish_reason` is `stop` for a stop token or stop string,
+`length` when the token budget or the context window cut the turn, and `error` when the engine
+gave up mid-turn. `max_tokens` is clamped to the room the context window has left
+(`ctx - prompt`), so a request for 16384 tokens against a 16384-token window ends at `length`
+instead of walking off the end of the cache.
+
+If generation fails (device out of memory, a backend limit, a worker panic) the stream says so:
+an `{"error": {...}}` chunk, then a normal terminating chunk with `finish_reason: "error"` and
+`[DONE]`, and the partial answer is kept. Non-streaming requests answer 200 with the partial
+message, `finish_reason: "error"` and a top-level `error` object. A prompt that does not fit the
+window is a 400. The embedded UI renders all of this; before that a failed turn just looked like
+a short answer.
+
+`INFERRAM_STATS=1` makes the server log VRAM, expert-cache, upload-pool and profile counters
+after every request (this is what identifies a truncation as cache pressure vs. a model stop).
 
 Response text handling:
 - stop ids come from the artifact (`tokenizer.ggml.eos_token_id` = im_end 248046,
@@ -88,16 +101,24 @@ inferram serve --weights T [--engram E] [--backend cpu|nvidia] [--host H] [--por
 
 `--backend` selects the compute backend (default `cpu`). The `nvidia` backend needs a
 build with `--features nvidia` (pulls in NVIDIA's `cuda-core` runtime; requires libclang
-to build): weight loading, VRAM residency, the LRU expert cache and device session
-allocation work; the forward pass is not implemented yet. `--vram-reserve-mib`
-(default 512) leaves VRAM unallocated. One backend per process - there is no live
-backend switching.
+to build): decode forward pass, VRAM residency for the non-expert weights, a byte-budgeted
+LRU expert cache over the mmap with background prefill, and device sessions. It is decode
+only (no batched prefill) and its attention is dense, so a session is capped at **2051
+cached cells** until QSA selection lands on GPU - `serve`/`generate` clamp `--ctx` to that
+and print a note, so long GPU turns end at `finish_reason: length` rather than erroring
+mid-answer. The CPU backend has no such cap.
+
+VRAM: the expert-cache budget is measured from what the driver reports **free** after the
+context, the resident weights and the session exist, minus `--vram-reserve-mib` (default
+512) and a fixed ~192 MiB overhead allowance (upload pool, in-flight prefill blobs, scratch).
+One backend per process - there is no live backend switching.
 
 `generate` prints `ids:` (the sampled stream, stop token excluded), `reasoning:` when the model
 emitted a think block, `text:` (the answer) and a `finished: stop|length` line on stderr.
 
 Context: default `--ctx 16384`; the full model context length is supported (up to
-`context_length` from the artifact, 1M positions). Full-attention layers use **QSA sparse
+`context_length` from the artifact, 1M positions) on the CPU backend; the nvidia backend
+currently serves up to 2051 positions (see above). Full-attention layers use **QSA sparse
 attention** (lightning indexer: blocks of 4 positions pooled/normed/roped, scored per indexer
 head, top-2051 cells selected per step; below ~2051 cached cells the selection covers every
 cell, i.e. dense attention exactly). The KV cache stores **f16** (converted on read), halving
@@ -151,7 +172,12 @@ INFERRAM_LONG_CTX=1 cargo test --release --test long_ctx          # QSA smoke, 2
 ```
 
 Env overrides: `INFERRAM_GGUF`, `INFERRAM_ENGRAM`, `INFERRAM_GOLDEN`, `INFERRAM_THREADS`,
-`INFERRAM_PHASES`, `INFERRAM_LONG_CTX`, `INFERRAM_LONG_TOKENS`, `INFERRAM_INCLUDE_LONG`.
+`INFERRAM_PHASES`, `INFERRAM_LONG_CTX`, `INFERRAM_LONG_TOKENS`, `INFERRAM_INCLUDE_LONG`,
+`INFERRAM_STATS` (per-request backend counters in `generate` and in `serve`).
+GPU probes (need a free card): `INFERRAM_NVIDIA_TEST=1 CUDA_VISIBLE_DEVICES=1 cargo test
+--release --features nvidia --test nvidia_load -- --nocapture` (load + cache accounting),
+`INFERRAM_VRAM_PROBE=1 ... -- nvidia_vram_wall` (where the driver actually refuses memory -
+the numbers the cache budget is derived from).
 Synthetic kernel probes (no model files needed): `cargo test --release --test qsa_bench`. 
 
 ## Layout
@@ -166,9 +192,11 @@ Synthetic kernel probes (no model files needed): `cargo test --release --test qs
   selection, `qsa_score_and_select`), `kernels.rs` (f32 primitives), `simd.rs` (runtime-dispatched
   AVX2 kernels), `gdn_wy.rs` (WY-form chunked GDN)
 - `src/backend/nvidia/` - CUDA backend (cargo feature `nvidia`): `weights.rs` (resident
-  VRAM upload + byte-budgeted LRU expert cache over the mmap), `expert_cache.rs` (pure LRU
-  bookkeeping + stats), `session.rs` (device KV/GDN/indexer/PLE state), `device.rs`
-  (context + compute/copy streams, VRAM budget). Forward pass: not implemented yet.
+  VRAM upload + byte-budgeted LRU expert cache over the mmap, evict-and-retry under
+  pressure), `expert_cache.rs` (pure LRU bookkeeping + stats), `session.rs` (device
+  KV/GDN/indexer/PLE state), `device.rs` (context + compute/copy streams, free-VRAM
+  measurement and the cache capacity rule), `forward.rs` (per-token decode graph).
+  Not on GPU yet: batched prefill, QSA selection beyond 2051 cells, MTP.
 - `src/arch.rs` - model config from GGUF metadata
 - `src/tokenizer.rs`, `src/template.rs`, `src/unicode_tables.rs` - BPE tokenizer + chat template
   (`StreamEncoder` for prefix-stable streaming text, `AnswerStream` for the reasoning split)
