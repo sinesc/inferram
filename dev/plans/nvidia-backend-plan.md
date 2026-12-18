@@ -433,7 +433,13 @@ per warp, u16 quant + F32x2 activation loads: GPU0 +22%, GPU1 neutral because
 it was already DRAM-bound). End of the pass: GPU0 43 -> 84 tok/s, GPU1 25.3 ->
 34.8; on GPU0 the gemvs are now at the DRAM roof and the exposed upload wait
 (~5 ms) plus launch dispatch (~1.5 ms) are the remaining costs; on GPU1 the
-wait (23 ms/token) dominates.
+wait (23 ms/token) dominates. **P13 (transfer path)** then found the ranked
+prefetch had never run at all (`warm_up` could not build a target list and the
+`score >= 2.0` gate filtered out every expert under the 10-token decay window),
+fixed both and bounded the background queue to 2 jobs: GPU0 84 -> 94 tok/s
+(+12%), GPU1 34.8 -> 41.8 (+20%), misses 2570 -> 2204 and 5169 -> 2476, warm-up
+from ~100 to ~25 tokens. Cold (no profile) is unchanged by construction. See
+`upload-thread-plan.md` P13.
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,

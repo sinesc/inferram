@@ -131,3 +131,65 @@ the table above is one session per row.
 4. The `promised` accounting is approximate for `room_for_prefetch` (assumes the
    average blob size); exact per-job byte tracking would only matter if blob sizes
    diverged further.
+## P13: the background prefetch was dead, and fixing it
+
+**Diagnosis.** `INFERRAM_STATS=1` reported `urgent: 5144 jobs` against 5144 total
+jobs, and a temporary counter showed `prefetch: attempts 0`: the ranked
+prefetch never queued a single blob. Two independent gates caused it.
+
+1. `prefetch_pass` only rebuilt the target list when
+   `toks - rank_epoch >= RANK_REFRESH_TOKENS (32)`. `warm_up` runs at session
+   start with `toks == 0` and `rank_epoch == 0`, so the call that exists to fill
+   the cache before the first token built nothing, and the first list appeared at
+   token 32.
+2. `rank_targets` dropped every expert whose `profile_score < 2.0`. The profile
+   decays every 2 tokens by 0.85, so the steady-state score of an expert routed
+   once per token is 12.8, but one routed once every 10 tokens is ~1.3 and the
+   average expert (8 of 256 per layer per token) is ~0.2-0.4. The gate kept a
+   handful of experts per layer, all of which were already resident.
+
+So the cache was filled only by demand misses, one exposed upload wait at a
+time, and 900 of the 5960 slots were still empty after 250 tokens.
+
+**Fix.** Build the first target list immediately (`n_rank == 0`), gate on
+`score <= 0.0` instead of `< 2.0` (anything ever seen is worth a *free* slot; the
+existing `prio > coldest` admission rule already refuses one that would displace
+a hotter resident), and bound the background queue to
+`PREFETCH_INFLIGHT_MAX = 2` jobs (queued or in flight, tracked as
+`prefetch_out` in the uploader). The bound matters because every copy shares the
+one copy stream: an unbounded queue would put a demand miss behind megabytes of
+speculation.
+
+**A/B, 250-token warm profile, alternating in one session:**
+
+| case | before | after | delta |
+|---|---|---|---|
+| GPU0 | 84.50 / 82.03 / 83.33 | **94.43 / 91.90 / 93.99** | **+12%** |
+| GPU1 | 34.83 / 34.88 / 34.91 | **41.87 / 41.84 / 41.78** | **+20%** |
+
+Misses over the run: 2570 -> 2204 on GPU0 (97.0% hit, 251 evictions), 5169 ->
+2476 on GPU1. nsys per-token `moe_wait` spin: GPU0 steady state 1.18 -> 0.76
+ms/token, and the cache now warms in ~25 tokens instead of ~100 (was 16 ms/token
+of spin at token 1, 31.5 ms at token 0 and 14 ms/token at token 10). GPU1 is
+~2.5 ms/token of spin in steady state.
+
+Cold case (no profile, 64 tokens): neutral, 74.0/75.0 -> 74.2/74.6 GPU0 and
+26.9 -> 26.9 GPU1. With no profile `rank_targets` has nothing to rank, so the
+change is a no-op there.
+
+**Tried and rejected on measurement** (all neutral): rank refresh every 8 or 4
+tokens instead of 32; in-flight cap 4 instead of 2; profile decay 0.95 / 0.99 /
+1.0 instead of 0.85; pausing prefetch while demand jobs are outstanding (it
+slows the fill as much as it shortens the demand wait).
+
+**Where a demand miss spends its time** (`tests/nvidia_transfer.rs`, new):
+standalone on GPU0 a job is 60 us of page-cache `pread` + 63 us of pinned copy
+(32 GB/s read, 29 GB/s copy); on GPU1 the copy is 600 us (3.1 GB/s on the x2
+link). Four concurrent workers see 1.9 MB preads at 10-20 GB/s each (host
+page-cache copy bandwidth), which is the rest of the ~280 us in-model miss
+latency. The trunk file stays page-cache resident (45 GB of page cache holds
+trunk + engram mmap; disk reads during a run are zero).
+
+Remaining transfer-path cost: ~0.8 ms/token exposed on GPU0 and ~2.5 ms/token on
+GPU1. On GPU1 the 3.1 GB/s link moves ~10 GB over a 250-token run, i.e. 3.2 s of
+the 6 s run, so what is left there is bytes, not latency.

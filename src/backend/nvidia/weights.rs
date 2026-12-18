@@ -244,6 +244,11 @@ const RANK_REFRESH_TOKENS: u64 = 32;
 const PREFETCH_FILL_INTERVAL_US: u64 = 200;
 /// Bytes the decode thread may queue per service pass.
 pub const PREFETCH_CALL_BUDGET: usize = 64 * 1024 * 1024;
+/// Background jobs the uploader may have queued or in flight at once. A demand
+/// copy shares the one copy stream with them, so a deep speculative backlog
+/// would put the token behind the prefetch it is waiting on: this bounds the
+/// worst-case extra wait to the copies of this many blobs.
+const PREFETCH_INFLIGHT_MAX: usize = 2;
 
 /// Per-layer byte geometry of the stacked expert tensors: (slice base, bytes
 /// per expert). Bases are 0 - each expert's slice starts at its index within
@@ -1056,9 +1061,12 @@ impl NvWeights {
         for rank in 0..per_layer {
             for (l, order) in rounds.iter_mut().enumerate() {
                 let Some(&e) = order.get(rank) else { continue };
-                // a score below ~2 uses means the expert is a long-tail visitor;
-                // prefetching it would only displace something hotter
-                if self.profile_score(l, e) < 2.0 {
+                // Never-seen experts are not targets: with no evidence they are
+                // as likely to be cold as hot, and a cold start must not spend
+                // the link guessing. Anything seen is worth a *free* slot - the
+                // admission rule in `post_expert` already refuses one that would
+                // displace a hotter resident.
+                if self.profile_score(l, e) <= 0.0 {
                     continue;
                 }
                 // Already resident is not a target. Skipping it *here* rather than in
@@ -1360,8 +1368,12 @@ impl NvWeights {
         // layer's experts, so it is throttled: the profile decays per token but its
         // *order* barely moves.
         let toks = self.tokens.load(Ordering::Relaxed);
+        // The first build must not wait for tokens to pass: `warm_up` runs at
+        // session start with a loaded profile and has to fill the cache before
+        // the first token pays for its misses.
         if self.targets.lock().unwrap().is_empty()
-            && toks - self.rank_epoch.load(Ordering::Relaxed) >= RANK_REFRESH_TOKENS
+            && (self.n_rank.load(Ordering::Relaxed) == 0
+                || toks - self.rank_epoch.load(Ordering::Relaxed) >= RANK_REFRESH_TOKENS)
         {
             self.rank_epoch.store(toks, Ordering::Relaxed);
             self.n_rank.fetch_add(1, Ordering::Relaxed);
@@ -1376,7 +1388,10 @@ impl NvWeights {
         let mut issued = 0usize;
         let mut blocked: Vec<(u32, u32)> = Vec::new();
         let mut tries = 0usize;
-        while issued + blob <= budget && tries < 256 {
+        while issued + blob <= budget
+            && tries < 256
+            && self.up.prefetch_outstanding() < PREFETCH_INFLIGHT_MAX
+        {
             tries += 1;
             let Some(key) = self.targets.lock().unwrap().pop_front() else {
                 break;

@@ -144,6 +144,10 @@ struct State {
     /// keys queued, in flight, or awaiting pickup: keeps a demand miss from
     /// starting a second copy of bytes that are already on their way
     promised: HashSet<(u32, u32)>,
+    /// background (non-urgent) jobs queued or in flight: what the prefetch
+    /// pacing in `weights.rs` bounds, so a demand copy never queues behind a
+    /// deep backlog of speculative work
+    prefetch_out: usize,
     quit: bool,
 }
 
@@ -177,6 +181,7 @@ impl Uploader {
                 jobs: VecDeque::new(),
                 done: VecDeque::new(),
                 promised: HashSet::new(),
+                prefetch_out: 0,
                 quit: false,
             })),
             work: Arc::new(Condvar::new()),
@@ -264,6 +269,9 @@ impl Uploader {
             if ready {
                 let o = s.done.remove(i).expect("index");
                 s.promised.remove(&(o.0, o.1));
+                if !o.2 {
+                    s.prefetch_out = s.prefetch_out.saturating_sub(1);
+                }
                 out.push(o);
             } else {
                 i += 1;
@@ -280,8 +288,11 @@ impl Uploader {
         let mut s = self.st.lock().unwrap();
         loop {
             if let Some(i) = s.done.iter().position(|o| (o.0, o.1) == key) {
-                let (_, _, _, res) = s.done.remove(i).expect("position");
+                let (_, _, urgent, res) = s.done.remove(i).expect("position");
                 s.promised.remove(&key);
+                if !urgent {
+                    s.prefetch_out = s.prefetch_out.saturating_sub(1);
+                }
                 return res;
             }
             if s.quit || !s.promised.contains(&key) {
@@ -311,6 +322,7 @@ impl Uploader {
                 keep.push_back(j);
             } else {
                 s.promised.remove(&j.key);
+                s.prefetch_out = s.prefetch_out.saturating_sub(1);
                 dropped.push(j.key);
             }
         }
@@ -323,10 +335,18 @@ impl Uploader {
         let mut s = self.st.lock().unwrap();
         if let Some(i) = s.jobs.iter().position(|j| j.key == key) {
             if let Some(mut j) = s.jobs.remove(i) {
+                if !j.urgent {
+                    s.prefetch_out = s.prefetch_out.saturating_sub(1);
+                }
                 j.urgent = true;
                 s.jobs.push_front(j);
             }
         }
+    }
+
+    /// Background jobs currently queued or in flight.
+    pub fn prefetch_outstanding(&self) -> usize {
+        self.st.lock().unwrap().prefetch_out
     }
 
     /// Stop the workers and join them. Safe to call more than once.
