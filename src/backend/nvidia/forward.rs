@@ -297,6 +297,10 @@ impl<'a> Forward<'a> {
     /// One token through the whole model; returns the last-token logits.
     /// Advances `sess.pos` by one.
     pub fn forward_token(&mut self, sess: &mut NvSession, tok: u32) -> R<Vec<f32>> {
+        // P10a host-phase attribution, measured without a profiler: summing CUPTI
+        // kernel durations overstates busyness at ~1700 launches/token, so the decode
+        // thread's own waits are timed here and printed by INFERRAM_STATS.
+        let _tt0 = std::time::Instant::now();
         let Forward {
             gpu,
             kernels,
@@ -365,10 +369,13 @@ impl<'a> Forward<'a> {
             (a.n_embd / 32) as u32,
         )?;
         sess.pos += 1;
+        let _tl = std::time::Instant::now();
         let logits = scratch
             .logits
             .to_host_vec(&gpu.stream)
             .map_err(|e| ModelError(format!("logits d2h: {e:?}")))?;
+        weights.t_out_add(_tl.elapsed().as_nanos() as u64);
+        weights.t_token_add(_tt0.elapsed().as_nanos() as u64);
         // token complete: slide the routing-frequency window the cache ranks by
         weights.profile_end_token();
         Ok(logits)
@@ -846,9 +853,11 @@ fn attn_step(
     if select {
         // the scores D2H was recorded before the projections were queued, so this
         // wait is normally already satisfied
+        let _tc = std::time::Instant::now();
         s.scores_event
             .synchronize()
             .map_err(|e| ModelError(format!("qsa score wait: {e:?}")))?;
+        w.t_scores_add(_tc.elapsed().as_nanos() as u64);
         let nb_blocks = n_cached.div_ceil(ratio);
         let host = &mut s.scores_host;
         host.clear();
@@ -999,9 +1008,11 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
     }
 
     // wait for the selection, then run the routed experts
+    let _ts = std::time::Instant::now();
     s.sel_event
         .synchronize()
         .map_err(|e| ModelError(format!("sel event wait: {e:?}")))?;
+    w.t_sel_add(_ts.elapsed().as_nanos() as u64);
     // copy the ids out of the pinned buffer so the borrow ends before the
     // expert loop mutates other scratch fields
     let mut sel_ids = [0u32; 16];

@@ -600,6 +600,30 @@ tokens, and resident experts are filtered at build time). `prefill service` is
 0.02 ms/token. `is_out_of_memory` never matched cuda-core's
 `CUDA_ERROR_OUT_OF_MEMORY` spelling, so the P6b retry path was partly dead.
 
+## P11 (deferred by decision, measured 2026-12-17): batched prefill on the GPU
+
+The nvidia backend processes the prompt one token per step, so every prompt token pays
+the full weight trip. Timed on GPU0 with two prompt sizes against a load baseline
+(`--max-tokens 2`, warm profile, ~1430-token prompt):
+
+| path | ms/token | tok/s |
+|---|---|---|
+| nvidia, no batching | 17.2 | **58** |
+| cpu backend, `prefill_batch` = 256 (default) | 38.6 | 26 |
+| Strata, GPU0 | - | **6229** |
+
+The GPU is only 2.2x faster than the *batched CPU* here, and ~107x off Strata: a
+4K-token prompt takes ~71 s versus ~0.7 s, a 16K prompt ~4.6 min. This is the largest
+remaining user-visible gap (time to first token) and the reason `longctx16k` is opt-in
+in the parity harness.
+
+Related defect to fix whenever this is picked up: `--prefill-batch` parses in
+`main.rs` and is a silent no-op in `NvidiaBackend::set_prefill_batch`; it must warn.
+
+Kept out of P10 deliberately (different code: batched expert/attention/GDN/HC shapes),
+but P10c's device-resolved expert table is exactly what a batched MoE kernel needs to
+index per-row experts without host work, so P10 makes P11 cheaper, not harder.
+
 ## Resolved questions
 
 1. Kernel route: **cuda-oxide**, verified by the P0 spike (above); nvcc only as a

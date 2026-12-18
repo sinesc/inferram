@@ -155,6 +155,8 @@ impl Backend for NvidiaBackend {
         } else {
             0.0
         };
+        let (ph_tok, ph_sel, ph_scores, ph_out) = self.weights.phase_timing();
+        let (pub_ms, fill_ms) = self.weights.prefill_split(toks);
         Some(vec![
             format!(
                 "expert io: upload threads {:.0} ms total for {} jobs / {} MiB staged / {} fails ({:.2} ms/token of worker time) | decode thread: demand wait {:.2} ms/token, prefill service {:.2} ms/token (publish {:.2} + queue-fill {:.2}), queue {} in {} ranks | {} tokens",
@@ -165,11 +167,21 @@ impl Backend for NvidiaBackend {
                 up_ms / toks as f64,
                 wait_ms / toks as f64,
                 pre_ms / toks as f64,
-                self.weights.prefill_split(toks).0,
-                self.weights.prefill_split(toks).1,
+                pub_ms,
+                fill_ms,
                 self.weights.upload_queued(),
                 self.weights.rank_rebuilds(),
                 toks
+            ),
+            format!(
+                "decode host: {:.2} ms/token total | sel sync {:.2} | qsa sync {:.2} | logits fetch {:.2} | upload wait {:.2} | prefill {:.2} | launch+issue ~{:.2}",
+                ph_tok / toks as f64,
+                ph_sel / toks as f64,
+                ph_scores / toks as f64,
+                ph_out / toks as f64,
+                wait_ms / toks as f64,
+                pre_ms / toks as f64,
+                (ph_tok - ph_sel - ph_scores - ph_out - wait_ms - pre_ms) / toks as f64,
             ),
             format!(
                 "vram: device {} MiB | free now {} MiB | resident {} MiB | held back for reserve+overhead {} MiB",

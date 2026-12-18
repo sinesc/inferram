@@ -1,19 +1,68 @@
 # P10: stop deciding residency inside the layer (slot table, device-side wait, graphs)
 
-## Why
+## Why (rewritten after P10a measured it - my first version of this section was wrong)
 
-After P9 (`upload-thread-plan.md`) decode is no longer blocked in pageable copies,
-but GPU0 still runs at ~60% utilisation during decode (nvidia-smi, steady
-250-token run; p90 ~90%, so the work is bursty) at 23.2 ms/token against a
-~5 ms bandwidth roofline (2.2 GB/token at 448 GB/s). The remaining stalls are
-serialisation, not bandwidth:
+P10a added `scripts/util.sh` (100 ms `nvidia-smi` sampling restricted to the decode
+window) and per-token host-phase timers, and the result **refutes the premise this
+plan was written from**. An earlier reading of "~60% utilised, so ~40% idle" came from
+1 Hz sampling over the whole process, which included model load and the prompt pass;
+at 100 ms over the decode window the cards are:
 
-- 41 per-layer host round-trips: `moe_step` waits `sel_event` to read the router's
-  8 expert ids, then writes 24 device pointers per layer into `expert_table` and
-  issues a 192-byte H2D. `cuEventSynchronize` measured 40 calls / ~3 ms per token
-  under CUPTI (inflated, but the count is exact).
-- 1672 kernel launches/token of host issue cost.
-- ~2.6 ms/token waiting on genuine demand misses.
+| steady decode, warm profile | GPU0 (5070 Ti) | GPU1 (4060 Ti) |
+|---|---|---|
+| wall per token | 23.0 ms (43.2 tok/s) | 40.4 ms (24.8 tok/s) |
+| gpu util mean / median / p90 | **91.3 / 92 / 94%** | **96.8 / 96 / 99%** |
+| memory util | 30.5% | 35.7% |
+| power / SM clock | 153 W / 2866 MHz | 90 W / 2778 MHz |
+| host: sel sync (waiting on the GPU) | 16.09 ms | 34.65 ms |
+| host: logits fetch | 1.73 ms | 3.85 ms |
+| host: upload wait | 2.56 ms | 3.25 ms |
+| host: launch + issue remainder | 2.59 ms | 2.72 ms |
+
+So decode is **GPU-bound, not host-bound**: idle is only ~2 ms/token on GPU0 and
+~1.2 ms on GPU1, and the large `sel sync` figure is healthy backpressure (the host
+has run ahead of the device and is waiting for it), not a stall to remove. `launch +
+issue ~2.6 ms/token` is what CUDA graphs could reclaim at most.
+
+What the numbers *do* show is a **kernel efficiency gap**: the device is busy 91-97%
+of the time while its memory subsystem runs at 30-36%. GPU0 spends ~21 ms/token in
+kernels against a ~5 ms bandwidth roofline (2.2 GB/token at 448 GB/s); the busy time is
+absorbing memory *latency*, not moving bytes. lm_head is the counter-example that
+proves it is fixable: after P8 it runs at 256 GB/s, 89% of GPU1's bandwidth, while
+`moe_gateup_silu_q4k` and `gdn_recurrence` are nowhere near that.
+
+Consequences for this plan, in priority order:
+
+- **P10c (per-layer slabs + device-resolved table) keeps its value**, but for two
+  reasons other than idle: it removes the ~2.6-3.3 ms/token demand wait and the 41
+  per-layer table uploads, and it is the *prerequisite for batched prefill* (P11, the
+  ~107x gap). It also deletes `BlobPool`, `make_room`, `recycle` and the OOM retry.
+- **P10d (device-side wait) and P10e (graphs) are de-scoped to "later"**: their ceiling
+  is now measured at roughly 2-5 ms/token (~10-20%), not the 40% originally assumed.
+  The spikes in P10b are still worth running, since they are cheap and both features
+  depend on them.
+- A **kernel-efficiency phase now outranks P10d/P10e**: closing even half of the
+  30-36%-of-bandwidth gap is worth more than removing all remaining host stalls.
+
+The three original motivation bullets, with what P10a showed about each:
+
+- 41 per-layer host round-trips (`moe_step` waits `sel_event` for the router's 8 ids,
+  then writes 24 device pointers per layer and issues a 192-byte H2D). Real, but the
+  wait is mostly the host catching up with a busy GPU; the avoidable part is the upload.
+- 1672 kernel launches/token: measured `launch + issue ~2.6 ms/token`, so graphs are
+  worth at most that.
+- ~2.6-3.3 ms/token of genuine demand waits: the actual idle, and what P10c/d remove.
+
+Calibration against Strata on this exact model (its ceiling run on GPU1): `expert
+cache 93.9% hit (+2.6% of the routed experts over PCIe)`, 5309 experts / 9.73 GiB.
+Inferram measures 93.9% hit, 5118 blobs / 9599 MiB. **The cache policy and the byte
+volume are already the same**; what is left is when the host is in the loop.
+
+Strata ships the mechanism this plan proposes, which is why the design below follows
+it (`engine/src/q4lite/`): `q4_moe.cu:325,409` resolves expert addresses from a
+device table indexed by expert id (`slab_ptrs[layer_base + idx[p]]`, `if (!slab)
+continue;`), and `q4_specmoeoff.cu:149` waits on the device for a value the host
+will supply:
 
 The structural cause is that the expert pointers for a layer are only knowable to
 the host, and the host only knows the routing after a device-to-host sync. Fix:
@@ -110,7 +159,7 @@ Consequences: `expert_table` is no longer written per token, `table_pinned`/
 constant across tokens - which is exactly what graph capture needs (arguments
 fixed, table contents dynamic).
 
-### 3. Device-side residency wait
+### 3. Device-side residency wait (a dedicated one-block kernel)
 
 A miss can no longer be handled by the host pausing, so the waiting moves to the
 device. Each (layer, expert) gets a 4-byte sequence flag next to its three pointer
@@ -118,28 +167,51 @@ entries; `seq == 0` means not resident, and the flag is what the kernel spins on
 (the pointers themselves are plain payload, because a DMA store cannot express the
 release ordering an acquire load needs).
 
-cuda-oxide has typed device atomics with orderings (`cuda_device::atomic::{
-DeviceAtomicU32, DeviceAtomicU64, BlockAtomicU32, AtomicOrdering}`; the toolchain
-ships `examples/atomics`, `examples/safe_atomics` and - closest to this exact
-pattern - `crates/rustc-codegen-cuda/examples/hashmap`, which probes an
-`&[DeviceAtomicU64]` table from a kernel), and PTX `nanosleep.u32` is available for
-backoff. So the wait is expressed as an acquire load of a per-(layer, expert)
-sequence flag rather than a raw volatile read:
+The wait does **not** go inside the fused gemv kernels. Strata launches a separate
+`<<<1, 32>>>` kernel (`k_specmoeoff_doorbell_wait`) whose only job is to wait, and
+that shape is strictly better: it occupies one warp instead of 2048 blocks, it keeps
+the compute kernels free of a polling path they must branch around, and it is a
+single node in a captured graph. So:
 
 ```rust
-// table: &[DeviceAtomicU64], seq: &[DeviceAtomicU32]  (both copy-engine written)
-let idx = layer as usize * n_expert as usize + eid;
-let mut spins = 0u32;
-while seq[idx].load(AtomicOrdering::Acquire) == 0 {
-    unsafe { cuda_device::thread::nanosleep(200) };   // backoff, exact path per P10b
-    spins += 1;
-    if spins > SPIN_LIMIT {
-        fatal.fetch_or(1u64 << layer, AtomicOrdering::Release);
-        return;                                       // never read an invalid pointer
+/// One block, first thread: wait until every expert this layer selected has a
+/// published doorbell, or the budget/stop flag releases us.
+#[kernel]
+pub fn moe_wait(seq: &[DeviceAtomicU32], sel: &[u32], stop: &[DeviceAtomicU32],
+                layer: u32, want: u32, budget: u32, n_expert: u32, status: &mut [u32]) {
+    if thread::index_1d().get() != 0 { return; }
+    let mut spins = 0u32;
+    loop {
+        let mut missing = 0u32;
+        for k in 0..8u32 {
+            let eid = sel[(layer * 8 + k) as usize] as usize;
+            if seq[(layer * n_expert + eid) as usize].load(AtomicOrdering::Acquire) < want {
+                missing += 1;
+            }
+        }
+        if missing == 0 { status[layer] = 1; return; }                  // proceed
+        if stop[0].load(AtomicOrdering::Relaxed) != 0 { status[layer] = 2; return; }
+        spins += 1;
+        if spins > budget { status[layer] = 0; return; }                 // bug, not slow
+        unsafe { cuda_device::barrier::nanosleep(200) };
     }
 }
-let w = unsafe { core::slice::from_raw_parts(table[idx * 3].load(Acquire) as *const u8, BLOB) };
 ```
+
+and the launcher enqueues `moe_wait` on the compute stream immediately before that
+layer's gateup kernel. Verified available in cuda-oxide: `cuda_device::atomic::{
+DeviceAtomicU32, DeviceAtomicU64, SystemAtomicU32, BlockAtomicU32, AtomicOrdering}`
+(`.load/.store/.fetch_add` with explicit ordering; the toolchain's own
+`examples/safe_atomics` runs a CAS spin loop and `examples/hashmap` probes an
+`&[DeviceAtomicU64]` table from a kernel) and `cuda_device::barrier::nanosleep`,
+which lowers to `nanosleep.u32`.
+
+`status` is read once per token with the logits fetch (no extra sync). `status == 0`
+means the wait budget expired, which can only happen if a job was lost; the host then
+fails the request with an explicit error rather than continuing with unread experts.
+`stop` is the cooperative release, written by the host on session abort or shutdown
+(the equivalent of Strata's `stop_flag`), so a request can be cancelled while a layer
+is waiting.
 
 The host learns about misses without a per-layer sync: the **router kernel**
 (`moe_router_topk`, which already has the 8 ids) checks the table and appends
@@ -148,15 +220,22 @@ thread polls that log *asynchronously* - an 8-byte DtoH on the copy stream durin
 the token, overlapping compute - and posts urgent jobs, which land in slots and
 flip the flags that the waiting kernels are reading.
 
+Debug switch, learned the hard way by Strata: an opt-in `INFERRAM_NVIDIA_NOWAIT`
+that makes `moe_wait` trust the ring and return immediately (their
+`STRATA_DOORBELL_NOCHECK`). Their eager path stopped publishing the payload, so
+`doorbell_wait_payload` spun to a 2 s timeout and **both of their in-engine profilers
+became unusable** ("verify: layer 0 rang but its payload never arrived whole"), which
+blocked their whole perf-targeting effort. A bypass switch keeps `parity.sh` and
+lockstep runnable while the wait path is being developed, and makes a stuck-wait bug
+an obvious hang rather than a mysterious slowdown.
+
 Safety rules, all required:
 
 - A slot with waiters must not be evictable: maintain `awaiting[slot]` from the
   miss log and skip those slots in eviction (otherwise a waiter spins on a slot
   that gets re-published for a different expert).
-- The spin is bounded (`SPIN_LIMIT` chosen so a timeout means a bug, e.g. 200 ms of
-  backoff, not a slow-but-normal upload). On timeout the kernel sets a fatal flag and the host fails
-  the request with an explicit error; it must never produce numbers from an
-  invalid pointer. A timeout is a bug, not a fallback.
+- The spin is bounded (`budget` chosen so a timeout means a lost job, not a slow but
+  normal upload), and `moe_wait` is the only thing that spins.
 - The wait must not be optimised away: the flag load has to reach PTX as an actual
   acquire load inside the loop (P10b(1) is precisely the test for this), and the
   publication ordering comes from the stream-ordered write-value doorbell, not from
@@ -210,13 +289,11 @@ at ~1672 launches/token). *Gate:* a table of where the ~40% idle sits. If the
 sel-sync share turns out to be small, stop after P10c and re-evaluate priorities.
 
 **P10b - Three capability spikes in `nv-kernels` (gates sections 3 and 4).**
-1. `wait_ready(flag: &[DeviceAtomicU32], seq: &[DeviceAtomicU64], out: &mut [u32])`
-   kernel: confirm the atomic load/store API shape in a *bounded* loop with
-   `nanosleep` backoff lowers to PTX that actually polls (no hoisting out of the
-   loop, no elimination), and that the kernel observes a value the host wrote with
-   `cuStreamWriteValue32` on the copy stream after a delay. Test with a thread that
-   publishes 50 ms later and assert completion, plus a second test that never
-   publishes and asserts the bounded escape path sets `fatal`.
+1. `moe_wait` as above, tested two ways: (a) launch it with a large budget, then
+   publish the doorbell from the copy stream while it runs and assert it completes
+   with `status == 1` (proves the loop polls and that a copy-engine write is
+   observed); (b) never publish with a small budget and assert it returns
+   `status == 0` (proves the bound and that the compiler keeps the loop).
 2. Stream memops: query `CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V2` on both
    cards (`cuStreamWriteValue32_v2`/`cuStreamWaitValue32_v2` are present in the
    bindings). Write-value is preferred for publication (no pinned staging, no
@@ -239,8 +316,12 @@ staging work removed), and the code becomes simpler (`make_room`,
 
 **P10d - Device-side wait + async miss servicing.** Sections 3. The per-layer
 `sel_event.synchronize()` leaves the decode path entirely; `profile_record` moves
-to device counters folded into the profile once per token (the decay logic in
-`profile.rs` stays, fed from a 41 x 256 counter buffer instead of host calls).
+to device counters folded into the profile **every token (N = 1)**. Measured cost on
+the real geometry (41 layers x 256 experts, 8 selected): `record` + `end_token` decay
+= **0.56 us/token**, a full 41-layer ranking rebuild = **61 us**, against a 23 ms token.
+Folding frequency is therefore a freshness choice, not a perf one. The rule that does
+matter: the fold rides the *existing* token-end sync (the counter buffer is 41 x 256 u32
+= 42 KB, ~13 us at GPU1's link rate) and never adds a second one.
 *Gate:* parity on both cards (this is where a silent ordering bug would show up),
 A/B, and a deliberate miss-injection test (tiny cache, force waits, confirm
 identical output and no timeout).
@@ -273,6 +354,18 @@ alternating A/B only (cross-session absolutes drift 10-20%). PTX regenerated via
 `PATH=/usr/local/cuda-13.2/bin:$PATH CUDA_TOOLKIT_PATH=/usr/local/cuda-13.2
 scripts/build-nv-kernels.sh sm_89` and the artifact checked in.
 
+## Two corrections from this scoping pass
+
+1. **P9's 8.3 ms/token was essentially all the linear scan, not the ranking.** The P9
+   plan and commit credit the scan and the rank rebuild together, measured as one
+   number. Ranking alone costs 61 us, so `RANK_REFRESH_TOKENS = 32` is a
+   targeting-stability choice rather than a perf fix, and can drop toward 4-8 once
+   P10a confirms it (measure, do not assume).
+2. **`--prefill-batch` is silently ignored by the nvidia backend** (`set_prefill_batch`
+   is a no-op); it should warn until batching exists. See the tracker's P11 note for the
+   measurement: 58 tok/s prefill on GPU0 against Strata's 6229 (~107x), ~71 s for a
+   4K-token prompt. Deferred by decision, and still the largest user-visible gap.
+
 ## Risks
 
 1. **Atomic wait loops in cuda-oxide** - the types and `nanosleep` exist in the
@@ -284,9 +377,9 @@ scripts/build-nv-kernels.sh sm_89` and the artifact checked in.
    residency wait, and/or by shrinking the sync: with a persistent table the host
    no longer needs `sel` to build pointers, so the per-layer wait can drop its
    payload to a single residency bit per layer.
-2. **Spin waste**: waiting blocks occupy SMs. Mitigated by the miss rate (6.1% of
-   uses) and by the router pre-announcing misses so the host usually has the copy
-   in flight before the gemv arrives.
+2. **Spin waste** is bounded by construction now that the wait is its own 1-block
+   kernel instead of a branch inside 2048 gemv blocks; the router still pre-announces
+   misses, so the host usually has the copy in flight before `moe_wait` runs.
 3. **Ordering on eviction**: dropping a resident expert is three ordered steps -
    clear the doorbell, then the pointers, then (only after the compute-stream event
    that fences readers of that slab slot) reuse the bytes. Skipping the fence is how
@@ -299,13 +392,17 @@ scripts/build-nv-kernels.sh sm_89` and the artifact checked in.
    changes when bytes arrive, never what is computed. Lockstep + goldens on both
    cards is the gate at every step.
 
-## Questions for the user
+## Decisions taken (were open questions)
 
-1. Is a bounded-spin wait acceptable at all, or would you rather never have a
-   kernel wait on the host (in which case P10d changes to "prefill must guarantee
-   residency", which needs a bigger cache and therefore a smaller quant on 16 GB
-   cards)?
-2. Should the profile keep being fed per token, or is folding device-side counters
-   every N tokens enough? (Cheaper host path, slightly coarser ranking.)
-3. Prefill stays eager and un-graphed: fine, or do you want prefill batching folded
-   into this arc?
+1. **Bounded device-side wait: accepted.** Strata ships exactly this - a `__nanosleep`
+   spin on a doorbell sequence in a dedicated `<<<1, 32>>>` kernel, released
+   cooperatively by a `stop_flag` (`q4_specmoeoff.cu:149`) - and their documented end
+   state is the same target: "100% VRAM resident: zero-doorbell graph"
+   (`docs/A770_SPEED_SPEC.md:290`). "Guarantee residency instead" is not available on a
+   16 GB card holding an 18.5 GB expert set, so the wait stays a tail path, not a
+   common path.
+2. **Profile folding: N = 1**, for the measured reason in step P10d.
+3. **Batched prefill: deferred** to its own phase (P11 in the tracker). It does not
+   affect decode and needs batched kernel shapes rather than the residency/launch work
+   here - but P10c's device-resolved table is what a batched MoE kernel needs to index
+   per-row experts without host help, so this plan is a prerequisite, not a competitor.

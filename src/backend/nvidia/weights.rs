@@ -257,6 +257,13 @@ pub struct NvWeights {
     t_fill: AtomicU64,
     /// how often the ranked target list was rebuilt (it is not cheap)
     n_rank: AtomicU64,
+    /// P10a per-token host phases, ns: what the decode thread is doing between the
+    /// first launch of a token and the logits it returns. `host_issue` is derived as
+    /// the token span minus the waits, i.e. launch and stream-booking cost.
+    t_sel: AtomicU64,
+    t_scores: AtomicU64,
+    t_out: AtomicU64,
+    t_token: AtomicU64,
     rank_epoch: AtomicU64,
     /// upload-thread job failures seen at the last stats read
     up_fails: AtomicU64,
@@ -443,6 +450,10 @@ impl NvWeights {
             t_publish: AtomicU64::new(0),
             t_fill: AtomicU64::new(0),
             n_rank: AtomicU64::new(0),
+            t_sel: AtomicU64::new(0),
+            t_scores: AtomicU64::new(0),
+            t_out: AtomicU64::new(0),
+            t_token: AtomicU64::new(0),
             rank_epoch: AtomicU64::new(0),
             up_fails: AtomicU64::new(0),
             t_prefetch: AtomicU64::new(0),
@@ -1052,6 +1063,31 @@ impl NvWeights {
         (
             self.t_publish.load(Ordering::Relaxed) as f64 / 1e6 / toks.max(1) as f64,
             self.t_fill.load(Ordering::Relaxed) as f64 / 1e6 / toks.max(1) as f64,
+        )
+    }
+
+    /// Host-phase accumulators, written from the decode step (ns).
+    pub fn t_sel_add(&self, ns: u64) {
+        self.t_sel.fetch_add(ns, Ordering::Relaxed);
+    }
+    pub fn t_scores_add(&self, ns: u64) {
+        self.t_scores.fetch_add(ns, Ordering::Relaxed);
+    }
+    pub fn t_out_add(&self, ns: u64) {
+        self.t_out.fetch_add(ns, Ordering::Relaxed);
+    }
+    pub fn t_token_add(&self, ns: u64) {
+        self.t_token.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// (token span ms, sel sync ms, qsa score sync ms, logits fetch ms) for
+    /// INFERRAM_STATS; divide by `tokens` for ms/token.
+    pub fn phase_timing(&self) -> (f64, f64, f64, f64) {
+        (
+            self.t_token.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_sel.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_scores.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_out.load(Ordering::Relaxed) as f64 / 1e6,
         )
     }
 
