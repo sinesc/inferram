@@ -138,6 +138,8 @@ impl Backend for NvidiaBackend {
     fn stats_lines(&self) -> Option<Vec<String>> {
         let c = self.weights.cache_stats();
         let p = self.weights.pool_stats();
+        let (up_ms, up_n, up_b, wait_ms, pre_ms, toks) = self.weights.host_timing();
+        let toks = toks.max(1);
         let mib = 1024 * 1024;
         let lookups = c.hits + c.misses;
         let hit_rate = if lookups > 0 {
@@ -146,6 +148,16 @@ impl Backend for NvidiaBackend {
             0.0
         };
         Some(vec![
+            format!(
+                "host stall: expert upload {:.2} ms/{} calls/{} MiB ({:.2} ms/token) | demand stream wait {:.2} ms | prefill service {:.2} ms | {} tokens",
+                up_ms,
+                up_n,
+                up_b / (1024 * 1024),
+                up_ms / toks as f64,
+                wait_ms / toks as f64,
+                pre_ms / toks as f64,
+                toks
+            ),
             format!(
                 "vram: device {} MiB | free now {} MiB | resident {} MiB | held back for reserve+overhead {} MiB",
                 self.weights.gpu.total_vram / mib,

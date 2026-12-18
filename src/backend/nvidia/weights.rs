@@ -14,7 +14,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cuda_core::{CudaEvent, DeviceBuffer};
 
@@ -235,6 +237,15 @@ pub struct NvWeights {
     /// uploads the background prefill had to abandon (VRAM/driver errors); it
     /// never fails a token, so the count is the only visible trace
     prefetch_fails: std::sync::atomic::AtomicU64,
+    /// host-time accounting for INFERRAM_STATS: the decode loop is host-bound
+    /// whenever these add up to more than the kernel time, so they are the first
+    /// numbers to look at when GPU utilisation is below 100%.
+    t_upload: AtomicU64,
+    n_upload: AtomicU64,
+    b_upload: AtomicU64,
+    t_wait: AtomicU64,
+    t_prefetch: AtomicU64,
+    pub tokens: AtomicU64,
     /// prefetch targets in ranked order, most wanted first
     targets: Mutex<VecDeque<(u32, u32)>>,
     /// prefetches in flight on the copy stream
@@ -388,6 +399,12 @@ impl NvWeights {
             profile: Mutex::new(ExpertProfile::new(prof_dims.0, prof_dims.1)),
             prefetch: std::sync::atomic::AtomicBool::new(true),
             prefetch_fails: std::sync::atomic::AtomicU64::new(0),
+            t_upload: AtomicU64::new(0),
+            n_upload: AtomicU64::new(0),
+            b_upload: AtomicU64::new(0),
+            t_wait: AtomicU64::new(0),
+            t_prefetch: AtomicU64::new(0),
+            tokens: AtomicU64::new(0),
             targets: Mutex::new(VecDeque::new()),
             pending: Mutex::new(Vec::new()),
         })
@@ -446,6 +463,7 @@ impl NvWeights {
         expert: u32,
         geom: &ExpertGeom,
     ) -> R<(ExpertBlob, CudaEvent)> {
+        let _t0 = Instant::now();
         let prefix = format!("blk.{layer}.");
         let per = [geom.gate.1, geom.up.1, geom.down.1];
         let mut parts: [Option<DeviceBuffer<u8>>; 3] = [None, None, None];
@@ -476,6 +494,11 @@ impl NvWeights {
             .copy_stream
             .record_event(None)
             .map_err(|e| ModelError(format!("record_event: {e:?}")))?;
+        self.t_upload
+            .fetch_add(_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.n_upload.fetch_add(1, Ordering::Relaxed);
+        self.b_upload
+            .fetch_add((per[0] + per[1] + per[2]) as u64, Ordering::Relaxed);
         Ok((
             ExpertBlob {
                 gate: parts[0].take().expect("gate uploaded"),
@@ -502,10 +525,13 @@ impl NvWeights {
         for attempt in 0..ALLOC_RETRIES.max(1) {
             match self.upload_expert(layer, expert, geom) {
                 Ok((blob, ev)) => {
+                    let _t1 = Instant::now();
                     self.gpu
                         .stream
                         .wait(&ev)
                         .map_err(|e| ModelError(format!("stream wait: {e:?}")))?;
+                    self.t_wait
+                        .fetch_add(_t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     return Ok(blob);
                 }
                 Err(e) => {
@@ -693,6 +719,7 @@ impl NvWeights {
     /// Close a token so the decay window slides.
     pub fn profile_end_token(&self) {
         self.profile.lock().unwrap().end_token();
+        self.tokens.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn profile_score(&self, layer: usize, expert: usize) -> f32 {
@@ -759,6 +786,14 @@ impl NvWeights {
     /// an optimisation and must never cost a token, unlike the demand path whose
     /// miss the caller has to report.
     pub fn service_prefetch(&self, budget: usize) -> R<()> {
+        let _t2 = Instant::now();
+        let r = self.service_prefetch_inner(budget);
+        self.t_prefetch
+            .fetch_add(_t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    fn service_prefetch_inner(&self, budget: usize) -> R<()> {
         // 1. publish uploads whose copy has completed
         let mut done: Vec<((u32, u32), Arc<ExpertBlob>)> = Vec::new();
         {
@@ -904,6 +939,18 @@ impl NvWeights {
         std::fs::write(path, &bytes)
             .map_err(|e| ModelError(format!("write expert profile {}: {e}", path.display())))?;
         Ok(())
+    }
+
+    /// (upload ms, upload calls, upload MiB, demand-wait ms, prefill ms, tokens)
+    pub fn host_timing(&self) -> (f64, u64, u64, f64, f64, u64) {
+        (
+            self.t_upload.load(Ordering::Relaxed) as f64 / 1e6,
+            self.n_upload.load(Ordering::Relaxed),
+            self.b_upload.load(Ordering::Relaxed),
+            self.t_wait.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_prefetch.load(Ordering::Relaxed) as f64 / 1e6,
+            self.tokens.load(Ordering::Relaxed),
+        )
     }
 
     pub fn pool_stats(&self) -> PoolStats {

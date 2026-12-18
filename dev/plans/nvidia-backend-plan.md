@@ -508,6 +508,78 @@ GPU1 is now link-co-bound: 31.5 ms/step of H2D against 29.8 ms/step of kernels
 at 87% union busy, so the next byte on this card comes from the transfer path
 or from CUDA graphs, not from more kernel tuning.
 
+## P9 diagnosis (measured, not yet fixed): decode is host-bound on the expert upload path
+
+Reported symptom (nvtop, GPU0): inferram holds ~75% GPU utilisation at ~115 W
+while Strata sits at ~100% and ~215 W on the same card and prompt. Confirmed and
+attributed with `INFERRAM_STATS=1` host-stall accounting (no profiler), 250
+tokens, warm routing profile:
+
+| | GPU0 (5070 Ti, x16) | GPU1 (4060 Ti, x2) |
+|---|---|---|
+| wall per token | 26.2 ms (38.16 tok/s) | 48.1 ms (20.78 tok/s) |
+| kernel time per token (nsys) | 19.25 ms | 29.8 ms |
+| compute thread blocked in expert uploads | **4.77 ms (18%)** | **9.32 ms (19%)** |
+| demand-path `gpu.stream.wait` | 0.01 ms | 0.01 ms |
+| `service_prefetch` (the "background" path) | 0.03 ms | 0.04 ms |
+| GPU busy | ~75% | ~75% |
+
+The 75% is not a kernel problem and not a link problem: it is the **compute
+thread parked inside `cuMemcpyHtoDAsync`**, which cannot launch the next ~1672
+kernels while it is parked. Both cards land at ~75% busy for the same reason.
+
+Findings:
+
+1. **The copies are pageable, so they are not asynchronous.**
+   `upload_expert` does `copy_from_host_async_unchecked(&copy_stream, data)`
+   where `data` is the GGUF mmap slice. For pageable sources the driver pins the
+   pages (get_user_pages over 160 pages per tensor), bounces them through
+   `cuMemAllocHost` staging (visible at 3.8 calls/token in the runtime trace) and
+   returns only after that is done. Measured 246 us per 1.81 MiB blob =
+   7.4 GB/s on a link that sustains 35 GB/s, and 80% of the wall time in the
+   trace is host, not device.
+2. **All of it runs on the compute thread, and prefill does almost nothing.**
+   9599 MiB comes in over 5118 `upload_expert` calls, i.e. 19.4 blobs/token,
+   while `PREFILL_BUDGET_BYTES = 4 MiB` allows ~2/token, and `service_prefetch`
+   is called *from* `forward_token`. Its total measured cost, 8.45 ms over 264
+   tokens, shows it is effectively no-ops: the demand path serves nearly every
+   miss. P6's "background" prefill is therefore neither background nor ahead of
+   the demand.
+3. **Short runs are far worse than the steady-state table suggests.** Same build,
+   GPU0, 32 tokens: 15.17 tok/s = 65.9 ms/token, of which **60.70 ms/token** is
+   upload blocking (85 first-touch blobs/token, 92% of the token). The 250-token
+   numbers above are the already-warm case. This is why the GPU1 cold 64-token
+   bench sits at 16.9 tok/s while the same card reaches 20.8 warm over 250 tokens
+   (and GPU0 38.2), and it is
+   what a warm-up phase attacks: Strata logs "pre-filled 5393 of 5393 slots from
+   the profile in 3.4 s" before it decodes, so its first token is not a cold one.
+   A bounded, off-thread session warm-up (fill from the ranked profile at link
+   speed before generating) is part of fix 1 below, not an extra.
+4. **Disk and clocks are fine.** The model lives on local ext4 (dm-crypt);
+   random 640 KiB preads measure p50 0.07 ms, so the page cache serves the reads
+   (~1.85 GB/s sequential is available if it ever stops). SM clocks were
+   1912 MHz averaged over the run against 2872 max - a symptom of the thread
+   parking between kernels, not a power limit.
+
+Fix, in the order that pays:
+
+1. Move reads + copies to a **dedicated upload thread** with a ring of pinned
+   staging buffers (mmap -> pinned on the upload thread, pinned -> device on the
+   copy stream, publish on completion). The compute thread then only posts
+   (layer, expert) requests and never blocks on bytes it did not need yet.
+2. **Pace prefill to stay ahead of demand** instead of 4 MiB/token: budget from
+   measured link throughput, and let prefill claim cache capacity before the
+   demand path consumes it (it currently loses that race by construction).
+3. **Copy one contiguous run per expert** where gate/up/down are adjacent in the
+   file, to cut API calls (and the ~58 events/token that cuda-core's
+   stream-ordered free path creates per buffer) by 3x.
+4. Then re-open CUDA graphs: with the host unblocked, the remaining ~2 ms/token
+   of launch gaps is what graphs remove.
+
+Expected from (1) alone: GPU0 26.2 -> ~21 ms/token (~46 tok/s), GPU1
+48.1 -> ~30-33 ms/token (~30-33 tok/s) because its 10.4 ms/token of DMA then
+overlaps compute instead of serialising against it.
+
 ## Resolved questions
 
 1. Kernel route: **cuda-oxide**, verified by the P0 spike (above); nvcc only as a
