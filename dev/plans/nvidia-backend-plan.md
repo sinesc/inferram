@@ -508,7 +508,7 @@ GPU1 is now link-co-bound: 31.5 ms/step of H2D against 29.8 ms/step of kernels
 at 87% union busy, so the next byte on this card comes from the transfer path
 or from CUDA graphs, not from more kernel tuning.
 
-## P9 diagnosis (measured, not yet fixed): decode is host-bound on the expert upload path
+## P9: decode was host-bound on the expert upload path (`upload-thread-plan.md`)
 
 Reported symptom (nvtop, GPU0): inferram holds ~75% GPU utilisation at ~115 W
 while Strata sits at ~100% and ~215 W on the same card and prompt. Confirmed and
@@ -576,9 +576,25 @@ Fix, in the order that pays:
 4. Then re-open CUDA graphs: with the host unblocked, the remaining ~2 ms/token
    of launch gaps is what graphs remove.
 
-Expected from (1) alone: GPU0 26.2 -> ~21 ms/token (~46 tok/s), GPU1
-48.1 -> ~30-33 ms/token (~30-33 tok/s) because its 10.4 ms/token of DMA then
-overlaps compute instead of serialising against it.
+Implemented as `upload-thread-plan.md`: 4 worker threads with private pinned
+rings, `pread` on their own descriptors, batched per-layer demand, session
+warm-up from the ranked profile. Same-session alternating A/B against P8:
+GPU0 cold 64-token **+10.4%** (37.4 -> 41.4), GPU0 warm 250-token **+7.8%**
+(39.9 -> 43.0), GPU1 warm 250 +2.7%, GPU1 cold 64 +0.7%. Decode-thread stall on
+GPU0 went 4.81 -> 2.59 ms/token and utilisation ~75% -> ~83%.
+
+The GPU1 cold case did *not* move, and the reason is arithmetic: a 64-token run
+touches ~4600 experts = 130 MB/token across a 2-lane link doing 3.2 GB/s, i.e.
+~40 ms/token of transfer that overlap cannot remove. GPU1's remaining path is
+fewer bytes, not better scheduling.
+
+Raising the prefill budget also exposed two costs that were already on the decode
+thread: `expert_job` was doing a **linear scan of the GGUF tensor index** per
+tensor (8.3 ms/token, now precomputed offsets) and the ranked target list was
+re-filtered and re-sorted every couple of tokens (now throttled to every 32
+tokens, and resident experts are filtered at build time). `prefill service` is
+0.02 ms/token. `is_out_of_memory` never matched cuda-core's
+`CUDA_ERROR_OUT_OF_MEMORY` spelling, so the P6b retry path was partly dead.
 
 ## Resolved questions
 

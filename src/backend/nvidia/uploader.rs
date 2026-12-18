@@ -1,0 +1,453 @@
+//! Expert bytes are staged and copied on dedicated worker threads.
+//!
+//! Why this exists (`dev/plans/nvidia-backend-plan.md`, P9 diagnosis): decode is
+//! one host thread issuing ~1700 kernel launches per token. Copying an expert
+//! straight out of the GGUF mmap is a *pageable* host-to-device transfer, and
+//! `cuMemcpyHtoDAsync` from pageable memory does not return until the driver has
+//! pinned and bounced the bytes: measured 246 us per 1.81 MiB blob, 7.4 GB/s on a
+//! link that sustains 35 GB/s. That parked the compute thread for 4.8 ms/token on
+//! GPU0 and 9.3 ms/token on GPU1, which is the whole ~25% of wall time that
+//! `nvtop` reports as idle.
+//!
+//! Here the compute thread only posts jobs. A worker `pread`s the file into a
+//! pinned ring slot (page-cache hits, and any fault happens off the critical
+//! path), issues a *pinned* copy that returns in single-digit microseconds, and
+//! hands the blob back with a completion event.
+//!
+//! The stream-ordering rules from `weights.rs` still apply, and they are why a
+//! result is not usable the moment it appears here:
+//!
+//! - The expert gemv kernels launch on `gpu.stream` but receive raw device
+//!   pointers through the expert table, bypassing cuda-core's lease tracking, so
+//!   the compute stream must wait on the completion event before a kernel reads
+//!   the bytes (see `load_expert`).
+//! - A blob may only be published to the cache once [`CudaEvent::query`] reports
+//!   the copy complete (`service_prefetch`), so a cache hit never needs
+//!   cross-stream ordering.
+//! - Reused pool buffers are fenced as before: [`Ctx::take_buf`] makes the copy
+//!   stream wait on the event that was recorded on the compute stream when the
+//!   buffer was recycled.
+//!
+//! Errors travel back per job instead of being logged: an out-of-memory here is
+//! the demand path's problem to solve (evict and retry), and prefill treats it as
+//! "stop being optimistic this round".
+
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use cuda_core::{CudaEvent, DeviceBuffer, PinnedHostBuffer};
+
+use crate::backend::cpu::model::ModelError;
+use crate::backend::nvidia::device::Gpu;
+use crate::backend::nvidia::weights::{BlobPool, ExpertBlob};
+use crate::backend::R;
+
+/// One expert's three quantized tensors, as absolute file ranges. The worker reads
+/// them through its own descriptor, so no mmap pointer leaves the thread that owns
+/// the mapping.
+pub struct Job {
+    pub key: (u32, u32),
+    /// `(file offset, length)` in `EXPERT_TENSORS` order: gate, up, down
+    pub parts: [(u64, usize); 3],
+    /// a demand job jumps ahead of prefill work: a token is waiting on it
+    pub urgent: bool,
+}
+
+/// A finished job. The event was recorded on the copy stream after all three
+/// copies, so it orders the whole blob.
+pub type Outcome = (u32, u32, R<(Arc<ExpertBlob>, CudaEvent)>);
+
+/// Everything a worker needs that outlives the job it is running.
+pub struct Ctx {
+    pub gpu: Arc<Gpu>,
+    pub pool: Arc<Mutex<BlobPool>>,
+    pub file: Arc<File>,
+    /// bytes read from the file into pinned staging (diagnostics)
+    pub staged: AtomicU64,
+    /// worker host time, ns: how long the workers are busy, which is time the
+    /// decode thread is no longer spending
+    pub busy_ns: AtomicU64,
+    pub done: AtomicU64,
+    pub fails: AtomicU64,
+}
+
+impl Ctx {
+    pub fn new(gpu: Arc<Gpu>, pool: Arc<Mutex<BlobPool>>, path: &std::path::Path) -> R<Self> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| ModelError(format!("open {}: {e}", path.display())))?;
+        Ok(Ctx {
+            gpu,
+            pool,
+            file: Arc::new(file),
+            staged: AtomicU64::new(0),
+            busy_ns: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            fails: AtomicU64::new(0),
+        })
+    }
+
+    /// Recycled upload buffer of exactly `len` bytes, or a fresh stream-ordered
+    /// allocation on the copy stream.
+    pub fn take_buf(&self, len: usize) -> R<DeviceBuffer<u8>> {
+        let reused = self.pool.lock().unwrap().take(len);
+        match reused {
+            Some((buf, ev)) => {
+                if let Some(ev) = ev {
+                    self.gpu
+                        .copy_stream
+                        .wait(&ev)
+                        .map_err(|e| ModelError(format!("pool reuse wait: {e:?}")))?;
+                }
+                Ok(buf)
+            }
+            None => {
+                self.pool.lock().unwrap().allocs += 1;
+                // stream-ordered: the driver may reuse a just-freed block on this
+                // stream, which is what made P5e's upload path fast
+                unsafe { DeviceBuffer::uninitialized_async(&self.gpu.copy_stream, len) }
+                    .map_err(|e| ModelError(format!("expert alloc ({len} B): {e:?}")))
+            }
+        }
+    }
+}
+
+struct State {
+    jobs: VecDeque<Job>,
+    done: VecDeque<Outcome>,
+    /// keys queued, in flight, or awaiting pickup: keeps a demand miss from
+    /// starting a second copy of bytes that are already on their way
+    promised: HashSet<(u32, u32)>,
+    quit: bool,
+}
+
+pub struct Uploader {
+    st: Arc<Mutex<State>>,
+    /// workers wait here for jobs
+    work: Arc<Condvar>,
+    /// the compute thread waits here for a specific result
+    made: Arc<Condvar>,
+    ctx: Arc<Ctx>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Worker count. The reads and the copy issues are cheap and mostly wait on the
+/// link, so a few workers overlap them; the machine has 16 cores and decode needs
+/// one. More workers also shorten a layer's demand wait, since its misses are
+/// fetched in parallel (see `NvWeights::expert_blobs`).
+const WORKERS: usize = 4;
+/// Pinned ring slots per worker: 8 x ~896 KiB in flight per worker, which the x16
+/// link drains in a few hundred microseconds, so a worker rarely waits to recycle.
+const SLOTS: usize = 8;
+/// Bug guard, not a limit the workload should reach: a demand miss may wait this
+/// long before the caller reports a failure instead of hanging.
+const WAIT_LIMIT: Duration = Duration::from_secs(20);
+
+impl Uploader {
+    /// `slot_bytes` must be at least the largest single tensor of any job.
+    pub fn start(ctx: Arc<Ctx>, slot_bytes: usize) -> R<Self> {
+        let me = Self {
+            st: Arc::new(Mutex::new(State {
+                jobs: VecDeque::new(),
+                done: VecDeque::new(),
+                promised: HashSet::new(),
+                quit: false,
+            })),
+            work: Arc::new(Condvar::new()),
+            made: Arc::new(Condvar::new()),
+            ctx,
+            threads: Mutex::new(Vec::new()),
+        };
+        for i in 0..WORKERS {
+            let (ctx, st, work, made) = (
+                me.ctx.clone(),
+                me.st.clone(),
+                me.work.clone(),
+                me.made.clone(),
+            );
+            let h = std::thread::Builder::new()
+                .name(format!("nvupload{i}"))
+                .spawn(move || worker(ctx, st, work, made, slot_bytes))
+                .map_err(|e| ModelError(format!("spawn upload worker: {e}")))?;
+            me.threads.lock().unwrap().push(h);
+        }
+        Ok(me)
+    }
+
+    /// Queue a blob for upload. Returns false when the key is already promised, in
+    /// which case the caller waits for the existing job instead of paying for a
+    /// second copy of the same bytes. An urgent request for a still-queued job
+    /// moves it to the front.
+    pub fn submit(&self, job: Job) -> bool {
+        let mut s = self.st.lock().unwrap();
+        if s.promised.contains(&job.key) {
+            if job.urgent {
+                if let Some(i) = s.jobs.iter().position(|j| j.key == job.key) {
+                    let j = s.jobs.remove(i).expect("position");
+                    s.jobs.push_front(j);
+                }
+            }
+            return false;
+        }
+        s.promised.insert(job.key);
+        if job.urgent {
+            s.jobs.push_front(job);
+        } else {
+            s.jobs.push_back(job);
+        }
+        drop(s);
+        self.work.notify_one();
+        true
+    }
+
+    /// A key whose bytes are queued, in flight, or finished and not yet collected.
+    pub fn promised(&self, key: (u32, u32)) -> bool {
+        self.st.lock().unwrap().promised.contains(&key)
+    }
+
+    pub fn queued(&self) -> usize {
+        self.st.lock().unwrap().jobs.len()
+    }
+
+    /// How many blobs the queue has claimed. Those bytes are VRAM the moment a
+    /// worker picks the job up, but the cache does not count them yet, so prefill
+    /// pacing has to subtract them from the cap itself.
+    pub fn promised_n(&self) -> usize {
+        self.st.lock().unwrap().promised.len()
+    }
+
+    /// Take every finished job whose copy the driver already completed. Used by the
+    /// prefill publisher: publishing only after the event cleared is what keeps a
+    /// cache hit free of cross-stream ordering.
+    pub fn take_ready(&self) -> Vec<Outcome> {
+        let mut out = Vec::new();
+        let mut s = self.st.lock().unwrap();
+        let mut i = 0;
+        while i < s.done.len() {
+            let ready = match &s.done[i].2 {
+                Ok((_, ev)) => ev.query().unwrap_or(true),
+                // failures carry no ordering requirement
+                Err(_) => true,
+            };
+            if ready {
+                let o = s.done.remove(i).expect("index");
+                s.promised.remove(&(o.0, o.1));
+                out.push(o);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Block until this exact key has been uploaded, or the worker failed. Only the
+    /// demand path may do this: it is the one place where a token cannot continue
+    /// without the bytes.
+    pub fn wait_for(&self, key: (u32, u32)) -> R<(Arc<ExpertBlob>, CudaEvent)> {
+        let t0 = Instant::now();
+        let mut s = self.st.lock().unwrap();
+        loop {
+            if let Some(i) = s.done.iter().position(|o| (o.0, o.1) == key) {
+                let (_, _, res) = s.done.remove(i).expect("position");
+                s.promised.remove(&key);
+                return res;
+            }
+            if s.quit || !s.promised.contains(&key) {
+                return Err(ModelError(format!("upload queue has no job for {key:?}")));
+            }
+            let (guard, wait) = self
+                .made
+                .wait_timeout(s, Duration::from_millis(200))
+                .map_err(|e| ModelError(format!("upload wait: {e}")))?;
+            s = guard;
+            if wait.timed_out() && t0.elapsed() > WAIT_LIMIT {
+                return Err(ModelError(format!("upload wait timeout on {key:?}")));
+            }
+        }
+    }
+
+    /// Abandon queued prefill work; demand jobs stay because a token is waiting on
+    /// them. Used when a session shrinks the cache, so the queue cannot hold VRAM
+    /// that the new cap no longer covers.
+    pub fn cancel_prefill(&self) -> usize {
+        let mut s = self.st.lock().unwrap();
+        let mut keep = VecDeque::new();
+        let mut dropped = 0usize;
+        while let Some(j) = s.jobs.pop_front() {
+            if j.urgent {
+                keep.push_back(j);
+            } else {
+                s.promised.remove(&j.key);
+                dropped += 1;
+            }
+        }
+        s.jobs = keep;
+        dropped
+    }
+
+    /// Stop the workers and join them. Safe to call more than once.
+    pub fn stop(&self) {
+        self.st.lock().unwrap().quit = true;
+        self.work.notify_all();
+        self.made.notify_all();
+        let handles: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    /// (MiB staged, worker busy ms, jobs done, jobs failed)
+    pub fn stats(&self) -> (u64, f64, u64, u64) {
+        (
+            self.ctx.staged.load(Ordering::Relaxed) / (1024 * 1024),
+            self.ctx.busy_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            self.ctx.done.load(Ordering::Relaxed),
+            self.ctx.fails.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// A worker's private pinned staging slot.
+struct Slot {
+    buf: PinnedHostBuffer<u8>,
+    /// records the copy that last read this slot. Reused rather than recreated:
+    /// `cuEventDestroy` blocks on pending work, and the P9 trace counted ~58
+    /// event create/destroy pairs per token from allocation churn alone.
+    ev: CudaEvent,
+}
+
+fn worker(
+    ctx: Arc<Ctx>,
+    st: Arc<Mutex<State>>,
+    work: Arc<Condvar>,
+    made: Arc<Condvar>,
+    slot_bytes: usize,
+) {
+    let mut ring: Vec<Slot> = Vec::with_capacity(SLOTS);
+    for _ in 0..SLOTS {
+        match PinnedHostBuffer::zeroed(&ctx.gpu.ctx, slot_bytes)
+            .ok()
+            .zip(ctx.gpu.copy_stream.record_event(None).ok())
+        {
+            Some((buf, ev)) => ring.push(Slot { buf, ev }),
+            None => break,
+        }
+    }
+    if ring.is_empty() {
+        eprintln!("nvidia: expert upload staging unavailable, prefill disabled");
+        return;
+    }
+    let mut rr = 0usize;
+    loop {
+        let job = {
+            let mut s = st.lock().unwrap();
+            loop {
+                if s.quit {
+                    return;
+                }
+                if let Some(j) = s.jobs.pop_front() {
+                    break j;
+                }
+                let g = work.wait(s).expect("upload queue wait");
+                s = g;
+            }
+        };
+        let t0 = Instant::now();
+        let res = upload_one(&ctx, &mut ring, &mut rr, &job);
+        ctx.busy_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        match &res {
+            Ok(_) => {
+                ctx.done.fetch_add(1, Ordering::Relaxed);
+                ctx.staged.fetch_add(
+                    job.parts.iter().map(|p| p.1 as u64).sum::<u64>(),
+                    Ordering::Relaxed,
+                );
+            }
+            Err(_) => {
+                ctx.fails.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        st.lock()
+            .unwrap()
+            .done
+            .push_back((job.key.0, job.key.1, res));
+        made.notify_all();
+    }
+}
+
+/// read -> pinned -> device for one expert blob.
+fn upload_one(
+    ctx: &Ctx,
+    ring: &mut [Slot],
+    rr: &mut usize,
+    job: &Job,
+) -> R<(Arc<ExpertBlob>, CudaEvent)> {
+    let cs = &ctx.gpu.copy_stream;
+    let mut parts: [Option<DeviceBuffer<u8>>; 3] = [None, None, None];
+    for (i, (off, len)) in job.parts.iter().enumerate() {
+        if *len == 0 || *len > ring[0].buf.len() {
+            return Err(ModelError(format!(
+                "upload: bad expert slice length {len} (slot {})",
+                ring[0].buf.len()
+            )));
+        }
+        let slot = &mut ring[*rr % ring.len()];
+        *rr += 1;
+        // this slot may still be feeding the copy issued SLOTS jobs ago
+        slot.ev
+            .synchronize()
+            .map_err(|e| ModelError(format!("upload slot wait: {e:?}")))?;
+        ctx.file
+            .read_exact_at(&mut slot.buf[..*len], *off)
+            .map_err(|e| {
+                let why = if e.kind() == ErrorKind::UnexpectedEof {
+                    "short read"
+                } else {
+                    "read failed"
+                };
+                ModelError(format!("upload read {why} at {off}: {e}"))
+            })?;
+        let dst = ctx.take_buf(*len)?;
+        // SAFETY: `slot.buf` is pinned host memory that is not written again until
+        // `slot.ev` completes, and `dst` stays owned by this job until the blob is
+        // published to the cache.
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                dst.cu_deviceptr(),
+                slot.buf.as_ptr(),
+                *len,
+                cs.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("expert h2d: {e:?}")))?;
+        slot.ev
+            .record(cs)
+            .map_err(|e| ModelError(format!("upload slot record: {e:?}")))?;
+        parts[i] = Some(dst);
+    }
+    // one event for the blob: the three copies share a stream, so ordering the
+    // last one orders all of them
+    let ev = cs
+        .record_event(None)
+        .map_err(|e| ModelError(format!("record_event: {e:?}")))?;
+    Ok((
+        Arc::new(ExpertBlob {
+            gate: parts[0].take().expect("gate uploaded"),
+            up: parts[1].take().expect("up uploaded"),
+            down: parts[2].take().expect("down uploaded"),
+        }),
+        ev,
+    ))
+}
+
+impl Drop for Uploader {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

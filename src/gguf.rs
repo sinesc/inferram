@@ -557,6 +557,20 @@ impl GgufFile {
     }
 
     /// Bytes [start_byte .. start_byte + len) of a tensor's payload (bounds-checked).
+    /// Absolute file offset of a byte range inside a tensor, for readers that use
+    /// `pread` on their own descriptor instead of this mapping (the GPU upload
+    /// threads). Bounds checking is inherited from [`Self::tensor_data_range`].
+    pub fn tensor_file_range(
+        &self,
+        t: &TensorInfo,
+        start_byte: u64,
+        len: u64,
+    ) -> Result<(u64, usize)> {
+        let s = self.tensor_data_range(t, start_byte, len)?;
+        let off = s.as_ptr() as usize - self.mmap.as_ptr() as usize;
+        Ok((off as u64, len as usize))
+    }
+
     pub fn tensor_data_range(&self, t: &TensorInfo, start_byte: u64, len: u64) -> Result<&[u8]> {
         let base = self
             .data_start

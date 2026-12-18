@@ -36,6 +36,8 @@ pub mod kernels;
 #[cfg(feature = "nvidia")]
 pub mod session;
 #[cfg(feature = "nvidia")]
+pub mod uploader;
+#[cfg(feature = "nvidia")]
 pub mod weights;
 
 #[cfg(feature = "nvidia")]
@@ -91,6 +93,12 @@ impl Backend for NvidiaBackend {
         // the first upload that could not be served ended the request (and every
         // one after it) with CUDA_ERROR_OUT_OF_MEMORY.
         self.weights.resize_cache(0, false);
+        // Warm the expert cache from the routing profile right here, on the upload
+        // threads: without it the first tokens of a run each pay for ~85 cold demand
+        // misses and the GPU sits idle while the decode thread copies bytes (the P9
+        // measurement was 60.7 of 65.9 ms/token on a 32-token run). This returns
+        // immediately; the workers stream at link speed meanwhile.
+        self.weights.warm_up();
         let mib = 1024.0 * 1024.0;
         eprintln!(
             "nvidia: {} | resident {:.0} MiB | session({}) {:.0} MiB | free now {:.0} MiB | expert cache cap {:.0} MiB",
@@ -149,13 +157,18 @@ impl Backend for NvidiaBackend {
         };
         Some(vec![
             format!(
-                "host stall: expert upload {:.2} ms/{} calls/{} MiB ({:.2} ms/token) | demand stream wait {:.2} ms | prefill service {:.2} ms | {} tokens",
+                "expert io: upload threads {:.0} ms total for {} jobs / {} MiB staged / {} fails ({:.2} ms/token of worker time) | decode thread: demand wait {:.2} ms/token, prefill service {:.2} ms/token (publish {:.2} + queue-fill {:.2}), queue {} in {} ranks | {} tokens",
                 up_ms,
                 up_n,
-                up_b / (1024 * 1024),
+                up_b,
+                self.weights.up_fails_report(),
                 up_ms / toks as f64,
                 wait_ms / toks as f64,
                 pre_ms / toks as f64,
+                self.weights.prefill_split(toks).0,
+                self.weights.prefill_split(toks).1,
+                self.weights.upload_queued(),
+                self.weights.rank_rebuilds(),
                 toks
             ),
             format!(

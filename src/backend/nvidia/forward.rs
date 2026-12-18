@@ -909,7 +909,11 @@ fn attn_step(
 /// Bytes of expert weights handed to the copy stream per layer as background
 /// prefetch (~2 blobs). Sized so a layer's hot set can be streamed inside a
 /// token without monopolising a narrow PCIe link.
-const PREFILL_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes to hand the upload threads per token. Since P9 this only bounds the work
+/// `service_prefetch` does on the decode thread (queueing is a mutex push, the copy
+/// happens elsewhere), so it is set high enough to keep the queue saturated; the
+/// real limits are the cache cap and `PENDING_MAX_BLOBS`.
+const PREFILL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// MoE token mixer; writes `scratch.block_out`.
 fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize) -> R<()> {
@@ -1018,8 +1022,8 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
     // identically - so it cannot change results, only miss rates.
     w.profile_record(il, &sel_ids[..nused]);
     let mut tvals = [0u64; 24];
-    for (ei, &expert) in sel_ids[..nused].iter().enumerate() {
-        let blob = w.expert_blob(il as u32, expert)?;
+    let blobs = w.expert_blobs(il as u32, &sel_ids[..nused])?;
+    for (ei, blob) in blobs.iter().enumerate() {
         tvals[ei * 3] = blob.gate.cu_deviceptr();
         tvals[ei * 3 + 1] = blob.up.cu_deviceptr();
         tvals[ei * 3 + 2] = blob.down.cu_deviceptr();
