@@ -248,7 +248,7 @@ pub const PREFETCH_CALL_BUDGET: usize = 64 * 1024 * 1024;
 /// copy shares the one copy stream with them, so a deep speculative backlog
 /// would put the token behind the prefetch it is waiting on: this bounds the
 /// worst-case extra wait to the copies of this many blobs.
-const PREFETCH_INFLIGHT_MAX: usize = 2;
+const PREFETCH_INFLIGHT_MAX: usize = 8;
 
 /// Per-layer byte geometry of the stacked expert tensors: (slice base, bytes
 /// per expert). Bases are 0 - each expert's slice starts at its index within
@@ -342,6 +342,12 @@ pub struct NvWeights {
     t_service: AtomicU64,
     t_wait: AtomicU64,
     t_qsa: AtomicU64,
+    // batched prefill counters (stats line; zero during decode-only runs)
+    pf_chunks: AtomicU64,
+    pf_tokens: AtomicU64,
+    pf_upload_ns: AtomicU64,
+    pf_upload_blobs: AtomicU64,
+    pf_waves: AtomicU64,
     t_total: AtomicU64,
     /// wall time of the last prefill queue-fill pass (microseconds since epoch)
     last_fill_us: AtomicU64,
@@ -558,6 +564,11 @@ impl NvWeights {
             t_service: AtomicU64::new(0),
             t_wait: AtomicU64::new(0),
             t_qsa: AtomicU64::new(0),
+            pf_chunks: AtomicU64::new(0),
+            pf_tokens: AtomicU64::new(0),
+            pf_upload_ns: AtomicU64::new(0),
+            pf_upload_blobs: AtomicU64::new(0),
+            pf_waves: AtomicU64::new(0),
             t_total: AtomicU64::new(0),
             rank_epoch: AtomicU64::new(0),
             up_fails: AtomicU64::new(0),
@@ -879,6 +890,17 @@ impl NvWeights {
         Ok(())
     }
 
+    /// How many distinct experts a prefill wave can make resident in this
+    /// layer's slab at once (logical capacity minus slots reserved by uploads
+    /// already in flight).
+    pub fn layer_batch_slots(&self, layer: u32) -> usize {
+        let st = self.cache.lock().unwrap();
+        match st.layers.get(layer as usize).and_then(|l| l.as_ref()) {
+            Some(l) => l.lru.cap_bytes().saturating_sub(l.inflight.len()),
+            None => 0,
+        }
+    }
+
     /// (gate, up, down) GGUF dtype ids for a layer's expert tensors.
     pub fn expert_dtypes(&self, layer: u32) -> R<(u32, u32, u32)> {
         let g = self
@@ -998,6 +1020,30 @@ impl NvWeights {
             self.invalidate(li, e)?;
         }
         Ok(())
+    }
+
+    /// Advance the routing profile by `n` tokens without a per-token step:
+    /// used at the START of a batched prefill chunk so the decay passes happen
+    /// before the chunk's selections are recorded (the decode path interleaves
+    /// record and decay per token). Recording a whole chunk first and decaying
+    /// it at the end left every prefill-loaded cache entry with a stale,
+    /// ~3x-inflated stored priority relative to decode-time prefetches, which
+    /// made the post-prefill decode's background prefetch ineffective (-13%).
+    pub fn profile_begin_chunk(&self, n: u32) {
+        {
+            let mut p = self.pins.lock().unwrap();
+            p.in_token = false;
+            p.head = 0;
+        }
+        {
+            let mut pr = self.profile.lock().unwrap();
+            let mut i = 0;
+            while i < n {
+                pr.end_token();
+                i += 1;
+            }
+        }
+        self.tokens.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// Record one token's routed experts for a layer (batched so the lock is
@@ -1163,7 +1209,7 @@ impl NvWeights {
         self.publish_ready()?;
         if self.prefill_enabled() {
             let _tf = Instant::now();
-            let r = self.prefetch_pass(PREFETCH_CALL_BUDGET);
+            let r = self.prefetch_pass(PREFETCH_CALL_BUDGET, PREFETCH_INFLIGHT_MAX);
             self.t_fill
                 .fetch_add(_tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
             r?;
@@ -1356,14 +1402,14 @@ impl NvWeights {
         let _t = Instant::now();
         let r = self
             .publish_ready()
-            .and_then(|_| self.prefetch_pass(budget));
+            .and_then(|_| self.prefetch_pass(budget, PREFETCH_INFLIGHT_MAX));
         self.t_prefetch
             .fetch_add(_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         r
     }
 
     /// Queue the profile's ranked experts, most wanted first, within `budget`.
-    fn prefetch_pass(&self, budget: usize) -> R<()> {
+    fn prefetch_pass(&self, budget: usize, max_inflight: usize) -> R<()> {
         // 1. refresh the target list when it drains. Rebuilding it ranks every
         // layer's experts, so it is throttled: the profile decays per token but its
         // *order* barely moves.
@@ -1390,7 +1436,7 @@ impl NvWeights {
         let mut tries = 0usize;
         while issued + blob <= budget
             && tries < 256
-            && self.up.prefetch_outstanding() < PREFETCH_INFLIGHT_MAX
+            && self.up.prefetch_outstanding() < max_inflight
         {
             tries += 1;
             let Some(key) = self.targets.lock().unwrap().pop_front() else {
@@ -1531,6 +1577,27 @@ impl NvWeights {
     }
     pub fn t_total_add(&self, ns: u64) {
         self.t_total.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Batched prefill counters (chunks, tokens, expert-upload wait ns, blobs
+    /// made resident, residency waves).
+    pub fn prefill_add(&self, chunks: u64, tokens: u64, upload_ns: u64, blobs: u64, waves: u64) {
+        self.pf_chunks.fetch_add(chunks, Ordering::Relaxed);
+        self.pf_tokens.fetch_add(tokens, Ordering::Relaxed);
+        self.pf_upload_ns.fetch_add(upload_ns, Ordering::Relaxed);
+        self.pf_upload_blobs.fetch_add(blobs, Ordering::Relaxed);
+        self.pf_waves.fetch_add(waves, Ordering::Relaxed);
+    }
+
+    /// (chunks, tokens, upload ms, blobs, waves) for the prefill stats line.
+    pub fn prefill_stats(&self) -> (u64, u64, f64, u64, u64) {
+        (
+            self.pf_chunks.load(Ordering::Relaxed),
+            self.pf_tokens.load(Ordering::Relaxed),
+            self.pf_upload_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            self.pf_upload_blobs.load(Ordering::Relaxed),
+            self.pf_waves.load(Ordering::Relaxed),
+        )
     }
 
     /// (token span, issue, service, wait, qsa) totals in ms for INFERRAM_STATS.

@@ -58,11 +58,15 @@ pub struct NvSession {
     pub ple_toks: std::collections::VecDeque<u32>,
     /// decode scratch (taken by `forward()` for the duration of a call)
     pub scratch: Option<crate::backend::nvidia::forward::Scratch>,
+    /// batched prefill scratch (None when the configured batch size is 1)
+    pub pbatch: Option<crate::backend::nvidia::prefill::PrefillScratch>,
     stream: Arc<Stream>,
 }
 
 impl NvSession {
-    pub fn new(arch: &Arch, cap: usize, gpu: &Gpu) -> R<Self> {
+    /// `batch` is the configured prefill chunk size: when >= 2 the session also
+    /// allocates the batched prefill scratch (sized for `batch` tokens).
+    pub fn new(arch: &Arch, cap: usize, gpu: &Gpu, batch: usize) -> R<Self> {
         if cap == 0 {
             return Err(ModelError("context cap must be > 0".into()));
         }
@@ -76,7 +80,12 @@ impl NvSession {
         // (after the context and the resident weights exist). Without it an
         // over-large --ctx walks into the 40th DeviceBuffer::zeroed and fails on
         // an opaque alloc error, after having already fragmented the card.
-        let need = session_bytes(arch, cap);
+        let need = session_bytes(arch, cap)
+            + if batch >= 2 {
+                crate::backend::nvidia::prefill::batch_scratch_bytes(arch, batch, cap)
+            } else {
+                0
+            };
         let free = gpu.free_bytes().unwrap_or(usize::MAX);
         if need + crate::backend::nvidia::device::CACHE_OVERHEAD_BYTES > free {
             return Err(ModelError(format!(
@@ -128,6 +137,13 @@ impl NvSession {
             .map_err(|e| ModelError(format!("ple hist alloc: {e:?}")))?
         };
         let scratch = crate::backend::nvidia::forward::Scratch::new(gpu, arch, cap)?;
+        let pbatch = if batch >= 2 {
+            Some(crate::backend::nvidia::prefill::PrefillScratch::new(
+                gpu, arch, cap, batch,
+            )?)
+        } else {
+            None
+        };
         Ok(NvSession {
             cap,
             pos: 0,
@@ -137,6 +153,7 @@ impl NvSession {
             ple_hist,
             ple_toks: std::collections::VecDeque::new(),
             scratch: Some(scratch),
+            pbatch,
             stream: Arc::clone(&gpu.stream),
         })
     }

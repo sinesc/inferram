@@ -72,7 +72,7 @@ pub fn qsa_stats() -> (u64, f32) {
 
 /// Diagnostics only: the counters always cost one atomic add; the margin scan
 /// (which allocates) runs when INFERRAM_STATS=1 or INFERRAM_QSA_DUMP is set.
-fn note_selection(scores: &[f32], sel: &[u32], r: usize) {
+pub(crate) fn note_selection(scores: &[f32], sel: &[u32], r: usize) {
     QSA_SELECTIONS.fetch_add(1, Ordering::Relaxed);
     if !qsa_verbose() {
         return;
@@ -541,7 +541,7 @@ fn hc_mix(
 
 /// Final HC mix (= output norm): output_hc_* tensors, no inject. Writes
 /// `scratch.xn` / `scratch.mixed`.
-fn hc_mix_final(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch) -> R<()> {
+pub(crate) fn hc_mix_final(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch) -> R<()> {
     let a = &w.arch;
     let eps = a.rms_eps;
     let inv_hc = 1.0 / a.hc_count as f32;
@@ -570,6 +570,50 @@ fn hc_mix_final(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch) -> R<(
         inv_hc,
     )?;
     Ok(())
+}
+
+/// Final HC mix + output head for a residual row at raw device address
+/// `res_ptr` (the batched prefill path's last token row): copies the row into
+/// the decode scratch, runs `hc_mix_final` + the output gemv, and returns the
+/// logits after a blocking D2H. Same arithmetic as `forward_token`'s tail.
+pub(crate) fn head_logits_from_row(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    res_ptr: u64,
+) -> R<Vec<f32>> {
+    let a = &w.arch;
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            s.res.cu_deviceptr(),
+            res_ptr,
+            a.hc_dim * std::mem::size_of::<f32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("head res copy: {e:?}")))?;
+    hc_mix_final(gpu, k, w, s)?;
+    k.q8_gemv(
+        gpu,
+        w.resident("output.weight")?,
+        &s.mixed,
+        &mut s.logits,
+        (a.n_embd / 32) as u32,
+    )?;
+    unsafe {
+        cuda_core::memory::memcpy_dtoh_async(
+            w.logits_pinned().as_ptr() as *mut f32,
+            s.logits.cu_deviceptr(),
+            a.vocab * std::mem::size_of::<f32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("head logits d2h: {e:?}")))?;
+    gpu.stream
+        .synchronize()
+        .map_err(|e| ModelError(format!("head logits sync: {e:?}")))?;
+    Ok(w.logits_pinned().as_slice()[..a.vocab].to_vec())
 }
 
 /// HC combine: res += block_out * 2*sigmoid(inject*inv_hc), in place.
@@ -1170,7 +1214,11 @@ fn moe_step(
 }
 
 /// PLE token ring hash (port of the CPU `ple_step` hash section).
-fn ple_rows_hash(a: &Arch, ring: &std::collections::VecDeque<u32>, tok: u32) -> [u32; 16] {
+pub(crate) fn ple_rows_hash(
+    a: &Arch,
+    ring: &std::collections::VecDeque<u32>,
+    tok: u32,
+) -> [u32; 16] {
     let n_prev = a.ple_ngram - 1;
     let mut ctx = [0u32; 3];
     ctx[0] = tok;

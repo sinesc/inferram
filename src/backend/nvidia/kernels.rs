@@ -75,6 +75,36 @@ pub struct NvKernels {
     spike_sys_read: Function,
     mark_done: Function,
     moe_wait: Function,
+    f32_gemm: Function,
+    bf16_gemm: Function,
+    q5k_embed_batch: Function,
+    vec_dot_batch: Function,
+    hc_bcast_batch: Function,
+    hc_grouped_norm_batch: Function,
+    hc_mix_mean_batch: Function,
+    hc_combine_batch: Function,
+    weighted_add_batch: Function,
+    shared_add_batch: Function,
+    softmax_rows: Function,
+    rms_norm_rows: Function,
+    sigmoid_mul_rows: Function,
+    silu_mul_rows: Function,
+    silu_scaled_rows: Function,
+    gdn_beta_g_batch: Function,
+    gdn_conv_batch: Function,
+    gdn_l2_norm_qk_batch: Function,
+    gdn_recurrence_batch: Function,
+    qk_prep_batch: Function,
+    kv_append_batch: Function,
+    attend_batch: Function,
+    rope_batch: Function,
+    moe_router_topk_batch: Function,
+    q8_gemm: Function,
+    moe_gateup_silu_q4k_batch: Function,
+    moe_gateup_silu_iq4xs_batch: Function,
+    moe_gateup_silu_q5k_batch: Function,
+    moe_down_q5k_batch: Function,
+    moe_down_q6k_batch: Function,
 }
 
 /// Warps to split one Q8_0 row's block range across. Warp-per-element is
@@ -150,6 +180,36 @@ impl NvKernels {
             spike_sys_read: resolve("spike_sys_read")?,
             mark_done: resolve("mark_done")?,
             moe_wait: resolve("moe_wait")?,
+            f32_gemm: resolve("f32_gemm")?,
+            bf16_gemm: resolve("bf16_gemm")?,
+            q5k_embed_batch: resolve("q5k_embed_batch")?,
+            vec_dot_batch: resolve("vec_dot_batch")?,
+            hc_bcast_batch: resolve("hc_bcast_batch")?,
+            hc_grouped_norm_batch: resolve("hc_grouped_norm_batch")?,
+            hc_mix_mean_batch: resolve("hc_mix_mean_batch")?,
+            hc_combine_batch: resolve("hc_combine_batch")?,
+            weighted_add_batch: resolve("weighted_add_batch")?,
+            shared_add_batch: resolve("shared_add_batch")?,
+            softmax_rows: resolve("softmax_rows")?,
+            rms_norm_rows: resolve("rms_norm_rows")?,
+            sigmoid_mul_rows: resolve("sigmoid_mul_rows")?,
+            silu_mul_rows: resolve("silu_mul_rows")?,
+            silu_scaled_rows: resolve("silu_scaled_rows")?,
+            gdn_beta_g_batch: resolve("gdn_beta_g_batch")?,
+            gdn_conv_batch: resolve("gdn_conv_batch")?,
+            gdn_l2_norm_qk_batch: resolve("gdn_l2_norm_qk_batch")?,
+            gdn_recurrence_batch: resolve("gdn_recurrence_batch")?,
+            qk_prep_batch: resolve("qk_prep_batch")?,
+            kv_append_batch: resolve("kv_append_batch")?,
+            attend_batch: resolve("attend_batch")?,
+            rope_batch: resolve("rope_batch")?,
+            moe_router_topk_batch: resolve("moe_router_topk_batch")?,
+            q8_gemm: resolve("q8_gemm")?,
+            moe_gateup_silu_q4k_batch: resolve("moe_gateup_silu_q4k_batch")?,
+            moe_gateup_silu_iq4xs_batch: resolve("moe_gateup_silu_iq4xs_batch")?,
+            moe_gateup_silu_q5k_batch: resolve("moe_gateup_silu_q5k_batch")?,
+            moe_down_q5k_batch: resolve("moe_down_q5k_batch")?,
+            moe_down_q6k_batch: resolve("moe_down_q6k_batch")?,
             module,
         })
     }
@@ -2133,5 +2193,1537 @@ impl NvKernels {
             (&mut p_c as *mut u32).cast(),
         ];
         self.launch(gpu, &self.hc_bcast, blocks, &mut params)
+    }
+}
+
+impl NvKernels {
+    /// Batched prefill launcher (`f32_gemm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn f32_gemm(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<f32>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n_in: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || rows == 0 || n_in == 0 {
+            return Err(ModelError("f32_gemm: empty shape".into()));
+        }
+        let (rows_u, n_u, bt_u) = (rows as usize, n_in as usize, bt as usize);
+        if w.len() < rows_u * n_u || x.len() < bt_u * n_u || out.len() < bt_u * rows_u {
+            return Err(ModelError("f32_gemm: bad shapes".into()));
+        }
+        let ntiles = bt_u.div_ceil(8);
+        let blocks = (rows_u * ntiles).div_ceil(8) as u32;
+        let mut p_w = w.cu_deviceptr();
+        let mut p_w_l = w.len();
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_n_in = n_in;
+        let mut p_rows = rows;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_w_l as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_n_in as *mut u32).cast(),
+            (&mut p_rows as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.f32_gemm, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`bf16_gemm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemm(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n_in: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || rows == 0 || n_in == 0 {
+            return Err(ModelError("bf16_gemm: empty shape".into()));
+        }
+        let (rows_u, n_u, bt_u) = (rows as usize, n_in as usize, bt as usize);
+        if w.len() < rows_u * n_u * 2 || x.len() < bt_u * n_u || out.len() < bt_u * rows_u {
+            return Err(ModelError("bf16_gemm: bad shapes".into()));
+        }
+        let ntiles = bt_u.div_ceil(8);
+        let blocks = (rows_u * ntiles).div_ceil(8) as u32;
+        let mut p_w = w.cu_deviceptr();
+        let mut p_w_l = w.len();
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_n_in = n_in;
+        let mut p_rows = rows;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_w_l as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_n_in as *mut u32).cast(),
+            (&mut p_rows as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.bf16_gemm, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`q5k_embed_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q5k_embed_batch(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        out: &mut DeviceBuffer<f32>,
+        rows: &DeviceBuffer<u32>,
+        n_blocks: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || n_blocks == 0 {
+            return Err(ModelError("q5k_embed_batch: empty shape".into()));
+        }
+        if out.len() < bt as usize * n_blocks as usize * 256 || rows.len() < bt as usize {
+            return Err(ModelError("q5k_embed_batch: bad shapes".into()));
+        }
+        let blocks = bt;
+        let mut p_w = w.cu_deviceptr();
+        let mut p_w_l = w.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_rows = rows.cu_deviceptr();
+        let mut p_rows_l = rows.len();
+        let mut p_n_blocks = n_blocks;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_w_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_rows as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rows_l as *mut usize).cast(),
+            (&mut p_n_blocks as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q5k_embed_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`vec_dot_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn vec_dot_batch(
+        &self,
+        gpu: &Gpu,
+        a: &DeviceBuffer<f32>,
+        b: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n: u32,
+        bt: u32,
+    ) -> R<()> {
+        let n_u = n as usize;
+        if bt == 0 || n == 0 {
+            return Err(ModelError("vec_dot_batch: empty shape".into()));
+        }
+        if a.len() < bt as usize * n_u || b.len() < n_u || out.len() < bt as usize {
+            return Err(ModelError("vec_dot_batch: bad shapes".into()));
+        }
+        let blocks = bt;
+        let mut p_a = a.cu_deviceptr();
+        let mut p_a_l = a.len();
+        let mut p_b = b.cu_deviceptr();
+        let mut p_b_l = b.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_n = n;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_a as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_a_l as *mut usize).cast(),
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_b_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.vec_dot_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`hc_bcast_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_bcast_batch(
+        &self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        res: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, hc_u, bt_u) = (n as usize, hc_count as usize, bt as usize);
+        if bt == 0 || n == 0 || hc_count == 0 {
+            return Err(ModelError("hc_bcast_batch: empty shape".into()));
+        }
+        if x.len() < bt_u * n_u || res.len() < bt_u * hc_u * n_u {
+            return Err(ModelError("hc_bcast_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * hc_u * n_u).div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_res = res.cu_deviceptr();
+        let mut p_res_l = res.len();
+        let mut p_n = n;
+        let mut p_hc_count = hc_count;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_res as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_res_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_hc_count as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.hc_bcast_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`hc_grouped_norm_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_grouped_norm_batch(
+        &self,
+        gpu: &Gpu,
+        res: &DeviceBuffer<f32>,
+        gamma: &DeviceBuffer<f32>,
+        xn: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        eps: f32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, hc_u, bt_u) = (n as usize, hc_count as usize, bt as usize);
+        if bt == 0 || n == 0 || hc_count == 0 {
+            return Err(ModelError("hc_grouped_norm_batch: empty shape".into()));
+        }
+        if res.len() < bt_u * hc_u * n_u || xn.len() < bt_u * hc_u * n_u || gamma.len() < hc_u * n_u
+        {
+            return Err(ModelError("hc_grouped_norm_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * hc_u) as u32;
+        let mut p_res = res.cu_deviceptr();
+        let mut p_res_l = res.len();
+        let mut p_gamma = gamma.cu_deviceptr();
+        let mut p_gamma_l = gamma.len();
+        let mut p_xn = xn.cu_deviceptr();
+        let mut p_xn_l = xn.len();
+        let mut p_n = n;
+        let mut p_hc_count = hc_count;
+        let mut p_eps = eps;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_res as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_res_l as *mut usize).cast(),
+            (&mut p_gamma as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gamma_l as *mut usize).cast(),
+            (&mut p_xn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xn_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_hc_count as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.hc_grouped_norm_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`hc_mix_mean_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_mean_batch(
+        &self,
+        gpu: &Gpu,
+        xn: &DeviceBuffer<f32>,
+        gate: &DeviceBuffer<f32>,
+        mixed: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        inv_hc: f32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, hc_u, bt_u) = (n as usize, hc_count as usize, bt as usize);
+        if bt == 0 || n == 0 || hc_count == 0 {
+            return Err(ModelError("hc_mix_mean_batch: empty shape".into()));
+        }
+        if xn.len() < bt_u * hc_u * n_u
+            || gate.len() < bt_u * hc_u * n_u
+            || mixed.len() < bt_u * n_u
+        {
+            return Err(ModelError("hc_mix_mean_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * n_u).div_ceil(256) as u32;
+        let mut p_xn = xn.cu_deviceptr();
+        let mut p_xn_l = xn.len();
+        let mut p_gate = gate.cu_deviceptr();
+        let mut p_gate_l = gate.len();
+        let mut p_mixed = mixed.cu_deviceptr();
+        let mut p_mixed_l = mixed.len();
+        let mut p_n = n;
+        let mut p_hc_count = hc_count;
+        let mut p_inv_hc = inv_hc;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_xn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xn_l as *mut usize).cast(),
+            (&mut p_gate as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gate_l as *mut usize).cast(),
+            (&mut p_mixed as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_mixed_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_hc_count as *mut u32).cast(),
+            (&mut p_inv_hc as *mut f32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.hc_mix_mean_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`hc_combine_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_batch(
+        &self,
+        gpu: &Gpu,
+        res: &mut DeviceBuffer<f32>,
+        block_out: &DeviceBuffer<f32>,
+        inject: &DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        inv_hc: f32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, hc_u, bt_u) = (n as usize, hc_count as usize, bt as usize);
+        if bt == 0 || n == 0 || hc_count == 0 {
+            return Err(ModelError("hc_combine_batch: empty shape".into()));
+        }
+        if res.len() < bt_u * hc_u * n_u
+            || block_out.len() < bt_u * n_u
+            || inject.len() < bt_u * hc_u
+        {
+            return Err(ModelError("hc_combine_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * hc_u * n_u).div_ceil(256) as u32;
+        let mut p_res = res.cu_deviceptr();
+        let mut p_res_l = res.len();
+        let mut p_block_out = block_out.cu_deviceptr();
+        let mut p_block_out_l = block_out.len();
+        let mut p_inject = inject.cu_deviceptr();
+        let mut p_inject_l = inject.len();
+        let mut p_n = n;
+        let mut p_hc_count = hc_count;
+        let mut p_inv_hc = inv_hc;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_res as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_res_l as *mut usize).cast(),
+            (&mut p_block_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_block_out_l as *mut usize).cast(),
+            (&mut p_inject as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_inject_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_hc_count as *mut u32).cast(),
+            (&mut p_inv_hc as *mut f32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.hc_combine_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`weighted_add_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn weighted_add_batch(
+        &self,
+        gpu: &Gpu,
+        out: &mut DeviceBuffer<f32>,
+        contribs: &DeviceBuffer<f32>,
+        weights: &DeviceBuffer<f32>,
+        n_sel: u32,
+        n: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, k_u, bt_u) = (n as usize, n_sel as usize, bt as usize);
+        if bt == 0 || n == 0 || n_sel == 0 {
+            return Err(ModelError("weighted_add_batch: empty shape".into()));
+        }
+        if out.len() < bt_u * n_u || contribs.len() < bt_u * k_u * n_u || weights.len() < bt_u * k_u
+        {
+            return Err(ModelError("weighted_add_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * n_u).div_ceil(256) as u32;
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_contribs = contribs.cu_deviceptr();
+        let mut p_contribs_l = contribs.len();
+        let mut p_weights = weights.cu_deviceptr();
+        let mut p_weights_l = weights.len();
+        let mut p_n_sel = n_sel;
+        let mut p_n = n;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_contribs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_contribs_l as *mut usize).cast(),
+            (&mut p_weights as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_weights_l as *mut usize).cast(),
+            (&mut p_n_sel as *mut u32).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.weighted_add_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`shared_add_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_add_batch(
+        &self,
+        gpu: &Gpu,
+        out: &mut DeviceBuffer<f32>,
+        sh: &DeviceBuffer<f32>,
+        shgate: &DeviceBuffer<f32>,
+        n: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, bt_u) = (n as usize, bt as usize);
+        if bt == 0 || n == 0 {
+            return Err(ModelError("shared_add_batch: empty shape".into()));
+        }
+        if out.len() < bt_u * n_u || sh.len() < bt_u * n_u || shgate.len() < bt_u {
+            return Err(ModelError("shared_add_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * n_u).div_ceil(256) as u32;
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_sh = sh.cu_deviceptr();
+        let mut p_sh_l = sh.len();
+        let mut p_shgate = shgate.cu_deviceptr();
+        let mut p_shgate_l = shgate.len();
+        let mut p_n = n;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_sh as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sh_l as *mut usize).cast(),
+            (&mut p_shgate as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_shgate_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.shared_add_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`softmax_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_rows(&self, gpu: &Gpu, x: &mut DeviceBuffer<f32>, n: u32, bt: u32) -> R<()> {
+        let n_u = n as usize;
+        if bt == 0 || n == 0 || n > 256 {
+            return Err(ModelError("softmax_rows: bad shape".into()));
+        }
+        if x.len() < bt as usize * n_u {
+            return Err(ModelError("softmax_rows: bad shapes".into()));
+        }
+        let blocks = bt;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_n = n;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.softmax_rows, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`rms_norm_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_rows(
+        &self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        gamma: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n: u32,
+        eps: f32,
+        nrows: u32,
+    ) -> R<()> {
+        let (n_u, r_u) = (n as usize, nrows as usize);
+        if nrows == 0 || n == 0 {
+            return Err(ModelError("rms_norm_rows: empty shape".into()));
+        }
+        if x.len() < r_u * n_u || out.len() < r_u * n_u || gamma.len() < n_u {
+            return Err(ModelError("rms_norm_rows: bad shapes".into()));
+        }
+        let blocks = nrows;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_gamma = gamma.cu_deviceptr();
+        let mut p_gamma_l = gamma.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_n = n;
+        let mut p_eps = eps;
+        let mut p_nrows = nrows;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_gamma as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gamma_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_nrows as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.rms_norm_rows, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`sigmoid_mul_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sigmoid_mul_rows(
+        &self,
+        gpu: &Gpu,
+        x: &mut DeviceBuffer<f32>,
+        z: &DeviceBuffer<f32>,
+        n: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, bt_u) = (n as usize, bt as usize);
+        if bt == 0 || n == 0 {
+            return Err(ModelError("sigmoid_mul_rows: empty shape".into()));
+        }
+        if x.len() < bt_u * n_u || z.len() < bt_u * n_u {
+            return Err(ModelError("sigmoid_mul_rows: bad shapes".into()));
+        }
+        let blocks = (bt_u * n_u).div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_z = z.cu_deviceptr();
+        let mut p_z_l = z.len();
+        let mut p_n = n;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_z as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_z_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.sigmoid_mul_rows, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`silu_mul_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn silu_mul_rows(
+        &self,
+        gpu: &Gpu,
+        x: &mut DeviceBuffer<f32>,
+        y: &DeviceBuffer<f32>,
+        n: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, bt_u) = (n as usize, bt as usize);
+        if bt == 0 || n == 0 {
+            return Err(ModelError("silu_mul_rows: empty shape".into()));
+        }
+        if x.len() < bt_u * n_u || y.len() < bt_u * n_u {
+            return Err(ModelError("silu_mul_rows: bad shapes".into()));
+        }
+        let blocks = (bt_u * n_u).div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_y = y.cu_deviceptr();
+        let mut p_y_l = y.len();
+        let mut p_n = n;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_y as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_y_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.silu_mul_rows, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`silu_scaled_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn silu_scaled_rows(
+        &self,
+        gpu: &Gpu,
+        x: &mut DeviceBuffer<f32>,
+        scale: f32,
+        n: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, bt_u) = (n as usize, bt as usize);
+        if bt == 0 || n == 0 {
+            return Err(ModelError("silu_scaled_rows: empty shape".into()));
+        }
+        if x.len() < bt_u * n_u {
+            return Err(ModelError("silu_scaled_rows: bad shapes".into()));
+        }
+        let blocks = (bt_u * n_u).div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_scale = scale;
+        let mut p_n = n;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 5] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_scale as *mut f32).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.silu_scaled_rows, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`gdn_beta_g_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_beta_g_batch(
+        &self,
+        gpu: &Gpu,
+        beta_raw: &DeviceBuffer<f32>,
+        alpha_raw: &DeviceBuffer<f32>,
+        dt_bias: &DeviceBuffer<f32>,
+        ssm_a: &DeviceBuffer<f32>,
+        beta: &mut DeviceBuffer<f32>,
+        g: &mut DeviceBuffer<f32>,
+        vh: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (vh_u, bt_u) = (vh as usize, bt as usize);
+        if bt == 0 || vh == 0 {
+            return Err(ModelError("gdn_beta_g_batch: empty shape".into()));
+        }
+        let per = bt_u * vh_u;
+        if beta_raw.len() < per
+            || alpha_raw.len() < per
+            || beta.len() < per
+            || g.len() < per
+            || dt_bias.len() < vh_u
+            || ssm_a.len() < vh_u
+        {
+            return Err(ModelError("gdn_beta_g_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * vh_u).div_ceil(256) as u32;
+        let mut p_beta_raw = beta_raw.cu_deviceptr();
+        let mut p_beta_raw_l = beta_raw.len();
+        let mut p_alpha_raw = alpha_raw.cu_deviceptr();
+        let mut p_alpha_raw_l = alpha_raw.len();
+        let mut p_dt_bias = dt_bias.cu_deviceptr();
+        let mut p_dt_bias_l = dt_bias.len();
+        let mut p_ssm_a = ssm_a.cu_deviceptr();
+        let mut p_ssm_a_l = ssm_a.len();
+        let mut p_beta = beta.cu_deviceptr();
+        let mut p_beta_l = beta.len();
+        let mut p_g = g.cu_deviceptr();
+        let mut p_g_l = g.len();
+        let mut p_vh = vh;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 14] = [
+            (&mut p_beta_raw as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_beta_raw_l as *mut usize).cast(),
+            (&mut p_alpha_raw as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_alpha_raw_l as *mut usize).cast(),
+            (&mut p_dt_bias as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_dt_bias_l as *mut usize).cast(),
+            (&mut p_ssm_a as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ssm_a_l as *mut usize).cast(),
+            (&mut p_beta as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_beta_l as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_g_l as *mut usize).cast(),
+            (&mut p_vh as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_beta_g_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`gdn_conv_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv_batch(
+        &self,
+        gpu: &Gpu,
+        conv_out: &mut DeviceBuffer<f32>,
+        hist: &mut DeviceBuffer<f32>,
+        qkv: &DeviceBuffer<f32>,
+        w: &DeviceBuffer<f32>,
+        ch: u32,
+        kern: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (ch_u, k_u, bt_u) = (ch as usize, kern as usize, bt as usize);
+        if bt == 0 || ch == 0 || kern == 0 || kern > 8 {
+            return Err(ModelError("gdn_conv_batch: bad shape".into()));
+        }
+        if conv_out.len() < bt_u * ch_u
+            || qkv.len() < bt_u * ch_u
+            || hist.len() < (k_u - 1) * ch_u
+            || w.len() < k_u * ch_u
+        {
+            return Err(ModelError("gdn_conv_batch: bad shapes".into()));
+        }
+        let blocks = ch.div_ceil(256);
+        let mut p_conv_out = conv_out.cu_deviceptr();
+        let mut p_conv_out_l = conv_out.len();
+        let mut p_hist = hist.cu_deviceptr();
+        let mut p_hist_l = hist.len();
+        let mut p_qkv = qkv.cu_deviceptr();
+        let mut p_qkv_l = qkv.len();
+        let mut p_w = w.cu_deviceptr();
+        let mut p_w_l = w.len();
+        let mut p_ch = ch;
+        let mut p_kern = kern;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 11] = [
+            (&mut p_conv_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_conv_out_l as *mut usize).cast(),
+            (&mut p_hist as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_hist_l as *mut usize).cast(),
+            (&mut p_qkv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qkv_l as *mut usize).cast(),
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_w_l as *mut usize).cast(),
+            (&mut p_ch as *mut u32).cast(),
+            (&mut p_kern as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_conv_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`gdn_l2_norm_qk_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_l2_norm_qk_batch(
+        &self,
+        gpu: &Gpu,
+        g_conv: &DeviceBuffer<f32>,
+        qn: &mut DeviceBuffer<f32>,
+        kn: &mut DeviceBuffer<f32>,
+        ch_stride: u32,
+        q_elems: u32,
+        kh: u32,
+        st: u32,
+        eps: f32,
+        bt: u32,
+    ) -> R<()> {
+        let (cs_u, qe_u, kh_u, st_u, bt_u) = (
+            ch_stride as usize,
+            q_elems as usize,
+            kh as usize,
+            st as usize,
+            bt as usize,
+        );
+        if bt == 0 || kh == 0 || st == 0 {
+            return Err(ModelError("gdn_l2_norm_qk_batch: empty shape".into()));
+        }
+        if g_conv.len() < bt_u * cs_u
+            || qn.len() < bt_u * kh_u * st_u
+            || kn.len() < bt_u * kh_u * st_u
+            || qe_u + kh_u * st_u > cs_u
+        {
+            return Err(ModelError("gdn_l2_norm_qk_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * 2 * kh_u) as u32;
+        let mut p_g_conv = g_conv.cu_deviceptr();
+        let mut p_g_conv_l = g_conv.len();
+        let mut p_qn = qn.cu_deviceptr();
+        let mut p_qn_l = qn.len();
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_kn_l = kn.len();
+        let mut p_ch_stride = ch_stride;
+        let mut p_q_elems = q_elems;
+        let mut p_kh = kh;
+        let mut p_st = st;
+        let mut p_eps = eps;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_g_conv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_g_conv_l as *mut usize).cast(),
+            (&mut p_qn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qn_l as *mut usize).cast(),
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kn_l as *mut usize).cast(),
+            (&mut p_ch_stride as *mut u32).cast(),
+            (&mut p_q_elems as *mut u32).cast(),
+            (&mut p_kh as *mut u32).cast(),
+            (&mut p_st as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_l2_norm_qk_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`gdn_recurrence_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_recurrence_batch(
+        &self,
+        gpu: &Gpu,
+        state: &mut DeviceBuffer<f32>,
+        qn: &DeviceBuffer<f32>,
+        kn: &DeviceBuffer<f32>,
+        g_conv: &DeviceBuffer<f32>,
+        v_off: u32,
+        ch_stride: u32,
+        beta: &DeviceBuffer<f32>,
+        g: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        st: u32,
+        kh: u32,
+        vh: u32,
+        bt: u32,
+    ) -> R<()> {
+        if st != 128 {
+            return Err(ModelError("gdn_recurrence_batch: st must be 128".into()));
+        }
+        let (st_u, kh_u, vh_u, bt_u) = (st as usize, kh as usize, vh as usize, bt as usize);
+        if bt == 0 || kh == 0 || vh == 0 {
+            return Err(ModelError("gdn_recurrence_batch: empty shape".into()));
+        }
+        if state.len() < vh_u * st_u * st_u
+            || qn.len() < bt_u * kh_u * st_u
+            || kn.len() < bt_u * kh_u * st_u
+            || g_conv.len() < bt_u * ch_stride as usize
+            || (v_off as usize) + vh_u * st_u > ch_stride as usize
+            || beta.len() < bt_u * vh_u
+            || g.len() < bt_u * vh_u
+            || out.len() < bt_u * vh_u * st_u
+        {
+            return Err(ModelError("gdn_recurrence_batch: bad shapes".into()));
+        }
+        let blocks = vh;
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut p_qn = qn.cu_deviceptr();
+        let mut p_qn_l = qn.len();
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_kn_l = kn.len();
+        let mut p_g_conv = g_conv.cu_deviceptr();
+        let mut p_g_conv_l = g_conv.len();
+        let mut p_v_off = v_off;
+        let mut p_ch_stride = ch_stride;
+        let mut p_beta = beta.cu_deviceptr();
+        let mut p_beta_l = beta.len();
+        let mut p_g = g.cu_deviceptr();
+        let mut p_g_l = g.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_st = st;
+        let mut p_kh = kh;
+        let mut p_vh = vh;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 20] = [
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
+            (&mut p_qn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qn_l as *mut usize).cast(),
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kn_l as *mut usize).cast(),
+            (&mut p_g_conv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_g_conv_l as *mut usize).cast(),
+            (&mut p_v_off as *mut u32).cast(),
+            (&mut p_ch_stride as *mut u32).cast(),
+            (&mut p_beta as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_beta_l as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_g_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_st as *mut u32).cast(),
+            (&mut p_kh as *mut u32).cast(),
+            (&mut p_vh as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_recurrence_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`qk_prep_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_prep_batch(
+        &self,
+        gpu: &Gpu,
+        qg: &mut DeviceBuffer<f32>,
+        kk: &DeviceBuffer<f32>,
+        kn: &mut DeviceBuffer<f32>,
+        q_norm: &DeviceBuffer<f32>,
+        k_norm: &DeviceBuffer<f32>,
+        pos0: u32,
+        theta_scale: f32,
+        eps: f32,
+        n_rot: u32,
+        n_head: u32,
+        n_kv: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (nh_u, nkv_u, bt_u) = (n_head as usize, n_kv as usize, bt as usize);
+        if bt == 0 || n_head == 0 || n_kv == 0 || n_kv > n_head {
+            return Err(ModelError("qk_prep_batch: bad shape".into()));
+        }
+        if qg.len() < bt_u * nh_u * 512
+            || kk.len() < bt_u * nkv_u * 256
+            || kn.len() < bt_u * nkv_u * 256
+            || q_norm.len() < 256
+            || k_norm.len() < 256
+        {
+            return Err(ModelError("qk_prep_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * nh_u) as u32;
+        let mut p_qg = qg.cu_deviceptr();
+        let mut p_qg_l = qg.len();
+        let mut p_kk = kk.cu_deviceptr();
+        let mut p_kk_l = kk.len();
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_kn_l = kn.len();
+        let mut p_q_norm = q_norm.cu_deviceptr();
+        let mut p_q_norm_l = q_norm.len();
+        let mut p_k_norm = k_norm.cu_deviceptr();
+        let mut p_k_norm_l = k_norm.len();
+        let mut p_pos0 = pos0;
+        let mut p_theta_scale = theta_scale;
+        let mut p_eps = eps;
+        let mut p_n_rot = n_rot;
+        let mut p_n_head = n_head;
+        let mut p_n_kv = n_kv;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 17] = [
+            (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qg_l as *mut usize).cast(),
+            (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kk_l as *mut usize).cast(),
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kn_l as *mut usize).cast(),
+            (&mut p_q_norm as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_q_norm_l as *mut usize).cast(),
+            (&mut p_k_norm as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_k_norm_l as *mut usize).cast(),
+            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_theta_scale as *mut f32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_n_rot as *mut u32).cast(),
+            (&mut p_n_head as *mut u32).cast(),
+            (&mut p_n_kv as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.qk_prep_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`kv_append_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_batch(
+        &self,
+        gpu: &Gpu,
+        kn: &DeviceBuffer<f32>,
+        vv: &DeviceBuffer<f32>,
+        kv_k: &mut DeviceBuffer<u16>,
+        kv_v: &mut DeviceBuffer<u16>,
+        pos0: u32,
+        n_kv: u32,
+        head_dim: u32,
+        bt: u32,
+    ) -> R<()> {
+        let per = n_kv as usize * head_dim as usize;
+        if bt == 0 || per == 0 || head_dim != 256 {
+            return Err(ModelError("kv_append_batch: bad shape".into()));
+        }
+        let need = (pos0 as usize + bt as usize) * per;
+        if kn.len() < bt as usize * per
+            || vv.len() < bt as usize * per
+            || kv_k.len() < need
+            || kv_v.len() < need
+        {
+            return Err(ModelError("kv_append_batch: bad shapes".into()));
+        }
+        let blocks = (bt as usize * per).div_ceil(256) as u32;
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_kn_l = kn.len();
+        let mut p_vv = vv.cu_deviceptr();
+        let mut p_vv_l = vv.len();
+        let mut p_kv_k = kv_k.cu_deviceptr();
+        let mut p_kv_k_l = kv_k.len();
+        let mut p_kv_v = kv_v.cu_deviceptr();
+        let mut p_kv_v_l = kv_v.len();
+        let mut p_pos0 = pos0;
+        let mut p_n_kv = n_kv;
+        let mut p_head_dim = head_dim;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kn_l as *mut usize).cast(),
+            (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vv_l as *mut usize).cast(),
+            (&mut p_kv_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kv_k_l as *mut usize).cast(),
+            (&mut p_kv_v as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kv_v_l as *mut usize).cast(),
+            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_n_kv as *mut u32).cast(),
+            (&mut p_head_dim as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.kv_append_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`attend_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_batch(
+        &self,
+        gpu: &Gpu,
+        qg: &DeviceBuffer<f32>,
+        kv_k: &DeviceBuffer<u16>,
+        kv_v: &DeviceBuffer<u16>,
+        cells: &DeviceBuffer<u32>,
+        counts: &DeviceBuffer<u32>,
+        out: &mut DeviceBuffer<f32>,
+        pos0: u32,
+        width: u32,
+        n_head: u32,
+        n_kv: u32,
+        gqa_group: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (nh_u, nkv_u, bt_u, w_u) =
+            (n_head as usize, n_kv as usize, bt as usize, width as usize);
+        if bt == 0
+            || n_head == 0
+            || n_kv == 0
+            || gqa_group == 0
+            || !n_head.is_multiple_of(gqa_group)
+        {
+            return Err(ModelError("attend_batch: bad shape".into()));
+        }
+        let need = (pos0 as usize + bt_u) * nkv_u * 256;
+        if qg.len() < bt_u * nh_u * 512
+            || out.len() < bt_u * nh_u * 256
+            || kv_k.len() < need
+            || kv_v.len() < need
+        {
+            return Err(ModelError("attend_batch: bad shapes".into()));
+        }
+        let nc = cells.len();
+        if nc > 0 {
+            if w_u == 0 || nc < bt_u * w_u || counts.len() < bt_u {
+                return Err(ModelError("attend_batch: bad shapes".into()));
+            }
+        } else if pos0 as usize + bt_u > 2051 {
+            return Err(ModelError(
+                "attend_batch: dense cell count exceeds 2051".into(),
+            ));
+        }
+        let blocks = (bt_u * nh_u) as u32;
+        let mut p_qg = qg.cu_deviceptr();
+        let mut p_qg_l = qg.len();
+        let mut p_kv_k = kv_k.cu_deviceptr();
+        let mut p_kv_k_l = kv_k.len();
+        let mut p_kv_v = kv_v.cu_deviceptr();
+        let mut p_kv_v_l = kv_v.len();
+        let mut p_cells = cells.cu_deviceptr();
+        let mut p_cells_l = cells.len();
+        let mut p_counts = counts.cu_deviceptr();
+        let mut p_counts_l = counts.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_pos0 = pos0;
+        let mut p_width = width;
+        let mut p_n_head = n_head;
+        let mut p_n_kv = n_kv;
+        let mut p_gqa_group = gqa_group;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 18] = [
+            (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qg_l as *mut usize).cast(),
+            (&mut p_kv_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kv_k_l as *mut usize).cast(),
+            (&mut p_kv_v as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kv_v_l as *mut usize).cast(),
+            (&mut p_cells as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cells_l as *mut usize).cast(),
+            (&mut p_counts as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_counts_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_width as *mut u32).cast(),
+            (&mut p_n_head as *mut u32).cast(),
+            (&mut p_n_kv as *mut u32).cast(),
+            (&mut p_gqa_group as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`rope_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_batch(
+        &self,
+        gpu: &Gpu,
+        x: &mut DeviceBuffer<f32>,
+        head_dim: u32,
+        n_rot: u32,
+        pos0: u32,
+        heads_per_token: u32,
+        theta_scale: f32,
+        bt: u32,
+    ) -> R<()> {
+        let (hp_u, bt_u) = (heads_per_token as usize, bt as usize);
+        if bt == 0 || heads_per_token == 0 {
+            return Err(ModelError("rope_batch: empty shape".into()));
+        }
+        if x.len() < bt_u * hp_u * head_dim as usize {
+            return Err(ModelError("rope_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * hp_u).div_ceil(256) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_head_dim = head_dim;
+        let mut p_n_rot = n_rot;
+        let mut p_pos0 = pos0;
+        let mut p_heads_per_token = heads_per_token;
+        let mut p_theta_scale = theta_scale;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_head_dim as *mut u32).cast(),
+            (&mut p_n_rot as *mut u32).cast(),
+            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_heads_per_token as *mut u32).cast(),
+            (&mut p_theta_scale as *mut f32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.rope_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`moe_router_topk_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_topk_batch(
+        &self,
+        gpu: &Gpu,
+        logits: &DeviceBuffer<f32>,
+        sel: &mut DeviceBuffer<u32>,
+        weights: &mut DeviceBuffer<f32>,
+        n: u32,
+        k: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || n == 0 || n > 256 || k == 0 {
+            return Err(ModelError("moe_router_topk_batch: bad shape".into()));
+        }
+        let (n_u, k_u, bt_u) = (n as usize, k as usize, bt as usize);
+        if logits.len() < bt_u * n_u || sel.len() < bt_u * k_u || weights.len() < bt_u * k_u {
+            return Err(ModelError("moe_router_topk_batch: bad shapes".into()));
+        }
+        let blocks = bt;
+        let mut p_logits = logits.cu_deviceptr();
+        let mut p_logits_l = logits.len();
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_weights = weights.cu_deviceptr();
+        let mut p_weights_l = weights.len();
+        let mut p_n = n;
+        let mut p_k = k;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_logits as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_logits_l as *mut usize).cast(),
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_weights as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_weights_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_k as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_router_topk_batch, blocks, &mut params)
+    }
+
+    /// Batched Q8_0 gemv: `out[t*rows + r] = dot(w[r], x[t])`. Bit-identical
+    /// per (t, r) to `q8_gemv`; same `seg` split and fold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_gemm(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        self.q8_gemm_raw(gpu, w.cu_deviceptr(), w.len(), x, out, nb, rows, bt)
+    }
+
+    /// Pointer-based `q8_gemm` for slices of a larger resident buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_gemm_ptr(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        self.q8_gemm_raw(gpu, w, w_len, x, out, nb, rows, bt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q8_gemm_raw(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || rows == 0 || nb == 0 {
+            return Err(ModelError("q8_gemm: empty shape".into()));
+        }
+        let (rows_u, nb_u, bt_u) = (rows as usize, nb as usize, bt as usize);
+        if w_len < rows_u * nb_u * 34 {
+            return Err(ModelError(format!(
+                "q8_gemm: w has {w_len} bytes, need {}",
+                rows_u * nb_u * 34
+            )));
+        }
+        if x.len() < bt_u * nb_u * 32 {
+            return Err(ModelError("q8_gemm: x too short".into()));
+        }
+        if out.len() < bt_u * rows_u {
+            return Err(ModelError("q8_gemm: out too short".into()));
+        }
+        let seg = q8_seg(rows_u, nb_u) as u32;
+        let ntiles = bt_u.div_ceil(8);
+        let blocks = (rows_u * ntiles).div_ceil(8 / seg as usize) as u32;
+        let mut p_w = w;
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_nb = nb;
+        let mut p_rows = rows;
+        let mut p_bt = bt;
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_rows as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemm, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`moe_gateup_silu_q4k_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gateup_silu_q4k_batch(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        x: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        entries: &DeviceBuffer<u32>,
+        n_entries: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+            return Err(ModelError("moe_gateup_silu_q4k_batch: bad shape".into()));
+        }
+        if x.len() < bt as usize * 2048
+            || act.len() < bt as usize * 8 * 512
+            || sel.len() < bt as usize * 8
+            || entries.len() < n_entries as usize
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
+        {
+            return Err(ModelError("moe_gateup_silu_q4k_batch: bad shapes".into()));
+        }
+        let blocks = n_entries * 64;
+        let mut p_table = table.cu_deviceptr();
+        let mut p_table_l = table.len();
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_layer = layer;
+        let mut p_n_expert = n_expert;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_act = act.cu_deviceptr();
+        let mut p_act_l = act.len();
+        let mut p_entries = entries.cu_deviceptr();
+        let mut p_entries_l = entries.len();
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_table_l as *mut usize).cast(),
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_n_expert as *mut u32).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_act_l as *mut usize).cast(),
+            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_entries_l as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_gateup_silu_q4k_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`moe_gateup_silu_iq4xs_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gateup_silu_iq4xs_batch(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        x: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        entries: &DeviceBuffer<u32>,
+        n_entries: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+            return Err(ModelError("moe_gateup_silu_iq4xs_batch: bad shape".into()));
+        }
+        if x.len() < bt as usize * 2048
+            || act.len() < bt as usize * 8 * 512
+            || sel.len() < bt as usize * 8
+            || entries.len() < n_entries as usize
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
+        {
+            return Err(ModelError("moe_gateup_silu_iq4xs_batch: bad shapes".into()));
+        }
+        let blocks = n_entries * 64;
+        let mut p_table = table.cu_deviceptr();
+        let mut p_table_l = table.len();
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_layer = layer;
+        let mut p_n_expert = n_expert;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_act = act.cu_deviceptr();
+        let mut p_act_l = act.len();
+        let mut p_entries = entries.cu_deviceptr();
+        let mut p_entries_l = entries.len();
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_table_l as *mut usize).cast(),
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_n_expert as *mut u32).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_act_l as *mut usize).cast(),
+            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_entries_l as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_gateup_silu_iq4xs_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`moe_gateup_silu_q5k_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gateup_silu_q5k_batch(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        x: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        entries: &DeviceBuffer<u32>,
+        n_entries: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+            return Err(ModelError("moe_gateup_silu_q5k_batch: bad shape".into()));
+        }
+        if x.len() < bt as usize * 2048
+            || act.len() < bt as usize * 8 * 512
+            || sel.len() < bt as usize * 8
+            || entries.len() < n_entries as usize
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
+        {
+            return Err(ModelError("moe_gateup_silu_q5k_batch: bad shapes".into()));
+        }
+        let blocks = n_entries * 64;
+        let mut p_table = table.cu_deviceptr();
+        let mut p_table_l = table.len();
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_layer = layer;
+        let mut p_n_expert = n_expert;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_x_l = x.len();
+        let mut p_act = act.cu_deviceptr();
+        let mut p_act_l = act.len();
+        let mut p_entries = entries.cu_deviceptr();
+        let mut p_entries_l = entries.len();
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_table_l as *mut usize).cast(),
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_n_expert as *mut u32).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_x_l as *mut usize).cast(),
+            (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_act_l as *mut usize).cast(),
+            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_entries_l as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_gateup_silu_q5k_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`moe_down_q5k_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_q5k_batch(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        act: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+        entries: &DeviceBuffer<u32>,
+        n_entries: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+            return Err(ModelError("moe_down_q5k_batch: bad shape".into()));
+        }
+        if act.len() < bt as usize * 8 * 512
+            || contribs.len() < bt as usize * 8 * 2048
+            || sel.len() < bt as usize * 8
+            || entries.len() < n_entries as usize
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
+        {
+            return Err(ModelError("moe_down_q5k_batch: bad shapes".into()));
+        }
+        let blocks = n_entries * 256;
+        let mut p_table = table.cu_deviceptr();
+        let mut p_table_l = table.len();
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_layer = layer;
+        let mut p_n_expert = n_expert;
+        let mut p_act = act.cu_deviceptr();
+        let mut p_act_l = act.len();
+        let mut p_contribs = contribs.cu_deviceptr();
+        let mut p_contribs_l = contribs.len();
+        let mut p_entries = entries.cu_deviceptr();
+        let mut p_entries_l = entries.len();
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_table_l as *mut usize).cast(),
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_n_expert as *mut u32).cast(),
+            (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_act_l as *mut usize).cast(),
+            (&mut p_contribs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_contribs_l as *mut usize).cast(),
+            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_entries_l as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_down_q5k_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`moe_down_q6k_batch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_q6k_batch(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        act: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+        entries: &DeviceBuffer<u32>,
+        n_entries: u32,
+        bt: u32,
+    ) -> R<()> {
+        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+            return Err(ModelError("moe_down_q6k_batch: bad shape".into()));
+        }
+        if act.len() < bt as usize * 8 * 512
+            || contribs.len() < bt as usize * 8 * 2048
+            || sel.len() < bt as usize * 8
+            || entries.len() < n_entries as usize
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
+        {
+            return Err(ModelError("moe_down_q6k_batch: bad shapes".into()));
+        }
+        let blocks = n_entries * 256;
+        let mut p_table = table.cu_deviceptr();
+        let mut p_table_l = table.len();
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_layer = layer;
+        let mut p_n_expert = n_expert;
+        let mut p_act = act.cu_deviceptr();
+        let mut p_act_l = act.len();
+        let mut p_contribs = contribs.cu_deviceptr();
+        let mut p_contribs_l = contribs.len();
+        let mut p_entries = entries.cu_deviceptr();
+        let mut p_entries_l = entries.len();
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_table_l as *mut usize).cast(),
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_n_expert as *mut u32).cast(),
+            (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_act_l as *mut usize).cast(),
+            (&mut p_contribs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_contribs_l as *mut usize).cast(),
+            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_entries_l as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.moe_down_q6k_batch, blocks, &mut params)
     }
 }

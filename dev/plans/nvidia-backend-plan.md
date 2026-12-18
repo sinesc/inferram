@@ -450,7 +450,15 @@ GPU0 +5.6% warm / +4% cold, GPU1 +2%; 240 hang-soak runs clean. See
 the sampler's greedy path was the ~450 us host bubble between tokens; a single
 unrolled argmax scan plus a rewritten sampled path cut the boundary gap to
 125 us mean (103 us p50), GPU0 greedy +4.0%, GPU1 ~+1%, and sampled decode
-(`temp > 0, top-k 40, top-p 0.95`) ~1.5-1.8x faster.
+(`temp > 0, top-k 40, top-p 0.95`) ~1.5-1.8x faster. **Batched prefill (P11)**
+(`gpu-prefill-batching-plan.md`): chunked prefill path behind `--prefill-batch`
+(default 16, max 256; `--prefill-batch 1` keeps the per-token path), batched
+kernels for dense gemms / GDN / attention prep / grouped MoE with a synchronous
+per-layer router-D2H + host residency protocol and profile-ranked prefetch
+service; output bit-identical to the per-token path (40-token prompt and a
+2100-token QSA-selection prompt, 248320/248320 logit bits). 601-token prompt:
+GPU0 102 -> 334 tok/s (1.80 s), GPU1 40 -> 103 tok/s (5.86 s). Remaining B3
+tuning (token-tiled MoE, upload overlap, q8_gemm/PLE) listed in the plan.
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,

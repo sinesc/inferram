@@ -224,6 +224,7 @@ impl Uploader {
         if job.urgent {
             s.jobs.push_front(job);
         } else {
+            s.prefetch_out += 1;
             s.jobs.push_back(job);
         }
         drop(s);

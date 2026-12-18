@@ -34,16 +34,29 @@ pub mod forward;
 #[cfg(feature = "nvidia")]
 pub mod kernels;
 #[cfg(feature = "nvidia")]
+pub mod prefill;
+#[cfg(feature = "nvidia")]
 pub mod session;
 #[cfg(feature = "nvidia")]
 pub mod uploader;
 #[cfg(feature = "nvidia")]
 pub mod weights;
 
+/// Default prefill chunk size (tokens per batched forward chunk). Measured on
+/// the 601-token probe prompt: ~49 distinct experts per layer at B=16 (slab
+/// holds ~142-149), upload traffic ~15 MB/token from B=8 up; larger values
+/// stay available with `--prefill-batch`.
+pub const DEFAULT_PREFILL_BATCH: usize = 16;
+/// Sanity cap for `--prefill-batch` (bounds the per-session prefill scratch,
+/// ~401 KiB/token).
+pub const MAX_PREFILL_BATCH: usize = 256;
+
 #[cfg(feature = "nvidia")]
 pub struct NvidiaBackend {
     weights: weights::NvWeights,
     kernels: kernels::NvKernels,
+    /// prefill chunk size in tokens (1 = per-token decode path only)
+    batch: usize,
     /// where `persist` writes the learned routing profile, if configured
     profile_path: Option<String>,
 }
@@ -74,6 +87,7 @@ pub fn open_backend(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<N
     Ok(NvidiaBackend {
         weights,
         kernels,
+        batch: DEFAULT_PREFILL_BATCH,
         profile_path: opts.expert_profile.clone(),
     })
 }
@@ -95,13 +109,19 @@ impl Backend for NvidiaBackend {
         &self.weights.arch
     }
     fn prefill_batch(&self) -> usize {
-        256
+        self.batch
     }
-    fn set_prefill_batch(&mut self, _n: usize) {
-        // batched prefill is a P5 concern; single-token chunks for now
+    fn set_prefill_batch(&mut self, n: usize) {
+        let clamped = n.clamp(1, MAX_PREFILL_BATCH);
+        if clamped != n {
+            eprintln!(
+                "nvidia: --prefill-batch {n} clamped to {clamped} (valid 1..{MAX_PREFILL_BATCH})"
+            );
+        }
+        self.batch = clamped;
     }
     fn new_session(&self, cap: usize) -> R<Box<dyn BackendSession>> {
-        let sess = session::NvSession::new(&self.weights.arch, cap, &self.weights.gpu)?;
+        let sess = session::NvSession::new(&self.weights.arch, cap, &self.weights.gpu, self.batch)?;
         // The session just took its VRAM, so the expert cache ceiling has to be
         // re-measured against what the driver reports free now. The old rule
         // derived the cap from `total - reserve` and overcommitted the card, and
@@ -151,24 +171,71 @@ impl Backend for NvidiaBackend {
                 "nvidia backend: session has no decode scratch".into(),
             )
         })?;
+        // Decode (one token) and `--prefill-batch 1` use the per-token path; a
+        // multi-token prompt with a batched session uses the chunked prefill
+        // path (which needs the session's prefill scratch, sized for `self.batch`).
+        let mut pb = s.pbatch.take();
+        let use_batch = self.batch >= 2 && tokens.len() > 1 && pb.is_some();
         let mut last = Vec::new();
         let mut res: R<()> = Ok(());
-        for &tok in tokens {
-            let mut fwd = forward::Forward::new(
-                &self.weights.gpu,
-                &self.kernels,
-                &self.weights,
-                &mut scratch,
-            );
-            match fwd.forward_token(s, tok) {
-                Ok(l) => last = l,
-                Err(e) => {
+        if use_batch {
+            let ps = pb.as_mut().expect("pbatch");
+            let chunk = self.batch.min(ps.bt);
+            let mut pos = s.pos;
+            let mut i = 0usize;
+            let mut last_bt = 0usize;
+            while i < tokens.len() {
+                let end = (i + chunk).min(tokens.len());
+                if let Err(e) = prefill::forward_chunk(
+                    &self.weights.gpu,
+                    &self.kernels,
+                    &self.weights,
+                    s,
+                    ps,
+                    &tokens[i..end],
+                    pos,
+                ) {
                     res = Err(e);
                     break;
+                }
+                last_bt = end - i;
+                pos += end - i;
+                i = end;
+            }
+            if res.is_ok() {
+                match prefill::head_logits(
+                    &self.weights.gpu,
+                    &self.kernels,
+                    &self.weights,
+                    &mut scratch,
+                    pb.as_ref().expect("pbatch"),
+                    last_bt,
+                ) {
+                    Ok(l) => last = l,
+                    Err(e) => res = Err(e),
+                }
+            }
+        } else {
+            for &tok in tokens {
+                let mut fwd = forward::Forward::new(
+                    &self.weights.gpu,
+                    &self.kernels,
+                    &self.weights,
+                    &mut scratch,
+                );
+                match fwd.forward_token(s, tok) {
+                    Ok(l) => last = l,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
                 }
             }
         }
         s.scratch = Some(scratch);
+        if let Some(p) = pb {
+            s.pbatch = Some(p);
+        }
         res?;
         Ok(last)
     }
@@ -207,6 +274,22 @@ impl Backend for NvidiaBackend {
                 self.weights.rank_rebuilds(),
                 toks
             ),
+            {
+                let (pf_c, pf_t, pf_up_ms, pf_blobs, pf_waves) = self.weights.prefill_stats();
+                if pf_c > 0 {
+                    format!(
+                        "prefill: {} chunks / {} tokens | expert upload waits {:.1} ms total ({:.2} ms/chunk), {} resident blob loads, {} waves",
+                        pf_c,
+                        pf_t,
+                        pf_up_ms,
+                        pf_up_ms / pf_c as f64,
+                        pf_blobs,
+                        pf_waves
+                    )
+                } else {
+                    "prefill: none".to_string()
+                }
+            },
             format!(
                 "decode host: {:.2} ms/token total | issue {:.2} | wait {:.2} (service {:.2}) | qsa sync {:.2}",
                 ph_tok / toks as f64,

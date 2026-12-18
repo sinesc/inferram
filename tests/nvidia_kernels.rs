@@ -2385,3 +2385,1307 @@ fn graph_capture_replays_bit_exact() {
         n_out
     );
 }
+
+// ---- batched prefill kernels: batched vs per-token equivalence -----------------
+
+mod batched_prefill {
+    use super::*;
+
+    fn b_rand(n: usize, seed: u32) -> Vec<f32> {
+        let hash = |i: u32, seed: u32| -> u32 {
+            (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+        };
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    }
+
+    fn b_close(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        let mut maxd = 0.0f32;
+        let mut bit_eq = 0usize;
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                g.is_finite() && w.is_finite(),
+                "{what}[{i}]: non-finite {g} vs {w}"
+            );
+            let d = (g - w).abs();
+            if d > maxd {
+                maxd = d;
+            }
+            if g.to_bits() == w.to_bits() {
+                bit_eq += 1;
+            }
+            assert!(
+                d <= 1e-5 * w.abs().max(1.0),
+                "{what}[{i}]: {g} vs {w} (d={d})"
+            );
+        }
+        eprintln!(
+            "{what}: max abs diff {maxd:.3e}, bit-equal {bit_eq}/{}",
+            got.len()
+        );
+    }
+
+    fn h2d(gpu: &Gpu, v: &[f32]) -> DeviceBuffer<f32> {
+        DeviceBuffer::from_host(&gpu.stream, v).expect("h2d f32")
+    }
+
+    fn zeros(gpu: &Gpu, n: usize) -> DeviceBuffer<f32> {
+        DeviceBuffer::<f32>::zeroed(&gpu.stream, n).expect("alloc f32")
+    }
+
+    #[test]
+    fn batched_gemm_matches_per_token_gemv() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+        // q8 shapes covering seg = 1, 2, 4, 8 and a non-multiple-of-4 nb
+        for &(rows, nb) in &[
+            (64usize, 64usize),
+            (4, 256),
+            (256, 256),
+            (512, 64),
+            (33, 257),
+        ] {
+            let n_in = nb * 32;
+            let (w, _) = q8_inputs(rows, n_in);
+            let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("w");
+            for &bt in &[1usize, 3, 8, 9, 16] {
+                let mut x = Vec::with_capacity(bt * n_in);
+                for t in 0..bt {
+                    x.extend_from_slice(&b_rand(n_in, (rows * 131 + nb * 17 + t * 7) as u32));
+                }
+                let x_dev = h2d(&gpu, &x);
+                let mut out_dev = zeros(&gpu, bt * rows);
+                kernels
+                    .q8_gemm(
+                        &gpu,
+                        &w_dev,
+                        &x_dev,
+                        &mut out_dev,
+                        nb as u32,
+                        rows as u32,
+                        bt as u32,
+                    )
+                    .expect("q8_gemm");
+                let out = out_dev.to_host_vec(&gpu.stream).expect("d2h");
+                let mut want = Vec::with_capacity(bt * rows);
+                for t in 0..bt {
+                    let xt = h2d(&gpu, &x[t * n_in..(t + 1) * n_in]);
+                    let mut yt = zeros(&gpu, rows);
+                    kernels
+                        .q8_gemv(&gpu, &w_dev, &xt, &mut yt, nb as u32)
+                        .expect("q8_gemv");
+                    want.extend_from_slice(&yt.to_host_vec(&gpu.stream).expect("d2h"));
+                }
+                b_close(&out, &want, &format!("q8_gemm rows={rows} nb={nb} bt={bt}"));
+            }
+        }
+        // f32_gemm (router shape)
+        {
+            let (rows, n_in, bt) = (256usize, 2048usize, 5usize);
+            let w = b_rand(rows * n_in, 99);
+            let mut x = Vec::new();
+            for t in 0..bt {
+                x.extend_from_slice(&b_rand(n_in, 40 + t as u32));
+            }
+            let w_dev = h2d(&gpu, &w);
+            let x_dev = h2d(&gpu, &x);
+            let mut out_dev = zeros(&gpu, bt * rows);
+            kernels
+                .f32_gemm(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut out_dev,
+                    n_in as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("f32_gemm");
+            let out = out_dev.to_host_vec(&gpu.stream).expect("d2h");
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let xt = h2d(&gpu, &x[t * n_in..(t + 1) * n_in]);
+                let mut yt = zeros(&gpu, rows);
+                kernels
+                    .f32_gemv(&gpu, &w_dev, &xt, &mut yt, n_in as u32)
+                    .expect("f32_gemv");
+                want.extend_from_slice(&yt.to_host_vec(&gpu.stream).expect("d2h"));
+            }
+            b_close(&out, &want, "f32_gemm");
+        }
+        // bf16_gemm
+        {
+            let (rows, n_in, bt) = (128usize, 2048usize, 3usize);
+            let wf = b_rand(rows * n_in, 77);
+            let mut w = Vec::with_capacity(rows * n_in * 2);
+            for v in &wf {
+                let bits = (v.to_bits() >> 16) as u16;
+                w.extend_from_slice(&bits.to_le_bytes());
+            }
+            let mut x = Vec::new();
+            for t in 0..bt {
+                x.extend_from_slice(&b_rand(n_in, 60 + t as u32));
+            }
+            let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("w");
+            let x_dev = h2d(&gpu, &x);
+            let mut out_dev = zeros(&gpu, bt * rows);
+            kernels
+                .bf16_gemm(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut out_dev,
+                    n_in as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("bf16_gemm");
+            let out = out_dev.to_host_vec(&gpu.stream).expect("d2h");
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let xt = h2d(&gpu, &x[t * n_in..(t + 1) * n_in]);
+                let mut yt = zeros(&gpu, rows);
+                kernels
+                    .bf16_gemv(&gpu, &w_dev, &xt, &mut yt, n_in as u32)
+                    .expect("bf16_gemv");
+                want.extend_from_slice(&yt.to_host_vec(&gpu.stream).expect("d2h"));
+            }
+            b_close(&out, &want, "bf16_gemm");
+        }
+    }
+
+    /// Fill a blob with pseudo-random bytes, then plant finite f16 scales at
+    /// `d_off` of every super-block (and dmin at +2 when `with_dmin`).
+    fn b_blob(sb: usize, sbs: usize, d_off: usize, seed: u32, with_dmin: bool) -> Vec<u8> {
+        let total = sb * sbs;
+        let mut v: Vec<u8> = (0..total)
+            .map(|i| {
+                ((i as u32)
+                    .wrapping_mul(1103515245)
+                    .wrapping_add(seed.wrapping_mul(12345))
+                    >> 7) as u8
+            })
+            .collect();
+        for b in 0..sbs {
+            let o = b * sb + d_off;
+            v[o] = 0x00;
+            v[o + 1] = 0x24; // f16 2^-6
+            if with_dmin {
+                v[o + 2] = 0x00;
+                v[o + 3] = 0x24;
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn batched_moe_kernels_match_single_token() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+        const NEXP: usize = 256;
+        const K: usize = 8;
+        // (gate kind, down kind, gate sb bytes, gate blob bytes, down sb, down blob, d_off)
+        let combos = [
+            (
+                "iq4xs",
+                "q5k",
+                136usize,
+                512 * 8 * 136,
+                176usize,
+                2048 * 2 * 176,
+                0usize,
+            ),
+            ("q4k", "q5k", 144, 512 * 8 * 144, 176, 2048 * 2 * 176, 0),
+            ("q5k", "q6k", 176, 512 * 8 * 176, 210, 2048 * 2 * 210, 208),
+        ];
+        for (gk, dk, gsb, gbytes, dsb, dbytes, doff) in combos {
+            let (bt, seed) = (4usize, 11u32);
+            let sel: Vec<u32> = (0..bt * K)
+                .map(|i| ((i * 37 + seed as usize * 11) % NEXP) as u32)
+                .collect();
+            let mut uniq: Vec<u32> = sel.clone();
+            uniq.sort();
+            uniq.dedup();
+            let mut gate = Vec::with_capacity(uniq.len() * gbytes);
+            let mut up = Vec::with_capacity(uniq.len() * gbytes);
+            let mut down = Vec::with_capacity(uniq.len() * dbytes);
+            for (i, _) in uniq.iter().enumerate() {
+                gate.extend_from_slice(&b_blob(
+                    gsb,
+                    gbytes / gsb,
+                    0,
+                    seed + i as u32,
+                    gk != "iq4xs",
+                ));
+                up.extend_from_slice(&b_blob(
+                    gsb,
+                    gbytes / gsb,
+                    0,
+                    seed + 100 + i as u32,
+                    gk != "iq4xs",
+                ));
+                down.extend_from_slice(&b_blob(
+                    dsb,
+                    dbytes / dsb,
+                    doff,
+                    seed + 200 + i as u32,
+                    dk == "q5k",
+                ));
+            }
+            let gate_dev = DeviceBuffer::from_host(&gpu.stream, &gate).expect("gate");
+            let up_dev = DeviceBuffer::from_host(&gpu.stream, &up).expect("up");
+            let down_dev = DeviceBuffer::from_host(&gpu.stream, &down).expect("down");
+            let mut table = vec![0u64; NEXP * 3];
+            for (i, &e) in uniq.iter().enumerate() {
+                table[e as usize * 3] = gate_dev.cu_deviceptr() + (i * gbytes) as u64;
+                table[e as usize * 3 + 1] = up_dev.cu_deviceptr() + (i * gbytes) as u64;
+                table[e as usize * 3 + 2] = down_dev.cu_deviceptr() + (i * dbytes) as u64;
+            }
+            let table_dev = DeviceBuffer::from_host(&gpu.stream, &table).expect("table");
+            let x = b_rand(bt * 2048, seed + 7);
+            let x_dev = h2d(&gpu, &x);
+            let sel_dev = DeviceBuffer::from_host(&gpu.stream, &sel).expect("sel");
+            let mut sorted: Vec<u32> = (0..(bt * K) as u32).collect();
+            sorted.sort_by_key(|&e| sel[e as usize]);
+            let mut shuffled = sorted.clone();
+            shuffled.reverse();
+
+            for (label, entries) in [("sorted", &sorted), ("shuffled", &shuffled)] {
+                let entries_dev = DeviceBuffer::from_host(&gpu.stream, entries).expect("entries");
+                let mut act_d = zeros(&gpu, bt * K * 512);
+                match gk {
+                    "iq4xs" => kernels
+                        .moe_gateup_silu_iq4xs_batch(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &x_dev,
+                            &mut act_d,
+                            &entries_dev,
+                            (bt * K) as u32,
+                            bt as u32,
+                        )
+                        .unwrap(),
+                    "q4k" => kernels
+                        .moe_gateup_silu_q4k_batch(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &x_dev,
+                            &mut act_d,
+                            &entries_dev,
+                            (bt * K) as u32,
+                            bt as u32,
+                        )
+                        .unwrap(),
+                    _ => kernels
+                        .moe_gateup_silu_q5k_batch(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &x_dev,
+                            &mut act_d,
+                            &entries_dev,
+                            (bt * K) as u32,
+                            bt as u32,
+                        )
+                        .unwrap(),
+                }
+                let act = act_d.to_host_vec(&gpu.stream).unwrap();
+                let mut contribs_d = zeros(&gpu, bt * K * 2048);
+                match dk {
+                    "q5k" => kernels
+                        .moe_down_q5k_batch(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &act_d,
+                            &mut contribs_d,
+                            &entries_dev,
+                            (bt * K) as u32,
+                            bt as u32,
+                        )
+                        .unwrap(),
+                    _ => kernels
+                        .moe_down_q6k_batch(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &act_d,
+                            &mut contribs_d,
+                            &entries_dev,
+                            (bt * K) as u32,
+                            bt as u32,
+                        )
+                        .unwrap(),
+                }
+                let contribs = contribs_d.to_host_vec(&gpu.stream).unwrap();
+                for t in 0..bt {
+                    let sel_t = DeviceBuffer::from_host(&gpu.stream, &sel[t * K..(t + 1) * K])
+                        .expect("sel_t");
+                    let x_t = h2d(&gpu, &x[t * 2048..(t + 1) * 2048]);
+                    let mut act_t = zeros(&gpu, K * 512);
+                    match gk {
+                        "iq4xs" => kernels
+                            .moe_gateup_silu_iq4xs(
+                                &gpu,
+                                &table_dev,
+                                &sel_t,
+                                0,
+                                NEXP as u32,
+                                &x_t,
+                                &mut act_t,
+                            )
+                            .unwrap(),
+                        "q4k" => kernels
+                            .moe_gateup_silu_q4k(
+                                &gpu,
+                                &table_dev,
+                                &sel_t,
+                                0,
+                                NEXP as u32,
+                                &x_t,
+                                &mut act_t,
+                            )
+                            .unwrap(),
+                        _ => kernels
+                            .moe_gateup_silu_q5k(
+                                &gpu,
+                                &table_dev,
+                                &sel_t,
+                                0,
+                                NEXP as u32,
+                                &x_t,
+                                &mut act_t,
+                            )
+                            .unwrap(),
+                    }
+                    let act_t_host = act_t.to_host_vec(&gpu.stream).unwrap();
+                    for slot in 0..K {
+                        let entry = t * K + slot;
+                        b_close(
+                            &act[entry * 512..(entry + 1) * 512],
+                            &act_t_host[slot * 512..(slot + 1) * 512],
+                            &format!("gateup {gk} {label} t={t} slot={slot}"),
+                        );
+                    }
+                    let mut contribs_t = zeros(&gpu, K * 2048);
+                    match dk {
+                        "q5k" => kernels
+                            .moe_down_q5k(
+                                &gpu,
+                                &table_dev,
+                                &sel_t,
+                                0,
+                                NEXP as u32,
+                                &act_t,
+                                &mut contribs_t,
+                            )
+                            .unwrap(),
+                        _ => kernels
+                            .moe_down_q6k(
+                                &gpu,
+                                &table_dev,
+                                &sel_t,
+                                0,
+                                NEXP as u32,
+                                &act_t,
+                                &mut contribs_t,
+                            )
+                            .unwrap(),
+                    }
+                    let contribs_t_host = contribs_t.to_host_vec(&gpu.stream).unwrap();
+                    for slot in 0..K {
+                        let entry = t * K + slot;
+                        b_close(
+                            &contribs[entry * 2048..(entry + 1) * 2048],
+                            &contribs_t_host[slot * 2048..(slot + 1) * 2048],
+                            &format!("down {dk} {label} t={t} slot={slot}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_gdn_kernels_match_per_token() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+        let (bt, vh, kh, st) = (5usize, 32usize, 16usize, 128usize);
+        let eps = 1e-5f32;
+
+        // beta / g
+        {
+            let br = b_rand(bt * vh, 1);
+            let ar = b_rand(bt * vh, 2);
+            let db = b_rand(vh, 3);
+            let sa = b_rand(vh, 4);
+            let (br_d, ar_d, db_d, sa_d) = (
+                h2d(&gpu, &br),
+                h2d(&gpu, &ar),
+                h2d(&gpu, &db),
+                h2d(&gpu, &sa),
+            );
+            let mut beta_d = zeros(&gpu, bt * vh);
+            let mut g_d = zeros(&gpu, bt * vh);
+            kernels
+                .gdn_beta_g_batch(
+                    &gpu,
+                    &br_d,
+                    &ar_d,
+                    &db_d,
+                    &sa_d,
+                    &mut beta_d,
+                    &mut g_d,
+                    vh as u32,
+                    bt as u32,
+                )
+                .unwrap();
+            let beta = beta_d.to_host_vec(&gpu.stream).unwrap();
+            let g = g_d.to_host_vec(&gpu.stream).unwrap();
+            let mut beta_w = Vec::new();
+            let mut g_w = Vec::new();
+            for t in 0..bt {
+                let brt = h2d(&gpu, &br[t * vh..(t + 1) * vh]);
+                let art = h2d(&gpu, &ar[t * vh..(t + 1) * vh]);
+                let mut bt_d = zeros(&gpu, vh);
+                let mut gt_d = zeros(&gpu, vh);
+                kernels
+                    .gdn_beta_g(
+                        &gpu, &brt, &art, &db_d, &sa_d, &mut bt_d, &mut gt_d, vh as u32,
+                    )
+                    .unwrap();
+                beta_w.extend_from_slice(&bt_d.to_host_vec(&gpu.stream).unwrap());
+                g_w.extend_from_slice(&gt_d.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&beta, &beta_w, "gdn_beta_g_batch beta");
+            b_close(&g, &g_w, "gdn_beta_g_batch g");
+        }
+        // conv
+        {
+            let (ch, kern) = (8192usize, 4usize);
+            let qkv = b_rand(bt * ch, 5);
+            let w = b_rand(kern * ch, 6);
+            let hist0 = b_rand((kern - 1) * ch, 7);
+            let qkv_d = h2d(&gpu, &qkv);
+            let w_d = h2d(&gpu, &w);
+            let mut co_d = zeros(&gpu, bt * ch);
+            let hist_d = h2d(&gpu, &hist0);
+            let mut hist_d = hist_d;
+            kernels
+                .gdn_conv_batch(
+                    &gpu,
+                    &mut co_d,
+                    &mut hist_d,
+                    &qkv_d,
+                    &w_d,
+                    ch as u32,
+                    kern as u32,
+                    bt as u32,
+                )
+                .unwrap();
+            let co = co_d.to_host_vec(&gpu.stream).unwrap();
+            let hist = hist_d.to_host_vec(&gpu.stream).unwrap();
+            let mut h = hist0.clone();
+            let mut co_w = vec![0.0f32; bt * ch];
+            for t in 0..bt {
+                let qt = h2d(&gpu, &qkv[t * ch..(t + 1) * ch]);
+                let mut ht_d = h2d(&gpu, &h);
+                let mut cot = zeros(&gpu, ch);
+                kernels
+                    .gdn_conv(&gpu, &mut cot, &mut ht_d, &qt, &w_d, ch as u32, kern as u32)
+                    .unwrap();
+                co_w[t * ch..(t + 1) * ch].copy_from_slice(&cot.to_host_vec(&gpu.stream).unwrap());
+                h = ht_d.to_host_vec(&gpu.stream).unwrap();
+            }
+            b_close(&co, &co_w, "gdn_conv_batch cov");
+            b_close(&hist, &h, "gdn_conv_batch hist");
+        }
+        // l2 norms
+        {
+            let ch_stride = 8192usize;
+            let q_elems = kh * st;
+            let g_conv = b_rand(bt * ch_stride, 8);
+            let g_d = h2d(&gpu, &g_conv);
+            let mut qn_d = zeros(&gpu, bt * q_elems);
+            let mut kn_d = zeros(&gpu, bt * q_elems);
+            kernels
+                .gdn_l2_norm_qk_batch(
+                    &gpu,
+                    &g_d,
+                    &mut qn_d,
+                    &mut kn_d,
+                    ch_stride as u32,
+                    q_elems as u32,
+                    kh as u32,
+                    st as u32,
+                    eps,
+                    bt as u32,
+                )
+                .unwrap();
+            let qn = qn_d.to_host_vec(&gpu.stream).unwrap();
+            let kn = kn_d.to_host_vec(&gpu.stream).unwrap();
+            let mut qn_w = Vec::new();
+            let mut kn_w = Vec::new();
+            for t in 0..bt {
+                let mut qt = zeros(&gpu, q_elems);
+                let mut kt = zeros(&gpu, q_elems);
+                kernels
+                    .gdn_l2_norm_ptr(
+                        &gpu,
+                        g_d.cu_deviceptr() + (t * ch_stride * 4) as u64,
+                        q_elems,
+                        &mut qt,
+                        st as u32,
+                        eps,
+                    )
+                    .unwrap();
+                kernels
+                    .gdn_l2_norm_ptr(
+                        &gpu,
+                        g_d.cu_deviceptr() + ((t * ch_stride + q_elems) * 4) as u64,
+                        q_elems,
+                        &mut kt,
+                        st as u32,
+                        eps,
+                    )
+                    .unwrap();
+                qn_w.extend_from_slice(&qt.to_host_vec(&gpu.stream).unwrap());
+                kn_w.extend_from_slice(&kt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&qn, &qn_w, "gdn_l2_norm_qk_batch qn");
+            b_close(&kn, &kn_w, "gdn_l2_norm_qk_batch kn");
+        }
+        // recurrence
+        {
+            let state0 = b_rand(vh * st * st, 9);
+            let ch_stride = 8192usize;
+            let v_off = 2 * kh * st;
+            let qn = b_rand(bt * kh * st, 10);
+            let kn = b_rand(bt * kh * st, 11);
+            let g_conv = b_rand(bt * ch_stride, 12);
+            let beta = b_rand(bt * vh, 13);
+            let g = b_rand(bt * vh, 14);
+            let state_d = h2d(&gpu, &state0);
+            let mut state_d = state_d;
+            let qn_d = h2d(&gpu, &qn);
+            let kn_d = h2d(&gpu, &kn);
+            let gc_d = h2d(&gpu, &g_conv);
+            let beta_d = h2d(&gpu, &beta);
+            let g_d = h2d(&gpu, &g);
+            let mut out_d = zeros(&gpu, bt * vh * st);
+            kernels
+                .gdn_recurrence_batch(
+                    &gpu,
+                    &mut state_d,
+                    &qn_d,
+                    &kn_d,
+                    &gc_d,
+                    v_off as u32,
+                    ch_stride as u32,
+                    &beta_d,
+                    &g_d,
+                    &mut out_d,
+                    st as u32,
+                    kh as u32,
+                    vh as u32,
+                    bt as u32,
+                )
+                .unwrap();
+            let out = out_d.to_host_vec(&gpu.stream).unwrap();
+            let state = state_d.to_host_vec(&gpu.stream).unwrap();
+            let mut st_cur = state0.clone();
+            let mut out_w = vec![0.0f32; bt * vh * st];
+            for t in 0..bt {
+                let qt = h2d(&gpu, &qn[t * kh * st..(t + 1) * kh * st]);
+                let kt = h2d(&gpu, &kn[t * kh * st..(t + 1) * kh * st]);
+                let vt = h2d(
+                    &gpu,
+                    &g_conv[t * ch_stride + v_off..t * ch_stride + v_off + vh * st],
+                );
+                let bt_d = h2d(&gpu, &beta[t * vh..(t + 1) * vh]);
+                let gt_d = h2d(&gpu, &g[t * vh..(t + 1) * vh]);
+                let mut state_t = h2d(&gpu, &st_cur);
+                let mut ot = zeros(&gpu, vh * st);
+                kernels
+                    .gdn_recurrence(
+                        &gpu,
+                        &mut state_t,
+                        &qt,
+                        &kt,
+                        &vt,
+                        &bt_d,
+                        &gt_d,
+                        &mut ot,
+                        st as u32,
+                        kh as u32,
+                        vh as u32,
+                    )
+                    .unwrap();
+                st_cur = state_t.to_host_vec(&gpu.stream).unwrap();
+                out_w[t * vh * st..(t + 1) * vh * st]
+                    .copy_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&out, &out_w, "gdn_recurrence_batch out");
+            b_close(&state, &st_cur, "gdn_recurrence_batch state");
+        }
+    }
+
+    fn finite_f16(seed: u32) -> u16 {
+        let m = (seed % 1024) as u16;
+        let e = 13 + ((seed / 1024) % 3) as u16;
+        (e << 10) | m
+    }
+
+    #[test]
+    fn batched_attention_kernels_match_per_token() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+        let (bt, n_head, n_kv) = (3usize, 16usize, 2usize);
+        let hd = 256usize;
+        let eps = 1e-5f32;
+        let theta = 0.5f32;
+        let n_rot = 64u32;
+        let pos0 = 5usize;
+
+        // qk_prep_batch
+        {
+            let nh_q = n_head * 2 * hd;
+            let nh_k = n_kv * hd;
+            let qg = b_rand(bt * nh_q, 21);
+            let kk = b_rand(bt * nh_k, 22);
+            let q_norm = b_rand(hd, 23);
+            let k_norm = b_rand(hd, 24);
+            let mut qg_d = h2d(&gpu, &qg);
+            let kk_d = h2d(&gpu, &kk);
+            let mut kn_d = zeros(&gpu, bt * nh_k);
+            let qn_d = h2d(&gpu, &q_norm);
+            let knorm_d = h2d(&gpu, &k_norm);
+            kernels
+                .qk_prep_batch(
+                    &gpu,
+                    &mut qg_d,
+                    &kk_d,
+                    &mut kn_d,
+                    &qn_d,
+                    &knorm_d,
+                    pos0 as u32,
+                    theta,
+                    eps,
+                    n_rot,
+                    n_head as u32,
+                    n_kv as u32,
+                    bt as u32,
+                )
+                .unwrap();
+            let qg_out = qg_d.to_host_vec(&gpu.stream).unwrap();
+            let kn_out = kn_d.to_host_vec(&gpu.stream).unwrap();
+            let mut qg_w = Vec::new();
+            let mut kn_w = Vec::new();
+            for t in 0..bt {
+                let mut qgt = h2d(&gpu, &qg[t * nh_q..(t + 1) * nh_q]);
+                let kkt = h2d(&gpu, &kk[t * nh_k..(t + 1) * nh_k]);
+                let mut knt = zeros(&gpu, nh_k);
+                kernels
+                    .qk_prep(
+                        &gpu,
+                        &mut qgt,
+                        &kkt,
+                        &mut knt,
+                        &qn_d,
+                        &knorm_d,
+                        (pos0 + t) as u32,
+                        theta,
+                        eps,
+                        n_rot,
+                        n_head as u32,
+                        n_kv as u32,
+                    )
+                    .unwrap();
+                qg_w.extend_from_slice(&qgt.to_host_vec(&gpu.stream).unwrap());
+                kn_w.extend_from_slice(&knt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&qg_out, &qg_w, "qk_prep_batch qg");
+            b_close(&kn_out, &kn_w, "qk_prep_batch kn");
+        }
+
+        // kv_append_batch
+        {
+            let per = n_kv * hd;
+            let kn = b_rand(bt * per, 25);
+            let vv = b_rand(bt * per, 26);
+            let rows = (pos0 + bt) * per;
+            let mut kk_d = DeviceBuffer::<u16>::zeroed(&gpu.stream, rows).unwrap();
+            let mut kv_d = DeviceBuffer::<u16>::zeroed(&gpu.stream, rows).unwrap();
+            let kn_d = h2d(&gpu, &kn);
+            let vv_d = h2d(&gpu, &vv);
+            kernels
+                .kv_append_batch(
+                    &gpu,
+                    &kn_d,
+                    &vv_d,
+                    &mut kk_d,
+                    &mut kv_d,
+                    pos0 as u32,
+                    n_kv as u32,
+                    hd as u32,
+                    bt as u32,
+                )
+                .unwrap();
+            let got_k = kk_d.to_host_vec(&gpu.stream).unwrap();
+            let got_v = kv_d.to_host_vec(&gpu.stream).unwrap();
+            let mut kk_w = vec![0u16; rows];
+            let mut kv_w = vec![0u16; rows];
+            for t in 0..bt {
+                let mut kd = DeviceBuffer::from_host(&gpu.stream, &kk_w).unwrap();
+                let mut vd = DeviceBuffer::from_host(&gpu.stream, &kv_w).unwrap();
+                let knt = h2d(&gpu, &kn[t * per..(t + 1) * per]);
+                let vvt = h2d(&gpu, &vv[t * per..(t + 1) * per]);
+                kernels
+                    .kv_append(
+                        &gpu,
+                        &knt,
+                        &vvt,
+                        &mut kd,
+                        &mut vd,
+                        (pos0 + t) as u32,
+                        n_kv as u32,
+                        hd as u32,
+                    )
+                    .unwrap();
+                kk_w = kd.to_host_vec(&gpu.stream).unwrap();
+                kv_w = vd.to_host_vec(&gpu.stream).unwrap();
+            }
+            assert_eq!(got_k, kk_w, "kv_append_batch k");
+            assert_eq!(got_v, kv_w, "kv_append_batch v");
+        }
+
+        // rope_batch (indexer-query shape)
+        {
+            let (hdim, hpt) = (128usize, 4usize);
+            let x = b_rand(bt * hpt * hdim, 27);
+            let mut x_d = h2d(&gpu, &x);
+            kernels
+                .rope_batch(
+                    &gpu,
+                    &mut x_d,
+                    hdim as u32,
+                    n_rot,
+                    pos0 as u32,
+                    hpt as u32,
+                    theta,
+                    bt as u32,
+                )
+                .unwrap();
+            let got = x_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let mut xt = h2d(&gpu, &x[t * hpt * hdim..(t + 1) * hpt * hdim]);
+                kernels
+                    .rope(&gpu, &mut xt, hdim as u32, n_rot, (pos0 + t) as u32, theta)
+                    .unwrap();
+                want.extend_from_slice(&xt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "rope_batch");
+        }
+
+        // attend_batch: dense and cells paths
+        {
+            let gqa = (n_head / n_kv) as u32;
+            let rows = (pos0 + bt) * n_kv * hd;
+            let kv_k: Vec<u16> = (0..rows).map(|i| finite_f16(i as u32 * 7 + 3)).collect();
+            let kv_v: Vec<u16> = (0..rows).map(|i| finite_f16(i as u32 * 13 + 5)).collect();
+            let kvk_d = DeviceBuffer::from_host(&gpu.stream, &kv_k).unwrap();
+            let kvv_d = DeviceBuffer::from_host(&gpu.stream, &kv_v).unwrap();
+            let qg = b_rand(bt * n_head * 2 * hd, 28);
+            let qg_d = h2d(&gpu, &qg);
+            let empty = DeviceBuffer::<u32>::zeroed(&gpu.stream, 0).unwrap();
+            let mut out_d = zeros(&gpu, bt * n_head * hd);
+            kernels
+                .attend_batch(
+                    &gpu,
+                    &qg_d,
+                    &kvk_d,
+                    &kvv_d,
+                    &empty,
+                    &empty,
+                    &mut out_d,
+                    pos0 as u32,
+                    0,
+                    n_head as u32,
+                    n_kv as u32,
+                    gqa,
+                    bt as u32,
+                )
+                .unwrap();
+            let got = out_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let qgt = h2d(&gpu, &qg[t * n_head * 2 * hd..(t + 1) * n_head * 2 * hd]);
+                let mut ot = zeros(&gpu, n_head * hd);
+                kernels
+                    .attend_dense(
+                        &gpu,
+                        &qgt,
+                        &kvk_d,
+                        &kvv_d,
+                        &empty,
+                        &mut ot,
+                        (pos0 + t + 1) as u32,
+                        n_head as u32,
+                        n_kv as u32,
+                        gqa,
+                    )
+                    .unwrap();
+                want.extend_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "attend_batch dense");
+
+            // cells path: per-token selected cells, varying counts
+            let width = 4usize;
+            let mut cells = vec![0u32; bt * width];
+            let mut counts = vec![0u32; bt];
+            for t in 0..bt {
+                let n = pos0 + t + 1;
+                let c = (t + 2).min(width).min(n);
+                counts[t] = c as u32;
+                for j in 0..c {
+                    cells[t * width + j] = (j * 3 % n) as u32;
+                }
+                for j in 0..c {
+                    cells[t * width + j] = ((j * n / c) as u32).min((n - 1) as u32);
+                }
+            }
+            let cells_d = DeviceBuffer::from_host(&gpu.stream, &cells).unwrap();
+            let counts_d = DeviceBuffer::from_host(&gpu.stream, &counts).unwrap();
+            let mut out2_d = zeros(&gpu, bt * n_head * hd);
+            kernels
+                .attend_batch(
+                    &gpu,
+                    &qg_d,
+                    &kvk_d,
+                    &kvv_d,
+                    &cells_d,
+                    &counts_d,
+                    &mut out2_d,
+                    pos0 as u32,
+                    width as u32,
+                    n_head as u32,
+                    n_kv as u32,
+                    gqa,
+                    bt as u32,
+                )
+                .unwrap();
+            let got2 = out2_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want2 = Vec::new();
+            for t in 0..bt {
+                let qgt = h2d(&gpu, &qg[t * n_head * 2 * hd..(t + 1) * n_head * 2 * hd]);
+                let ct = counts[t] as usize;
+                let cells_t =
+                    DeviceBuffer::from_host(&gpu.stream, &cells[t * width..t * width + ct])
+                        .unwrap();
+                let mut ot = zeros(&gpu, n_head * hd);
+                kernels
+                    .attend_dense(
+                        &gpu,
+                        &qgt,
+                        &kvk_d,
+                        &kvv_d,
+                        &cells_t,
+                        &mut ot,
+                        ct as u32,
+                        n_head as u32,
+                        n_kv as u32,
+                        gqa,
+                    )
+                    .unwrap();
+                want2.extend_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got2, &want2, "attend_batch cells");
+        }
+    }
+
+    #[test]
+    fn batched_row_kernels_match_per_token() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+        let bt = 3usize;
+
+        // hc_bcast_batch
+        {
+            let (n, hc) = (2048usize, 4usize);
+            let x = b_rand(bt * n, 31);
+            let x_d = h2d(&gpu, &x);
+            let mut res_d = zeros(&gpu, bt * hc * n);
+            kernels
+                .hc_bcast_batch(&gpu, &x_d, &mut res_d, n as u32, hc as u32, bt as u32)
+                .unwrap();
+            let got = res_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let xt = h2d(&gpu, &x[t * n..(t + 1) * n]);
+                let mut rt = zeros(&gpu, hc * n);
+                kernels
+                    .hc_bcast(&gpu, &xt, &mut rt, n as u32, hc as u32)
+                    .unwrap();
+                want.extend_from_slice(&rt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "hc_bcast_batch");
+        }
+        // hc_grouped_norm_batch, hc_mix_mean_batch, hc_combine_batch
+        {
+            let (n, hc) = (2048usize, 4usize);
+            let eps = 1e-5f32;
+            let res = b_rand(bt * hc * n, 32);
+            let gamma = b_rand(hc * n, 33);
+            let res_d = h2d(&gpu, &res);
+            let gamma_d = h2d(&gpu, &gamma);
+            let mut xn_d = zeros(&gpu, bt * hc * n);
+            kernels
+                .hc_grouped_norm_batch(
+                    &gpu, &res_d, &gamma_d, &mut xn_d, n as u32, hc as u32, eps, bt as u32,
+                )
+                .unwrap();
+            let got = xn_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let rt = h2d(&gpu, &res[t * hc * n..(t + 1) * hc * n]);
+                let mut xt = zeros(&gpu, hc * n);
+                kernels
+                    .hc_grouped_norm(&gpu, &rt, &gamma_d, &mut xt, n as u32, hc as u32, eps)
+                    .unwrap();
+                want.extend_from_slice(&xt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "hc_grouped_norm_batch");
+
+            let gate = b_rand(bt * hc * n, 34);
+            let gate_d = h2d(&gpu, &gate);
+            let mut mixed_d = zeros(&gpu, bt * n);
+            let inv = 1.0 / hc as f32;
+            kernels
+                .hc_mix_mean_batch(
+                    &gpu,
+                    &xn_d,
+                    &gate_d,
+                    &mut mixed_d,
+                    n as u32,
+                    hc as u32,
+                    inv,
+                    bt as u32,
+                )
+                .unwrap();
+            let got = mixed_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let xnt = h2d(
+                    &gpu,
+                    &xn_d.to_host_vec(&gpu.stream).unwrap()[t * hc * n..(t + 1) * hc * n],
+                );
+                let gt = h2d(&gpu, &gate[t * hc * n..(t + 1) * hc * n]);
+                let mut mt = zeros(&gpu, n);
+                kernels
+                    .hc_mix_mean(&gpu, &xnt, &gt, &mut mt, n as u32, hc as u32, inv)
+                    .unwrap();
+                want.extend_from_slice(&mt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "hc_mix_mean_batch");
+
+            let block_out = b_rand(bt * n, 35);
+            let inject = b_rand(bt * hc, 36);
+            let bo_d = h2d(&gpu, &block_out);
+            let inj_d = h2d(&gpu, &inject);
+            let mut res2_d = h2d(&gpu, &res);
+            kernels
+                .hc_combine_batch(
+                    &gpu,
+                    &mut res2_d,
+                    &bo_d,
+                    &inj_d,
+                    n as u32,
+                    hc as u32,
+                    inv,
+                    bt as u32,
+                )
+                .unwrap();
+            let got = res2_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let mut rt = h2d(&gpu, &res[t * hc * n..(t + 1) * hc * n]);
+                let bot = h2d(&gpu, &block_out[t * n..(t + 1) * n]);
+                let injt = h2d(&gpu, &inject[t * hc..(t + 1) * hc]);
+                kernels
+                    .hc_combine(&gpu, &mut rt, &bot, &injt, n as u32, hc as u32, inv)
+                    .unwrap();
+                want.extend_from_slice(&rt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "hc_combine_batch");
+        }
+        // weighted_add_batch, shared_add_batch
+        {
+            let (n, k) = (2048usize, 8usize);
+            let contribs = b_rand(bt * k * n, 37);
+            let weights = b_rand(bt * k, 38);
+            let c_d = h2d(&gpu, &contribs);
+            let w_d = h2d(&gpu, &weights);
+            let mut out_d = zeros(&gpu, bt * n);
+            kernels
+                .weighted_add_batch(&gpu, &mut out_d, &c_d, &w_d, k as u32, n as u32, bt as u32)
+                .unwrap();
+            let got = out_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let ct = h2d(&gpu, &contribs[t * k * n..(t + 1) * k * n]);
+                let wt = h2d(&gpu, &weights[t * k..(t + 1) * k]);
+                let mut ot = zeros(&gpu, n);
+                kernels
+                    .weighted_add(&gpu, &mut ot, &ct, &wt, k as u32, n as u32)
+                    .unwrap();
+                want.extend_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "weighted_add_batch");
+
+            let sh = b_rand(bt * n, 39);
+            let shgate = b_rand(bt, 40);
+            let sh_d = h2d(&gpu, &sh);
+            let sg_d = h2d(&gpu, &shgate);
+            let mut out2_d = zeros(&gpu, bt * n);
+            kernels
+                .shared_add_batch(&gpu, &mut out2_d, &sh_d, &sg_d, n as u32, bt as u32)
+                .unwrap();
+            let got = out2_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let mut ot = zeros(&gpu, n);
+                let sht = h2d(&gpu, &sh[t * n..(t + 1) * n]);
+                let sgt = h2d(&gpu, &shgate[t..t + 1]);
+                kernels.shared_add(&gpu, &mut ot, &sht, &sgt).unwrap();
+                want.extend_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "shared_add_batch");
+        }
+        // softmax_rows, rms_norm_rows, sigmoid_mul_rows, silu_mul_rows, silu_scaled_rows
+        {
+            let logits = b_rand(bt * 256, 41);
+            let mut l_d = h2d(&gpu, &logits);
+            kernels
+                .softmax_rows(&gpu, &mut l_d, 256, bt as u32)
+                .unwrap();
+            let got = l_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let mut lt = h2d(&gpu, &logits[t * 256..(t + 1) * 256]);
+                kernels.softmax_1d(&gpu, &mut lt, 256).unwrap();
+                want.extend_from_slice(&lt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "softmax_rows");
+
+            let (n, nrows) = (128usize, bt * 32usize);
+            let x = b_rand(nrows * n, 42);
+            let gm = b_rand(n, 43);
+            let x_d = h2d(&gpu, &x);
+            let gm_d = h2d(&gpu, &gm);
+            let mut o_d = zeros(&gpu, nrows * n);
+            kernels
+                .rms_norm_rows(&gpu, &x_d, &gm_d, &mut o_d, n as u32, 1e-5, nrows as u32)
+                .unwrap();
+            let got = o_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for r in 0..nrows {
+                let xt = h2d(&gpu, &x[r * n..(r + 1) * n]);
+                let mut ot = zeros(&gpu, n);
+                kernels
+                    .rms_norm(&gpu, &xt, &gm_d, &mut ot, n as u32, 1e-5)
+                    .unwrap();
+                want.extend_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "rms_norm_rows");
+
+            let n2 = 4096usize;
+            let x = b_rand(bt * n2, 44);
+            let z = b_rand(bt * n2, 45);
+            let mut x_d = h2d(&gpu, &x);
+            let z_d = h2d(&gpu, &z);
+            kernels
+                .sigmoid_mul_rows(&gpu, &mut x_d, &z_d, n2 as u32, bt as u32)
+                .unwrap();
+            let got = x_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let mut xt = h2d(&gpu, &x[t * n2..(t + 1) * n2]);
+                let zt = h2d(&gpu, &z[t * n2..(t + 1) * n2]);
+                kernels.sigmoid_mul(&gpu, &mut xt, &zt).unwrap();
+                want.extend_from_slice(&xt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "sigmoid_mul_rows");
+
+            let x = b_rand(bt * 512, 46);
+            let y = b_rand(bt * 512, 47);
+            let mut x_d = h2d(&gpu, &x);
+            let y_d = h2d(&gpu, &y);
+            kernels
+                .silu_mul_rows(&gpu, &mut x_d, &y_d, 512, bt as u32)
+                .unwrap();
+            let got = x_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let mut xt = h2d(&gpu, &x[t * 512..(t + 1) * 512]);
+                let yt = h2d(&gpu, &y[t * 512..(t + 1) * 512]);
+                kernels.silu_mul(&gpu, &mut xt, &yt).unwrap();
+                want.extend_from_slice(&xt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "silu_mul_rows");
+
+            let x = b_rand(bt * 256, 48);
+            let mut x_d = h2d(&gpu, &x);
+            kernels
+                .silu_scaled_rows(&gpu, &mut x_d, 0.25, 256, bt as u32)
+                .unwrap();
+            let got = x_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let mut xt = h2d(&gpu, &x[t * 256..(t + 1) * 256]);
+                kernels.silu_scaled(&gpu, &mut xt, 0.25).unwrap();
+                want.extend_from_slice(&xt.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "silu_scaled_rows");
+        }
+        // vec_dot_batch
+        {
+            let (n, n2) = (2048usize, 2048usize);
+            let a = b_rand(bt * n, 49);
+            let b = b_rand(n2, 50);
+            let a_d = h2d(&gpu, &a);
+            let b_d = h2d(&gpu, &b);
+            let mut o_d = zeros(&gpu, bt);
+            kernels
+                .vec_dot_batch(&gpu, &a_d, &b_d, &mut o_d, n as u32, bt as u32)
+                .unwrap();
+            let got = o_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for t in 0..bt {
+                let at = h2d(&gpu, &a[t * n..(t + 1) * n]);
+                let mut ot = zeros(&gpu, 1);
+                kernels.vec_dot(&gpu, &at, &b_d, &mut ot, n as u32).unwrap();
+                want.push(ot.to_host_vec(&gpu.stream).unwrap()[0]);
+            }
+            b_close(&got, &want, "vec_dot_batch");
+        }
+        // q5k_embed_batch
+        {
+            let nb = 8usize;
+            let tokens = [3u32, 0, 1];
+            let table_rows = 4usize;
+            let mut w = Vec::new();
+            for r in 0..table_rows {
+                w.extend_from_slice(&b_blob(176, nb, 0, 300 + r as u32, true));
+            }
+            let w_d = DeviceBuffer::from_host(&gpu.stream, &w).unwrap();
+            let rows_d = DeviceBuffer::from_host(&gpu.stream, &tokens).unwrap();
+            let mut out_d = zeros(&gpu, bt * nb * 256);
+            kernels
+                .q5k_embed_batch(&gpu, &w_d, &mut out_d, &rows_d, nb as u32, bt as u32)
+                .unwrap();
+            let got = out_d.to_host_vec(&gpu.stream).unwrap();
+            let mut want = Vec::new();
+            for &tok in &tokens {
+                let mut ot = zeros(&gpu, nb * 256);
+                kernels
+                    .q5k_dequant_row(&gpu, &w_d, &mut ot, tok * nb as u32, nb as u32)
+                    .unwrap();
+                want.extend_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
+            }
+            b_close(&got, &want, "q5k_embed_batch");
+        }
+        // moe_router_topk_batch
+        {
+            use inferram::backend::nvidia::device::MappedHost;
+            const NEXP: usize = 256;
+            const K: usize = 8;
+            let logits = b_rand(bt * NEXP, 51);
+            let mut l_d = h2d(&gpu, &logits);
+            kernels
+                .softmax_rows(&gpu, &mut l_d, NEXP as u32, bt as u32)
+                .unwrap();
+            let mut sel_d = DeviceBuffer::<u32>::zeroed(&gpu.stream, bt * K).unwrap();
+            let mut w_d = zeros(&gpu, bt * K);
+            kernels
+                .moe_router_topk_batch(
+                    &gpu,
+                    &l_d,
+                    &mut sel_d,
+                    &mut w_d,
+                    NEXP as u32,
+                    K as u32,
+                    bt as u32,
+                )
+                .unwrap();
+            let sel = sel_d.to_host_vec(&gpu.stream).unwrap();
+            let weights = w_d.to_host_vec(&gpu.stream).unwrap();
+            let doorbell = DeviceBuffer::<u32>::zeroed(&gpu.stream, NEXP).unwrap();
+            let shared = MappedHost::zeroed(&gpu.ctx, 32).unwrap();
+            let mut sel_w = Vec::new();
+            let mut weights_w = Vec::new();
+            for t in 0..bt {
+                let mut lt = h2d(&gpu, &logits[t * NEXP..(t + 1) * NEXP]);
+                kernels.softmax_1d(&gpu, &mut lt, NEXP as u32).unwrap();
+                let mut st_d = DeviceBuffer::<u32>::zeroed(&gpu.stream, K).unwrap();
+                let mut wt_d = zeros(&gpu, K);
+                let mut mask = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).unwrap();
+                kernels
+                    .moe_router_topk(
+                        &gpu,
+                        &lt,
+                        &mut st_d,
+                        &mut wt_d,
+                        &doorbell,
+                        &mut mask,
+                        shared.dev_slice(16, 2 + K),
+                        shared.dev_slice(0, 1),
+                        0,
+                        (t + 1) as u32,
+                        NEXP as u32,
+                        K as u32,
+                        NEXP as u32,
+                    )
+                    .unwrap();
+                sel_w.extend_from_slice(&st_d.to_host_vec(&gpu.stream).unwrap());
+                weights_w.extend_from_slice(&wt_d.to_host_vec(&gpu.stream).unwrap());
+            }
+            assert_eq!(sel, sel_w, "moe_router_topk_batch sel");
+            b_close(&weights, &weights_w, "moe_router_topk_batch weights");
+        }
+    }
+}

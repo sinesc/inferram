@@ -2196,3 +2196,2394 @@ pub fn hc_bcast(x: &[f32], res: &mut [f32], n: u32, hc_count: u32) {
         unsafe { res[i] = v };
     }
 }
+
+// ---- batched prefill (P11) ------------------------------------------------------
+//
+// Per-row copies of the decode kernels with an explicit batch size `bt`
+// (never derived from slice len: the host scratch holds `cap_b` rows and the
+// last chunk is usually shorter). Each preserves the single-token kernel's
+// per-(token, row/element) accumulation order.
+
+/// Batched Q8_0 gemv: `out[t*rows + r] = dot(dequant(w[r,:]), x[t,:])`.
+/// Same arithmetic per (t, r) as `q8_gemv` (same two-blocks-per-step lane
+/// mapping, block order, `seg` split and shared-memory fold order).
+///
+/// Shape: a warp computes R = 4 output rows for a tile of TILE = 8 tokens, so
+/// one x load (F32x2) feeds 4 weight rows and each weight load is reused
+/// across 8 tokens. Blocks are row-group-major so all token tiles of a row
+/// group run concurrently and share the weight lines in L2. The hot path has
+/// no per-row/per-token branches (guarded loads inside the row loop serialized
+/// the memory latency per row).
+#[kernel]
+pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32, seg: u32) {
+    const TILE: usize = 8;
+    const R: usize = 4;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let wb = (gid / 32) as usize % 8;
+    let lane = (gid % 32) as usize;
+    let seg = seg.max(1).min(8) as usize;
+    let gpb = 8 / seg;
+    let rows = rows as usize;
+    let bt = bt as usize;
+    let nb = nb as usize;
+    let ntiles = (bt + TILE - 1) / TILE;
+    let rpb = gpb * R;
+    let bpt = (rows + rpb - 1) / rpb;
+    let rg = blk / ntiles;
+    if rg >= bpt {
+        return;
+    }
+    let tile = blk % ntiles;
+    let grp = wb / seg;
+    let part = wb % seg;
+    let row0 = rg * rpb + grp * R;
+    let b0 = tile * TILE;
+    let ntok = if b0 < bt { (bt - b0).min(TILE) } else { 0 };
+    let per = (nb + seg - 1) / seg;
+    let lo = part * per;
+    let hi = (lo + per).min(nb);
+    let nfull = if lo < hi { (hi - lo) / 2 } else { 0 };
+    let nsteps = per / 2;
+    let g = lane / 16;
+    let j = lane % 16;
+    let rstride = nb * 34;
+    let mut a_0_0 = 0.0f32;
+    let mut a_0_1 = 0.0f32;
+    let mut a_0_2 = 0.0f32;
+    let mut a_0_3 = 0.0f32;
+    let mut a_0_4 = 0.0f32;
+    let mut a_0_5 = 0.0f32;
+    let mut a_0_6 = 0.0f32;
+    let mut a_0_7 = 0.0f32;
+    let mut a_1_0 = 0.0f32;
+    let mut a_1_1 = 0.0f32;
+    let mut a_1_2 = 0.0f32;
+    let mut a_1_3 = 0.0f32;
+    let mut a_1_4 = 0.0f32;
+    let mut a_1_5 = 0.0f32;
+    let mut a_1_6 = 0.0f32;
+    let mut a_1_7 = 0.0f32;
+    let mut a_2_0 = 0.0f32;
+    let mut a_2_1 = 0.0f32;
+    let mut a_2_2 = 0.0f32;
+    let mut a_2_3 = 0.0f32;
+    let mut a_2_4 = 0.0f32;
+    let mut a_2_5 = 0.0f32;
+    let mut a_2_6 = 0.0f32;
+    let mut a_2_7 = 0.0f32;
+    let mut a_3_0 = 0.0f32;
+    let mut a_3_1 = 0.0f32;
+    let mut a_3_2 = 0.0f32;
+    let mut a_3_3 = 0.0f32;
+    let mut a_3_4 = 0.0f32;
+    let mut a_3_5 = 0.0f32;
+    let mut a_3_6 = 0.0f32;
+    let mut a_3_7 = 0.0f32;
+    // SAFETY: x is a device allocation (256-byte aligned) with bt*nb*32 floats
+    let xv = unsafe { core::slice::from_raw_parts(x.as_ptr() as *const F32x2, bt * nb * 16) };
+    if ntok == TILE && row0 + R <= rows {
+        // fast path: full tile and full row group, no guards inside the step
+        let mut p = 0;
+        while p < nsteps {
+            if p < nfull {
+                let b = lo + 2 * p + g;
+                let xb = b * 16 + j;
+                let x0 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                let x1 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                let x2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                let x3 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                let x4 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                let x5 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                let x6 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                let x7 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                let bbase = (row0 * nb + b) * 34;
+                let o0 = bbase + 0 * rstride;
+                let d0 = f16_bits_to_f32(load_u16(w, o0));
+                let q0 = load_u16(w, o0 + 2 + 2 * j);
+                let o1 = bbase + 1 * rstride;
+                let d1 = f16_bits_to_f32(load_u16(w, o1));
+                let q1 = load_u16(w, o1 + 2 + 2 * j);
+                let o2 = bbase + 2 * rstride;
+                let d2 = f16_bits_to_f32(load_u16(w, o2));
+                let q2 = load_u16(w, o2 + 2 + 2 * j);
+                let o3 = bbase + 3 * rstride;
+                let d3 = f16_bits_to_f32(load_u16(w, o3));
+                let q3 = load_u16(w, o3 + 2 + 2 * j);
+                let q0_0 = (q0 & 0xff) as u8 as i8 as f32 * d0;
+                let q0_1 = (q0 >> 8) as u8 as i8 as f32 * d0;
+                let q1_0 = (q1 & 0xff) as u8 as i8 as f32 * d1;
+                let q1_1 = (q1 >> 8) as u8 as i8 as f32 * d1;
+                let q2_0 = (q2 & 0xff) as u8 as i8 as f32 * d2;
+                let q2_1 = (q2 >> 8) as u8 as i8 as f32 * d2;
+                let q3_0 = (q3 & 0xff) as u8 as i8 as f32 * d3;
+                let q3_1 = (q3 >> 8) as u8 as i8 as f32 * d3;
+                a_0_0 += q0_0 * x0[0];
+                a_0_0 += q0_1 * x0[1];
+                a_0_1 += q0_0 * x1[0];
+                a_0_1 += q0_1 * x1[1];
+                a_0_2 += q0_0 * x2[0];
+                a_0_2 += q0_1 * x2[1];
+                a_0_3 += q0_0 * x3[0];
+                a_0_3 += q0_1 * x3[1];
+                a_0_4 += q0_0 * x4[0];
+                a_0_4 += q0_1 * x4[1];
+                a_0_5 += q0_0 * x5[0];
+                a_0_5 += q0_1 * x5[1];
+                a_0_6 += q0_0 * x6[0];
+                a_0_6 += q0_1 * x6[1];
+                a_0_7 += q0_0 * x7[0];
+                a_0_7 += q0_1 * x7[1];
+                a_1_0 += q1_0 * x0[0];
+                a_1_0 += q1_1 * x0[1];
+                a_1_1 += q1_0 * x1[0];
+                a_1_1 += q1_1 * x1[1];
+                a_1_2 += q1_0 * x2[0];
+                a_1_2 += q1_1 * x2[1];
+                a_1_3 += q1_0 * x3[0];
+                a_1_3 += q1_1 * x3[1];
+                a_1_4 += q1_0 * x4[0];
+                a_1_4 += q1_1 * x4[1];
+                a_1_5 += q1_0 * x5[0];
+                a_1_5 += q1_1 * x5[1];
+                a_1_6 += q1_0 * x6[0];
+                a_1_6 += q1_1 * x6[1];
+                a_1_7 += q1_0 * x7[0];
+                a_1_7 += q1_1 * x7[1];
+                a_2_0 += q2_0 * x0[0];
+                a_2_0 += q2_1 * x0[1];
+                a_2_1 += q2_0 * x1[0];
+                a_2_1 += q2_1 * x1[1];
+                a_2_2 += q2_0 * x2[0];
+                a_2_2 += q2_1 * x2[1];
+                a_2_3 += q2_0 * x3[0];
+                a_2_3 += q2_1 * x3[1];
+                a_2_4 += q2_0 * x4[0];
+                a_2_4 += q2_1 * x4[1];
+                a_2_5 += q2_0 * x5[0];
+                a_2_5 += q2_1 * x5[1];
+                a_2_6 += q2_0 * x6[0];
+                a_2_6 += q2_1 * x6[1];
+                a_2_7 += q2_0 * x7[0];
+                a_2_7 += q2_1 * x7[1];
+                a_3_0 += q3_0 * x0[0];
+                a_3_0 += q3_1 * x0[1];
+                a_3_1 += q3_0 * x1[0];
+                a_3_1 += q3_1 * x1[1];
+                a_3_2 += q3_0 * x2[0];
+                a_3_2 += q3_1 * x2[1];
+                a_3_3 += q3_0 * x3[0];
+                a_3_3 += q3_1 * x3[1];
+                a_3_4 += q3_0 * x4[0];
+                a_3_4 += q3_1 * x4[1];
+                a_3_5 += q3_0 * x5[0];
+                a_3_5 += q3_1 * x5[1];
+                a_3_6 += q3_0 * x6[0];
+                a_3_6 += q3_1 * x6[1];
+                a_3_7 += q3_0 * x7[0];
+                a_3_7 += q3_1 * x7[1];
+            }
+            p += 1;
+        }
+        // odd trailing block per part (lower half-warp only, as q8_gemv)
+        if ((hi - lo) & 1) != 0 && g == 0 {
+            let b = hi - 1;
+            let xb = b * 16 + j;
+            let xt0 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+            let xt1 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+            let xt2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+            let xt3 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+            let xt4 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+            let xt5 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+            let xt6 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+            let xt7 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+            let bbase = (row0 * nb + b) * 34;
+            let ot0 = bbase + 0 * rstride;
+            let dt0 = f16_bits_to_f32(load_u16(w, ot0));
+            let qt0 = load_u16(w, ot0 + 2 + 2 * j);
+            let qd0_0 = (qt0 & 0xff) as u8 as i8 as f32 * dt0;
+            let qd0_1 = (qt0 >> 8) as u8 as i8 as f32 * dt0;
+            let ot1 = bbase + 1 * rstride;
+            let dt1 = f16_bits_to_f32(load_u16(w, ot1));
+            let qt1 = load_u16(w, ot1 + 2 + 2 * j);
+            let qd1_0 = (qt1 & 0xff) as u8 as i8 as f32 * dt1;
+            let qd1_1 = (qt1 >> 8) as u8 as i8 as f32 * dt1;
+            let ot2 = bbase + 2 * rstride;
+            let dt2 = f16_bits_to_f32(load_u16(w, ot2));
+            let qt2 = load_u16(w, ot2 + 2 + 2 * j);
+            let qd2_0 = (qt2 & 0xff) as u8 as i8 as f32 * dt2;
+            let qd2_1 = (qt2 >> 8) as u8 as i8 as f32 * dt2;
+            let ot3 = bbase + 3 * rstride;
+            let dt3 = f16_bits_to_f32(load_u16(w, ot3));
+            let qt3 = load_u16(w, ot3 + 2 + 2 * j);
+            let qd3_0 = (qt3 & 0xff) as u8 as i8 as f32 * dt3;
+            let qd3_1 = (qt3 >> 8) as u8 as i8 as f32 * dt3;
+            a_0_0 += qd0_0 * xt0[0];
+            a_0_0 += qd0_1 * xt0[1];
+            a_0_1 += qd0_0 * xt1[0];
+            a_0_1 += qd0_1 * xt1[1];
+            a_0_2 += qd0_0 * xt2[0];
+            a_0_2 += qd0_1 * xt2[1];
+            a_0_3 += qd0_0 * xt3[0];
+            a_0_3 += qd0_1 * xt3[1];
+            a_0_4 += qd0_0 * xt4[0];
+            a_0_4 += qd0_1 * xt4[1];
+            a_0_5 += qd0_0 * xt5[0];
+            a_0_5 += qd0_1 * xt5[1];
+            a_0_6 += qd0_0 * xt6[0];
+            a_0_6 += qd0_1 * xt6[1];
+            a_0_7 += qd0_0 * xt7[0];
+            a_0_7 += qd0_1 * xt7[1];
+            a_1_0 += qd1_0 * xt0[0];
+            a_1_0 += qd1_1 * xt0[1];
+            a_1_1 += qd1_0 * xt1[0];
+            a_1_1 += qd1_1 * xt1[1];
+            a_1_2 += qd1_0 * xt2[0];
+            a_1_2 += qd1_1 * xt2[1];
+            a_1_3 += qd1_0 * xt3[0];
+            a_1_3 += qd1_1 * xt3[1];
+            a_1_4 += qd1_0 * xt4[0];
+            a_1_4 += qd1_1 * xt4[1];
+            a_1_5 += qd1_0 * xt5[0];
+            a_1_5 += qd1_1 * xt5[1];
+            a_1_6 += qd1_0 * xt6[0];
+            a_1_6 += qd1_1 * xt6[1];
+            a_1_7 += qd1_0 * xt7[0];
+            a_1_7 += qd1_1 * xt7[1];
+            a_2_0 += qd2_0 * xt0[0];
+            a_2_0 += qd2_1 * xt0[1];
+            a_2_1 += qd2_0 * xt1[0];
+            a_2_1 += qd2_1 * xt1[1];
+            a_2_2 += qd2_0 * xt2[0];
+            a_2_2 += qd2_1 * xt2[1];
+            a_2_3 += qd2_0 * xt3[0];
+            a_2_3 += qd2_1 * xt3[1];
+            a_2_4 += qd2_0 * xt4[0];
+            a_2_4 += qd2_1 * xt4[1];
+            a_2_5 += qd2_0 * xt5[0];
+            a_2_5 += qd2_1 * xt5[1];
+            a_2_6 += qd2_0 * xt6[0];
+            a_2_6 += qd2_1 * xt6[1];
+            a_2_7 += qd2_0 * xt7[0];
+            a_2_7 += qd2_1 * xt7[1];
+            a_3_0 += qd3_0 * xt0[0];
+            a_3_0 += qd3_1 * xt0[1];
+            a_3_1 += qd3_0 * xt1[0];
+            a_3_1 += qd3_1 * xt1[1];
+            a_3_2 += qd3_0 * xt2[0];
+            a_3_2 += qd3_1 * xt2[1];
+            a_3_3 += qd3_0 * xt3[0];
+            a_3_3 += qd3_1 * xt3[1];
+            a_3_4 += qd3_0 * xt4[0];
+            a_3_4 += qd3_1 * xt4[1];
+            a_3_5 += qd3_0 * xt5[0];
+            a_3_5 += qd3_1 * xt5[1];
+            a_3_6 += qd3_0 * xt6[0];
+            a_3_6 += qd3_1 * xt6[1];
+            a_3_7 += qd3_0 * xt7[0];
+            a_3_7 += qd3_1 * xt7[1];
+        }
+    } else {
+        // guarded path: partial token tile or partial row group
+        let mut p = 0;
+        while p < nsteps {
+            if p < nfull && row0 < rows && ntok > 0 {
+                let b = lo + 2 * p + g;
+                let xb = b * 16 + j;
+                if row0 + 0 < rows {
+                    let o = (row0 + 0) * nb * 34 + b * 34;
+                    let d = f16_bits_to_f32(load_u16(w, o));
+                    let q = load_u16(w, o + 2 + 2 * j);
+                    let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                    let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                    if ntok > 0 {
+                        let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                        a_0_0 += qd0 * xv2[0];
+                        a_0_0 += qd1 * xv2[1];
+                    }
+                    if ntok > 1 {
+                        let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                        a_0_1 += qd0 * xv2[0];
+                        a_0_1 += qd1 * xv2[1];
+                    }
+                    if ntok > 2 {
+                        let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                        a_0_2 += qd0 * xv2[0];
+                        a_0_2 += qd1 * xv2[1];
+                    }
+                    if ntok > 3 {
+                        let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                        a_0_3 += qd0 * xv2[0];
+                        a_0_3 += qd1 * xv2[1];
+                    }
+                    if ntok > 4 {
+                        let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                        a_0_4 += qd0 * xv2[0];
+                        a_0_4 += qd1 * xv2[1];
+                    }
+                    if ntok > 5 {
+                        let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                        a_0_5 += qd0 * xv2[0];
+                        a_0_5 += qd1 * xv2[1];
+                    }
+                    if ntok > 6 {
+                        let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                        a_0_6 += qd0 * xv2[0];
+                        a_0_6 += qd1 * xv2[1];
+                    }
+                    if ntok > 7 {
+                        let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                        a_0_7 += qd0 * xv2[0];
+                        a_0_7 += qd1 * xv2[1];
+                    }
+                }
+                if row0 + 1 < rows {
+                    let o = (row0 + 1) * nb * 34 + b * 34;
+                    let d = f16_bits_to_f32(load_u16(w, o));
+                    let q = load_u16(w, o + 2 + 2 * j);
+                    let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                    let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                    if ntok > 0 {
+                        let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                        a_1_0 += qd0 * xv2[0];
+                        a_1_0 += qd1 * xv2[1];
+                    }
+                    if ntok > 1 {
+                        let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                        a_1_1 += qd0 * xv2[0];
+                        a_1_1 += qd1 * xv2[1];
+                    }
+                    if ntok > 2 {
+                        let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                        a_1_2 += qd0 * xv2[0];
+                        a_1_2 += qd1 * xv2[1];
+                    }
+                    if ntok > 3 {
+                        let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                        a_1_3 += qd0 * xv2[0];
+                        a_1_3 += qd1 * xv2[1];
+                    }
+                    if ntok > 4 {
+                        let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                        a_1_4 += qd0 * xv2[0];
+                        a_1_4 += qd1 * xv2[1];
+                    }
+                    if ntok > 5 {
+                        let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                        a_1_5 += qd0 * xv2[0];
+                        a_1_5 += qd1 * xv2[1];
+                    }
+                    if ntok > 6 {
+                        let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                        a_1_6 += qd0 * xv2[0];
+                        a_1_6 += qd1 * xv2[1];
+                    }
+                    if ntok > 7 {
+                        let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                        a_1_7 += qd0 * xv2[0];
+                        a_1_7 += qd1 * xv2[1];
+                    }
+                }
+                if row0 + 2 < rows {
+                    let o = (row0 + 2) * nb * 34 + b * 34;
+                    let d = f16_bits_to_f32(load_u16(w, o));
+                    let q = load_u16(w, o + 2 + 2 * j);
+                    let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                    let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                    if ntok > 0 {
+                        let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                        a_2_0 += qd0 * xv2[0];
+                        a_2_0 += qd1 * xv2[1];
+                    }
+                    if ntok > 1 {
+                        let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                        a_2_1 += qd0 * xv2[0];
+                        a_2_1 += qd1 * xv2[1];
+                    }
+                    if ntok > 2 {
+                        let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                        a_2_2 += qd0 * xv2[0];
+                        a_2_2 += qd1 * xv2[1];
+                    }
+                    if ntok > 3 {
+                        let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                        a_2_3 += qd0 * xv2[0];
+                        a_2_3 += qd1 * xv2[1];
+                    }
+                    if ntok > 4 {
+                        let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                        a_2_4 += qd0 * xv2[0];
+                        a_2_4 += qd1 * xv2[1];
+                    }
+                    if ntok > 5 {
+                        let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                        a_2_5 += qd0 * xv2[0];
+                        a_2_5 += qd1 * xv2[1];
+                    }
+                    if ntok > 6 {
+                        let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                        a_2_6 += qd0 * xv2[0];
+                        a_2_6 += qd1 * xv2[1];
+                    }
+                    if ntok > 7 {
+                        let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                        a_2_7 += qd0 * xv2[0];
+                        a_2_7 += qd1 * xv2[1];
+                    }
+                }
+                if row0 + 3 < rows {
+                    let o = (row0 + 3) * nb * 34 + b * 34;
+                    let d = f16_bits_to_f32(load_u16(w, o));
+                    let q = load_u16(w, o + 2 + 2 * j);
+                    let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                    let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                    if ntok > 0 {
+                        let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                        a_3_0 += qd0 * xv2[0];
+                        a_3_0 += qd1 * xv2[1];
+                    }
+                    if ntok > 1 {
+                        let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                        a_3_1 += qd0 * xv2[0];
+                        a_3_1 += qd1 * xv2[1];
+                    }
+                    if ntok > 2 {
+                        let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                        a_3_2 += qd0 * xv2[0];
+                        a_3_2 += qd1 * xv2[1];
+                    }
+                    if ntok > 3 {
+                        let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                        a_3_3 += qd0 * xv2[0];
+                        a_3_3 += qd1 * xv2[1];
+                    }
+                    if ntok > 4 {
+                        let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                        a_3_4 += qd0 * xv2[0];
+                        a_3_4 += qd1 * xv2[1];
+                    }
+                    if ntok > 5 {
+                        let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                        a_3_5 += qd0 * xv2[0];
+                        a_3_5 += qd1 * xv2[1];
+                    }
+                    if ntok > 6 {
+                        let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                        a_3_6 += qd0 * xv2[0];
+                        a_3_6 += qd1 * xv2[1];
+                    }
+                    if ntok > 7 {
+                        let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                        a_3_7 += qd0 * xv2[0];
+                        a_3_7 += qd1 * xv2[1];
+                    }
+                }
+            }
+            p += 1;
+        }
+        if ((hi - lo) & 1) != 0 && g == 0 && row0 < rows && ntok > 0 {
+            let b = hi - 1;
+            let xb = b * 16 + j;
+            if row0 + 0 < rows {
+                let o = (row0 + 0) * nb * 34 + b * 34;
+                let d = f16_bits_to_f32(load_u16(w, o));
+                let q = load_u16(w, o + 2 + 2 * j);
+                let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                if ntok > 0 {
+                    let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                    a_0_0 += qd0 * xv2[0];
+                    a_0_0 += qd1 * xv2[1];
+                }
+                if ntok > 1 {
+                    let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                    a_0_1 += qd0 * xv2[0];
+                    a_0_1 += qd1 * xv2[1];
+                }
+                if ntok > 2 {
+                    let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                    a_0_2 += qd0 * xv2[0];
+                    a_0_2 += qd1 * xv2[1];
+                }
+                if ntok > 3 {
+                    let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                    a_0_3 += qd0 * xv2[0];
+                    a_0_3 += qd1 * xv2[1];
+                }
+                if ntok > 4 {
+                    let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                    a_0_4 += qd0 * xv2[0];
+                    a_0_4 += qd1 * xv2[1];
+                }
+                if ntok > 5 {
+                    let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                    a_0_5 += qd0 * xv2[0];
+                    a_0_5 += qd1 * xv2[1];
+                }
+                if ntok > 6 {
+                    let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                    a_0_6 += qd0 * xv2[0];
+                    a_0_6 += qd1 * xv2[1];
+                }
+                if ntok > 7 {
+                    let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                    a_0_7 += qd0 * xv2[0];
+                    a_0_7 += qd1 * xv2[1];
+                }
+            }
+            if row0 + 1 < rows {
+                let o = (row0 + 1) * nb * 34 + b * 34;
+                let d = f16_bits_to_f32(load_u16(w, o));
+                let q = load_u16(w, o + 2 + 2 * j);
+                let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                if ntok > 0 {
+                    let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                    a_1_0 += qd0 * xv2[0];
+                    a_1_0 += qd1 * xv2[1];
+                }
+                if ntok > 1 {
+                    let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                    a_1_1 += qd0 * xv2[0];
+                    a_1_1 += qd1 * xv2[1];
+                }
+                if ntok > 2 {
+                    let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                    a_1_2 += qd0 * xv2[0];
+                    a_1_2 += qd1 * xv2[1];
+                }
+                if ntok > 3 {
+                    let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                    a_1_3 += qd0 * xv2[0];
+                    a_1_3 += qd1 * xv2[1];
+                }
+                if ntok > 4 {
+                    let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                    a_1_4 += qd0 * xv2[0];
+                    a_1_4 += qd1 * xv2[1];
+                }
+                if ntok > 5 {
+                    let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                    a_1_5 += qd0 * xv2[0];
+                    a_1_5 += qd1 * xv2[1];
+                }
+                if ntok > 6 {
+                    let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                    a_1_6 += qd0 * xv2[0];
+                    a_1_6 += qd1 * xv2[1];
+                }
+                if ntok > 7 {
+                    let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                    a_1_7 += qd0 * xv2[0];
+                    a_1_7 += qd1 * xv2[1];
+                }
+            }
+            if row0 + 2 < rows {
+                let o = (row0 + 2) * nb * 34 + b * 34;
+                let d = f16_bits_to_f32(load_u16(w, o));
+                let q = load_u16(w, o + 2 + 2 * j);
+                let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                if ntok > 0 {
+                    let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                    a_2_0 += qd0 * xv2[0];
+                    a_2_0 += qd1 * xv2[1];
+                }
+                if ntok > 1 {
+                    let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                    a_2_1 += qd0 * xv2[0];
+                    a_2_1 += qd1 * xv2[1];
+                }
+                if ntok > 2 {
+                    let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                    a_2_2 += qd0 * xv2[0];
+                    a_2_2 += qd1 * xv2[1];
+                }
+                if ntok > 3 {
+                    let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                    a_2_3 += qd0 * xv2[0];
+                    a_2_3 += qd1 * xv2[1];
+                }
+                if ntok > 4 {
+                    let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                    a_2_4 += qd0 * xv2[0];
+                    a_2_4 += qd1 * xv2[1];
+                }
+                if ntok > 5 {
+                    let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                    a_2_5 += qd0 * xv2[0];
+                    a_2_5 += qd1 * xv2[1];
+                }
+                if ntok > 6 {
+                    let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                    a_2_6 += qd0 * xv2[0];
+                    a_2_6 += qd1 * xv2[1];
+                }
+                if ntok > 7 {
+                    let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                    a_2_7 += qd0 * xv2[0];
+                    a_2_7 += qd1 * xv2[1];
+                }
+            }
+            if row0 + 3 < rows {
+                let o = (row0 + 3) * nb * 34 + b * 34;
+                let d = f16_bits_to_f32(load_u16(w, o));
+                let q = load_u16(w, o + 2 + 2 * j);
+                let qd0 = (q & 0xff) as u8 as i8 as f32 * d;
+                let qd1 = (q >> 8) as u8 as i8 as f32 * d;
+                if ntok > 0 {
+                    let xv2 = unsafe { xv[(b0 + 0) * nb * 16 + xb] }.to_array();
+                    a_3_0 += qd0 * xv2[0];
+                    a_3_0 += qd1 * xv2[1];
+                }
+                if ntok > 1 {
+                    let xv2 = unsafe { xv[(b0 + 1) * nb * 16 + xb] }.to_array();
+                    a_3_1 += qd0 * xv2[0];
+                    a_3_1 += qd1 * xv2[1];
+                }
+                if ntok > 2 {
+                    let xv2 = unsafe { xv[(b0 + 2) * nb * 16 + xb] }.to_array();
+                    a_3_2 += qd0 * xv2[0];
+                    a_3_2 += qd1 * xv2[1];
+                }
+                if ntok > 3 {
+                    let xv2 = unsafe { xv[(b0 + 3) * nb * 16 + xb] }.to_array();
+                    a_3_3 += qd0 * xv2[0];
+                    a_3_3 += qd1 * xv2[1];
+                }
+                if ntok > 4 {
+                    let xv2 = unsafe { xv[(b0 + 4) * nb * 16 + xb] }.to_array();
+                    a_3_4 += qd0 * xv2[0];
+                    a_3_4 += qd1 * xv2[1];
+                }
+                if ntok > 5 {
+                    let xv2 = unsafe { xv[(b0 + 5) * nb * 16 + xb] }.to_array();
+                    a_3_5 += qd0 * xv2[0];
+                    a_3_5 += qd1 * xv2[1];
+                }
+                if ntok > 6 {
+                    let xv2 = unsafe { xv[(b0 + 6) * nb * 16 + xb] }.to_array();
+                    a_3_6 += qd0 * xv2[0];
+                    a_3_6 += qd1 * xv2[1];
+                }
+                if ntok > 7 {
+                    let xv2 = unsafe { xv[(b0 + 7) * nb * 16 + xb] }.to_array();
+                    a_3_7 += qd0 * xv2[0];
+                    a_3_7 += qd1 * xv2[1];
+                }
+            }
+        }
+    }
+    let s_0_0 = warp::reduce_sum_f32(a_0_0);
+    let s_0_1 = warp::reduce_sum_f32(a_0_1);
+    let s_0_2 = warp::reduce_sum_f32(a_0_2);
+    let s_0_3 = warp::reduce_sum_f32(a_0_3);
+    let s_0_4 = warp::reduce_sum_f32(a_0_4);
+    let s_0_5 = warp::reduce_sum_f32(a_0_5);
+    let s_0_6 = warp::reduce_sum_f32(a_0_6);
+    let s_0_7 = warp::reduce_sum_f32(a_0_7);
+    let s_1_0 = warp::reduce_sum_f32(a_1_0);
+    let s_1_1 = warp::reduce_sum_f32(a_1_1);
+    let s_1_2 = warp::reduce_sum_f32(a_1_2);
+    let s_1_3 = warp::reduce_sum_f32(a_1_3);
+    let s_1_4 = warp::reduce_sum_f32(a_1_4);
+    let s_1_5 = warp::reduce_sum_f32(a_1_5);
+    let s_1_6 = warp::reduce_sum_f32(a_1_6);
+    let s_1_7 = warp::reduce_sum_f32(a_1_7);
+    let s_2_0 = warp::reduce_sum_f32(a_2_0);
+    let s_2_1 = warp::reduce_sum_f32(a_2_1);
+    let s_2_2 = warp::reduce_sum_f32(a_2_2);
+    let s_2_3 = warp::reduce_sum_f32(a_2_3);
+    let s_2_4 = warp::reduce_sum_f32(a_2_4);
+    let s_2_5 = warp::reduce_sum_f32(a_2_5);
+    let s_2_6 = warp::reduce_sum_f32(a_2_6);
+    let s_2_7 = warp::reduce_sum_f32(a_2_7);
+    let s_3_0 = warp::reduce_sum_f32(a_3_0);
+    let s_3_1 = warp::reduce_sum_f32(a_3_1);
+    let s_3_2 = warp::reduce_sum_f32(a_3_2);
+    let s_3_3 = warp::reduce_sum_f32(a_3_3);
+    let s_3_4 = warp::reduce_sum_f32(a_3_4);
+    let s_3_5 = warp::reduce_sum_f32(a_3_5);
+    let s_3_6 = warp::reduce_sum_f32(a_3_6);
+    let s_3_7 = warp::reduce_sum_f32(a_3_7);
+    if seg == 1 {
+        if lane == 0 {
+            if row0 + 0 < rows {
+                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 0] = s_0_0; } }
+                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 0] = s_0_1; } }
+                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 0] = s_0_2; } }
+                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 0] = s_0_3; } }
+                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 0] = s_0_4; } }
+                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 0] = s_0_5; } }
+                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 0] = s_0_6; } }
+                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 0] = s_0_7; } }
+            }
+            if row0 + 1 < rows {
+                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 1] = s_1_0; } }
+                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 1] = s_1_1; } }
+                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 1] = s_1_2; } }
+                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 1] = s_1_3; } }
+                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 1] = s_1_4; } }
+                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 1] = s_1_5; } }
+                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 1] = s_1_6; } }
+                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 1] = s_1_7; } }
+            }
+            if row0 + 2 < rows {
+                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 2] = s_2_0; } }
+                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 2] = s_2_1; } }
+                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 2] = s_2_2; } }
+                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 2] = s_2_3; } }
+                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 2] = s_2_4; } }
+                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 2] = s_2_5; } }
+                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 2] = s_2_6; } }
+                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 2] = s_2_7; } }
+            }
+            if row0 + 3 < rows {
+                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 3] = s_3_0; } }
+                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 3] = s_3_1; } }
+                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 3] = s_3_2; } }
+                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 3] = s_3_3; } }
+                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 3] = s_3_4; } }
+                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 3] = s_3_5; } }
+                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 3] = s_3_6; } }
+                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 3] = s_3_7; } }
+            }
+        }
+        return;
+    }
+    static mut SLOT: SharedArray<f32, 256> = SharedArray::UNINIT;
+    if lane == 0 {
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 0] = s_0_0; }
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 1] = s_0_1; }
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 2] = s_0_2; }
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 3] = s_0_3; }
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 4] = s_0_4; }
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 5] = s_0_5; }
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 6] = s_0_6; }
+        unsafe { SLOT[(wb * 4 + 0) * 8 + 7] = s_0_7; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 0] = s_1_0; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 1] = s_1_1; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 2] = s_1_2; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 3] = s_1_3; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 4] = s_1_4; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 5] = s_1_5; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 6] = s_1_6; }
+        unsafe { SLOT[(wb * 4 + 1) * 8 + 7] = s_1_7; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 0] = s_2_0; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 1] = s_2_1; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 2] = s_2_2; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 3] = s_2_3; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 4] = s_2_4; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 5] = s_2_5; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 6] = s_2_6; }
+        unsafe { SLOT[(wb * 4 + 2) * 8 + 7] = s_2_7; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 0] = s_3_0; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 1] = s_3_1; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 2] = s_3_2; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 3] = s_3_3; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 4] = s_3_4; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 5] = s_3_5; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 6] = s_3_6; }
+        unsafe { SLOT[(wb * 4 + 3) * 8 + 7] = s_3_7; }
+    }
+    thread::sync_threads();
+    if part == 0 && lane == 0 {
+        let gbase = grp * seg;
+        if row0 + 0 < rows {
+            if ntok > 0 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 0] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 0) * rows + row0 + 0] = acc; }
+            }
+            if ntok > 1 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 1] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 1) * rows + row0 + 0] = acc; }
+            }
+            if ntok > 2 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 2] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 2) * rows + row0 + 0] = acc; }
+            }
+            if ntok > 3 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 3] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 3) * rows + row0 + 0] = acc; }
+            }
+            if ntok > 4 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 4] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 4) * rows + row0 + 0] = acc; }
+            }
+            if ntok > 5 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 5] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 5) * rows + row0 + 0] = acc; }
+            }
+            if ntok > 6 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 6] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 6) * rows + row0 + 0] = acc; }
+            }
+            if ntok > 7 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 7] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 7) * rows + row0 + 0] = acc; }
+            }
+        }
+        if row0 + 1 < rows {
+            if ntok > 0 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 0] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 0) * rows + row0 + 1] = acc; }
+            }
+            if ntok > 1 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 1] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 1) * rows + row0 + 1] = acc; }
+            }
+            if ntok > 2 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 2] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 2) * rows + row0 + 1] = acc; }
+            }
+            if ntok > 3 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 3] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 3) * rows + row0 + 1] = acc; }
+            }
+            if ntok > 4 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 4] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 4) * rows + row0 + 1] = acc; }
+            }
+            if ntok > 5 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 5] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 5) * rows + row0 + 1] = acc; }
+            }
+            if ntok > 6 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 6] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 6) * rows + row0 + 1] = acc; }
+            }
+            if ntok > 7 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 7] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 7) * rows + row0 + 1] = acc; }
+            }
+        }
+        if row0 + 2 < rows {
+            if ntok > 0 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 0] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 0) * rows + row0 + 2] = acc; }
+            }
+            if ntok > 1 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 1] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 1) * rows + row0 + 2] = acc; }
+            }
+            if ntok > 2 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 2] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 2) * rows + row0 + 2] = acc; }
+            }
+            if ntok > 3 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 3] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 3) * rows + row0 + 2] = acc; }
+            }
+            if ntok > 4 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 4] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 4) * rows + row0 + 2] = acc; }
+            }
+            if ntok > 5 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 5] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 5) * rows + row0 + 2] = acc; }
+            }
+            if ntok > 6 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 6] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 6) * rows + row0 + 2] = acc; }
+            }
+            if ntok > 7 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 7] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 7) * rows + row0 + 2] = acc; }
+            }
+        }
+        if row0 + 3 < rows {
+            if ntok > 0 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 0] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 0) * rows + row0 + 3] = acc; }
+            }
+            if ntok > 1 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 1] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 1) * rows + row0 + 3] = acc; }
+            }
+            if ntok > 2 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 2] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 2) * rows + row0 + 3] = acc; }
+            }
+            if ntok > 3 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 3] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 3) * rows + row0 + 3] = acc; }
+            }
+            if ntok > 4 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 4] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 4) * rows + row0 + 3] = acc; }
+            }
+            if ntok > 5 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 5] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 5) * rows + row0 + 3] = acc; }
+            }
+            if ntok > 6 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 6] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 6) * rows + row0 + 3] = acc; }
+            }
+            if ntok > 7 {
+                let mut acc = 0.0f32;
+                let mut i = 0;
+                while i < seg {
+                    acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 7] };
+                    i += 1;
+                }
+                unsafe { out[(b0 + 7) * rows + row0 + 3] = acc; }
+            }
+        }
+    }
+}
+
+/// Batched F32 gemv (router): warp per (row, tile of 8 tokens), same per-lane
+/// `i += 32` order and warp reduce as `f32_gemv`.
+#[kernel]
+pub fn f32_gemm(w: &[f32], x: &[f32], out: &mut [f32], n_in: u32, rows: u32, bt: u32) {
+    const TILE: usize = 8;
+    let gid = thread::index_1d().get();
+    let wid = (gid / 32) as usize;
+    let lane = (gid % 32) as usize;
+    let rows = rows as usize;
+    let bt = bt as usize;
+    let ntiles = (bt + TILE - 1) / TILE;
+    let tile = wid % ntiles;
+    let row = wid / ntiles;
+    if row >= rows {
+        return;
+    }
+    let b0 = tile * TILE;
+    let ntok = (bt - b0).min(TILE);
+    let n = n_in as usize;
+    let base = row * n;
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+    let mut i = lane;
+    while i < n {
+        let wv = unsafe { w[base + i] };
+        if ntok > 0 {
+            a0 += wv * unsafe { x[b0 * n + i] };
+        }
+        if ntok > 1 {
+            a1 += wv * unsafe { x[(b0 + 1) * n + i] };
+        }
+        if ntok > 2 {
+            a2 += wv * unsafe { x[(b0 + 2) * n + i] };
+        }
+        if ntok > 3 {
+            a3 += wv * unsafe { x[(b0 + 3) * n + i] };
+        }
+        if ntok > 4 {
+            a4 += wv * unsafe { x[(b0 + 4) * n + i] };
+        }
+        if ntok > 5 {
+            a5 += wv * unsafe { x[(b0 + 5) * n + i] };
+        }
+        if ntok > 6 {
+            a6 += wv * unsafe { x[(b0 + 6) * n + i] };
+        }
+        if ntok > 7 {
+            a7 += wv * unsafe { x[(b0 + 7) * n + i] };
+        }
+        i += 32;
+    }
+    let s0 = warp::reduce_sum_f32(a0);
+    let s1 = warp::reduce_sum_f32(a1);
+    let s2 = warp::reduce_sum_f32(a2);
+    let s3 = warp::reduce_sum_f32(a3);
+    let s4 = warp::reduce_sum_f32(a4);
+    let s5 = warp::reduce_sum_f32(a5);
+    let s6 = warp::reduce_sum_f32(a6);
+    let s7 = warp::reduce_sum_f32(a7);
+    if lane == 0 {
+        if ntok > 0 {
+            unsafe { out[b0 * rows + row] = s0 };
+        }
+        if ntok > 1 {
+            unsafe { out[(b0 + 1) * rows + row] = s1 };
+        }
+        if ntok > 2 {
+            unsafe { out[(b0 + 2) * rows + row] = s2 };
+        }
+        if ntok > 3 {
+            unsafe { out[(b0 + 3) * rows + row] = s3 };
+        }
+        if ntok > 4 {
+            unsafe { out[(b0 + 4) * rows + row] = s4 };
+        }
+        if ntok > 5 {
+            unsafe { out[(b0 + 5) * rows + row] = s5 };
+        }
+        if ntok > 6 {
+            unsafe { out[(b0 + 6) * rows + row] = s6 };
+        }
+        if ntok > 7 {
+            unsafe { out[(b0 + 7) * rows + row] = s7 };
+        }
+    }
+}
+
+/// Batched BF16 gemv: warp per (row, tile of 8 tokens), same order as
+/// `bf16_gemv`.
+#[kernel]
+pub fn bf16_gemm(w: &[u8], x: &[f32], out: &mut [f32], n_in: u32, rows: u32, bt: u32) {
+    const TILE: usize = 8;
+    let gid = thread::index_1d().get();
+    let wid = (gid / 32) as usize;
+    let lane = (gid % 32) as usize;
+    let rows = rows as usize;
+    let bt = bt as usize;
+    let ntiles = (bt + TILE - 1) / TILE;
+    let tile = wid % ntiles;
+    let row = wid / ntiles;
+    if row >= rows {
+        return;
+    }
+    let b0 = tile * TILE;
+    let ntok = (bt - b0).min(TILE);
+    let n = n_in as usize;
+    let base = row * n;
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+    let mut i = lane;
+    while i < n {
+        let bits = (unsafe { w[base * 2 + 2 * i] } as u16) | ((unsafe { w[base * 2 + 2 * i + 1] } as u16) << 8);
+        let wv = f32::from_bits((bits as u32) << 16);
+        if ntok > 0 {
+            a0 += wv * unsafe { x[b0 * n + i] };
+        }
+        if ntok > 1 {
+            a1 += wv * unsafe { x[(b0 + 1) * n + i] };
+        }
+        if ntok > 2 {
+            a2 += wv * unsafe { x[(b0 + 2) * n + i] };
+        }
+        if ntok > 3 {
+            a3 += wv * unsafe { x[(b0 + 3) * n + i] };
+        }
+        if ntok > 4 {
+            a4 += wv * unsafe { x[(b0 + 4) * n + i] };
+        }
+        if ntok > 5 {
+            a5 += wv * unsafe { x[(b0 + 5) * n + i] };
+        }
+        if ntok > 6 {
+            a6 += wv * unsafe { x[(b0 + 6) * n + i] };
+        }
+        if ntok > 7 {
+            a7 += wv * unsafe { x[(b0 + 7) * n + i] };
+        }
+        i += 32;
+    }
+    let s0 = warp::reduce_sum_f32(a0);
+    let s1 = warp::reduce_sum_f32(a1);
+    let s2 = warp::reduce_sum_f32(a2);
+    let s3 = warp::reduce_sum_f32(a3);
+    let s4 = warp::reduce_sum_f32(a4);
+    let s5 = warp::reduce_sum_f32(a5);
+    let s6 = warp::reduce_sum_f32(a6);
+    let s7 = warp::reduce_sum_f32(a7);
+    if lane == 0 {
+        if ntok > 0 {
+            unsafe { out[b0 * rows + row] = s0 };
+        }
+        if ntok > 1 {
+            unsafe { out[(b0 + 1) * rows + row] = s1 };
+        }
+        if ntok > 2 {
+            unsafe { out[(b0 + 2) * rows + row] = s2 };
+        }
+        if ntok > 3 {
+            unsafe { out[(b0 + 3) * rows + row] = s3 };
+        }
+        if ntok > 4 {
+            unsafe { out[(b0 + 4) * rows + row] = s4 };
+        }
+        if ntok > 5 {
+            unsafe { out[(b0 + 5) * rows + row] = s5 };
+        }
+        if ntok > 6 {
+            unsafe { out[(b0 + 6) * rows + row] = s6 };
+        }
+        if ntok > 7 {
+            unsafe { out[(b0 + 7) * rows + row] = s7 };
+        }
+    }
+}
+
+/// Batched embedding row dequant: block per token, `rows[t]` is the token id
+/// (row index in blocks). Mirrors `q5k_dequant_row` per row.
+#[kernel]
+pub fn q5k_embed_batch(w: &[u8], out: &mut [f32], rows: &[u32], n_blocks: u32, bt: u32) {
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    if blk >= bt as usize {
+        return;
+    }
+    let g = (tid / 64) as usize;
+    let l = tid % 64;
+    let l = l % 32;
+    let nb = n_blocks as usize;
+    let row_base = unsafe { rows[blk] } as usize * nb;
+    let out_base = blk * nb * 256;
+    let mut b = 0;
+    while b < nb {
+        let off = (row_base + b) * 176;
+        let d = f16_bits_to_f32(read_u16_le(w, off));
+        let dmin = f16_bits_to_f32(read_u16_le(w, off + 2));
+        let (sc0, m0) = get_scale_min_k4(2 * g, w, off + 4);
+        let (sc1, m1) = get_scale_min_k4(2 * g + 1, w, off + 4);
+        let d0 = d * sc0 as f32;
+        let n0 = dmin * m0 as f32;
+        let d1 = d * sc1 as f32;
+        let n1 = dmin * m1 as f32;
+        let byte = unsafe { w[off + 48 + 32 * g + l] };
+        let qh = unsafe { w[off + 16 + l] };
+        let q0 = ((byte & 15) as i32) | ((((qh >> (2 * g)) & 1) as i32) << 4);
+        let q1 = ((byte >> 4) as i32) | ((((qh >> (2 * g + 1)) & 1) as i32) << 4);
+        unsafe {
+            out[out_base + b * 256 + 64 * g + l] = d0 * q0 as f32 - n0;
+            out[out_base + b * 256 + 64 * g + 32 + l] = d1 * q1 as f32 - n1;
+        }
+        b += 1;
+    }
+}
+
+/// Batched `vec_dot`: block per token, same strided loop and block sum.
+#[kernel]
+pub fn vec_dot_batch(a: &[f32], b: &[f32], out: &mut [f32], n: u32, bt: u32) {
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    if blk >= bt as usize {
+        return;
+    }
+    let n = n as usize;
+    let base = blk * n;
+    let mut acc = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        acc += unsafe { a[base + i] } * unsafe { b[i] };
+        i += 256;
+    }
+    let sum = block_sum_256(acc);
+    if tid == 0 {
+        unsafe { out[blk] = sum };
+    }
+}
+
+/// Batched `hc_bcast`: `res[t*HC*n + c*n + i] = x[t*n + i]`.
+#[kernel]
+pub fn hc_bcast_batch(x: &[f32], res: &mut [f32], n: u32, hc_count: u32, bt: u32) {
+    let i = thread::index_1d().get();
+    let n = n as usize;
+    let hc = hc_count as usize;
+    let per = hc * n;
+    if i < bt as usize * per {
+        let t = i / per;
+        let e = (i % per) % n;
+        unsafe { res[i] = x[t * n + e] };
+    }
+}
+
+/// Batched `hc_grouped_norm`: block per (token, stream), same body.
+#[kernel]
+pub fn hc_grouped_norm_batch(
+    res: &[f32],
+    gamma: &[f32],
+    xn: &mut [f32],
+    n: u32,
+    hc_count: u32,
+    eps: f32,
+    bt: u32,
+) {
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let hc = hc_count as usize;
+    let t = blk / hc;
+    let c = blk % hc;
+    if t >= bt as usize {
+        return;
+    }
+    let n = n as usize;
+    let base = (t * hc + c) * n;
+    let gbase = c * n;
+    let mut acc = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = unsafe { res[base + i] };
+        acc += v * v;
+        i += 256;
+    }
+    let sum = block_sum_256(acc);
+    let scale = 1.0 / ((sum / n as f32) + eps).sqrt();
+    i = tid;
+    while i < n {
+        unsafe {
+            xn[base + i] = res[base + i] * scale * gamma[gbase + i];
+        }
+        i += 256;
+    }
+}
+
+/// Batched `hc_mix_mean`: thread per (token, embd element).
+#[kernel]
+pub fn hc_mix_mean_batch(
+    xn: &[f32],
+    gate: &[f32],
+    mixed: &mut [f32],
+    n: u32,
+    hc_count: u32,
+    inv_hc: f32,
+    bt: u32,
+) {
+    let i = thread::index_1d().get();
+    let n = n as usize;
+    let hc = hc_count as usize;
+    if i < bt as usize * n {
+        let t = i / n;
+        let e = i % n;
+        let base = t * hc * n;
+        let mut s = 0.0f32;
+        let mut c = 0;
+        while c < hc {
+            let g = unsafe { gate[base + c * n + e] };
+            s += unsafe { xn[base + c * n + e] } * (1.0 / (1.0 + (-g).exp()));
+            c += 1;
+        }
+        unsafe { mixed[i] = s * inv_hc };
+    }
+}
+
+/// Batched `hc_combine`.
+#[kernel]
+pub fn hc_combine_batch(
+    res: &mut [f32],
+    block_out: &[f32],
+    inject: &[f32],
+    n: u32,
+    hc_count: u32,
+    inv_hc: f32,
+    bt: u32,
+) {
+    let i = thread::index_1d().get();
+    let n = n as usize;
+    let hc = hc_count as usize;
+    let per = hc * n;
+    if i < bt as usize * per {
+        let t = i / per;
+        let rem = i % per;
+        let c = rem / n;
+        let e = rem % n;
+        let w = 2.0 * (1.0 / (1.0 + (-unsafe { inject[t * hc + c] } * inv_hc).exp()));
+        unsafe {
+            res[i] = res[i] + block_out[t * n + e] * w;
+        }
+    }
+}
+
+/// Batched `weighted_add`: thread per (token, element), same slot order.
+#[kernel]
+pub fn weighted_add_batch(
+    out: &mut [f32],
+    contribs: &[f32],
+    weights: &[f32],
+    n_sel: u32,
+    n: u32,
+    bt: u32,
+) {
+    let i = thread::index_1d().get();
+    let n = n as usize;
+    let k = n_sel as usize;
+    if i < bt as usize * n {
+        let t = i / n;
+        let j = i % n;
+        let mut acc = 0.0f32;
+        let mut ei = 0;
+        while ei < k {
+            acc += unsafe { contribs[(t * k + ei) * n + j] } * unsafe { weights[t * k + ei] };
+            ei += 1;
+        }
+        unsafe { out[i] = acc };
+    }
+}
+
+/// Batched `shared_add`: thread per (token, element).
+#[kernel]
+pub fn shared_add_batch(out: &mut [f32], sh: &[f32], shgate: &[f32], n: u32, bt: u32) {
+    let i = thread::index_1d().get();
+    let n = n as usize;
+    if i < bt as usize * n {
+        let t = i / n;
+        let g = 1.0 / (1.0 + (-unsafe { shgate[t] }).exp());
+        unsafe { out[i] = out[i] + sh[i] * g };
+    }
+}
+
+/// Batched `softmax_1d`: block per row (n <= 256).
+#[kernel]
+pub fn softmax_rows(x: &mut [f32], n: u32, bt: u32) {
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    if blk >= bt as usize {
+        return;
+    }
+    let n = n as usize;
+    let base = blk * n;
+    let mut v = f32::MIN;
+    if tid < n {
+        v = unsafe { x[base + tid] };
+    }
+    let m = block_max_256(v);
+    if tid < n {
+        unsafe { x[base + tid] = (unsafe { x[base + tid] } - m).exp() };
+    }
+    thread::sync_threads();
+    let mut s = 0.0f32;
+    if tid < n {
+        s = unsafe { x[base + tid] };
+    }
+    let sum = block_sum_256(s);
+    if tid < n {
+        unsafe { x[base + tid] = unsafe { x[base + tid] } / sum };
+    }
+}
+
+/// Batched `rms_norm`: block per row of length `n`, `nrows` rows.
+#[kernel]
+pub fn rms_norm_rows(x: &[f32], gamma: &[f32], out: &mut [f32], n: u32, eps: f32, nrows: u32) {
+    let gid = thread::index_1d().get();
+    let row = gid / 256;
+    let tid = gid % 256;
+    if row >= nrows as usize {
+        return;
+    }
+    let n = n as usize;
+    let base = row * n;
+    let mut acc = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = unsafe { x[base + i] };
+        acc += v * v;
+        i += 256;
+    }
+    let sum = block_sum_256(acc);
+    let mean = sum / n as f32;
+    let scale = 1.0 / (mean + eps).sqrt();
+    i = tid;
+    while i < n {
+        unsafe { out[base + i] = x[base + i] * scale * gamma[i] };
+        i += 256;
+    }
+}
+
+/// Batched `sigmoid_mul` over `bt * n` elements.
+#[kernel]
+pub fn sigmoid_mul_rows(x: &mut [f32], z: &[f32], n: u32, bt: u32) {
+    let i = thread::index_1d().get();
+    if i < bt as usize * n as usize {
+        let zi = unsafe { z[i] };
+        unsafe { x[i] = x[i] * (1.0 / (1.0 + (-zi).exp())) };
+    }
+}
+
+/// Batched `silu_mul` over `bt * n` elements.
+#[kernel]
+pub fn silu_mul_rows(x: &mut [f32], y: &[f32], n: u32, bt: u32) {
+    let i = thread::index_1d().get();
+    if i < bt as usize * n as usize {
+        let xi = unsafe { x[i] };
+        let v = xi * (1.0 / (1.0 + (-xi).exp())) * unsafe { y[i] };
+        unsafe { x[i] = v };
+    }
+}
+
+/// Batched `silu_scaled` over `bt * n` elements.
+#[kernel]
+pub fn silu_scaled_rows(x: &mut [f32], scale: f32, n: u32, bt: u32) {
+    let i = thread::index_1d().get();
+    if i < bt as usize * n as usize {
+        let v = unsafe { x[i] } * scale;
+        unsafe { x[i] = v * (1.0 / (1.0 + (-v).exp())) };
+    }
+}
+
+/// Batched `gdn_beta_g` over `bt * vh` heads.
+#[kernel]
+pub fn gdn_beta_g_batch(
+    beta_raw: &[f32],
+    alpha_raw: &[f32],
+    dt_bias: &[f32],
+    ssm_a: &[f32],
+    beta: &mut [f32],
+    g: &mut [f32],
+    vh: u32,
+    bt: u32,
+) {
+    let i = thread::index_1d().get();
+    let vh = vh as usize;
+    if i < bt as usize * vh {
+        let h = i % vh;
+        let b = unsafe { beta_raw[i] };
+        let a = unsafe { alpha_raw[i] + dt_bias[h] };
+        let sp = if a > 20.0 { a } else { (1.0 + a.exp()).ln() };
+        let ssm_a_h = unsafe { ssm_a[h] };
+        unsafe {
+            beta[i] = 1.0 / (1.0 + (-b).exp());
+            g[i] = sp * ssm_a_h;
+        }
+    }
+}
+
+/// Batched `gdn_conv`: one thread per channel, loops positions inside with the
+/// `kern-1` history values in registers, writes the final shifted history back.
+/// Same per-position arithmetic as `gdn_conv`.
+#[kernel]
+pub fn gdn_conv_batch(
+    conv_out: &mut [f32],
+    hist: &mut [f32],
+    qkv: &[f32],
+    w: &[f32],
+    ch: u32,
+    kern: u32,
+    bt: u32,
+) {
+    let c = thread::index_1d().get();
+    let ch = ch as usize;
+    let kern = kern as usize;
+    if c >= ch || kern == 0 {
+        return;
+    }
+    let mut hv = [0.0f32; 8];
+    let mut k = 0;
+    while k < kern - 1 {
+        hv[k] = unsafe { hist[k * ch + c] };
+        k += 1;
+    }
+    let mut p = 0;
+    while p < bt as usize {
+        let qv = unsafe { qkv[p * ch + c] };
+        let mut acc = 0.0f32;
+        k = 0;
+        while k < kern {
+            let v = if k + 1 < kern { hv[k] } else { qv };
+            acc += unsafe { w[k * ch + c] } * v;
+            k += 1;
+        }
+        let x = acc;
+        unsafe { conv_out[p * ch + c] = x * (1.0 / (1.0 + (-x).exp())) };
+        k = 0;
+        while k < kern - 1 {
+            if k + 1 < kern - 1 {
+                hv[k] = hv[k + 1];
+            } else {
+                hv[k] = qv;
+            }
+            k += 1;
+        }
+        p += 1;
+    }
+    k = 0;
+    while k < kern - 1 {
+        unsafe { hist[k * ch + c] = hv[k] };
+        k += 1;
+    }
+}
+
+/// Batched GDN q/k L2 norms: one block per (token, head, q-or-k). Reads the q
+/// region at `t*ch_stride + head*st` and the k region at
+/// `t*ch_stride + q_elems + head*st`. Same body as `gdn_l2_norm`.
+#[kernel]
+pub fn gdn_l2_norm_qk_batch(
+    g_conv: &[f32],
+    qn: &mut [f32],
+    kn: &mut [f32],
+    ch_stride: u32,
+    q_elems: u32,
+    kh: u32,
+    st: u32,
+    eps: f32,
+    bt: u32,
+) {
+    let gid = thread::index_1d().get();
+    let row = gid / 256;
+    let tid = gid % 256;
+    let kh = kh as usize;
+    let n = st as usize;
+    if row >= bt as usize * 2 * kh {
+        return;
+    }
+    let t = row / (2 * kh);
+    let r = row % (2 * kh);
+    if r < kh {
+        let xbase = t * ch_stride as usize + r * n;
+        let mut acc = 0.0f32;
+        let mut i = tid;
+        while i < n {
+            let v = unsafe { g_conv[xbase + i] };
+            acc += v * v;
+            i += 256;
+        }
+        let sum = block_sum_256(acc);
+        let mean = sum / n as f32;
+        let scale1 = 1.0 / (mean + eps / n as f32).sqrt();
+        let scale2 = 1.0 / (n as f32).sqrt();
+        let obase = (t * kh + r) * n;
+        i = tid;
+        while i < n {
+            unsafe { qn[obase + i] = g_conv[xbase + i] * scale1 * scale2 };
+            i += 256;
+        }
+    } else {
+        let head = r - kh;
+        let xbase = t * ch_stride as usize + q_elems as usize + head * n;
+        let mut acc = 0.0f32;
+        let mut i = tid;
+        while i < n {
+            let v = unsafe { g_conv[xbase + i] };
+            acc += v * v;
+            i += 256;
+        }
+        let sum = block_sum_256(acc);
+        let mean = sum / n as f32;
+        let scale1 = 1.0 / (mean + eps / n as f32).sqrt();
+        let scale2 = 1.0 / (n as f32).sqrt();
+        let obase = (t * kh + head) * n;
+        i = tid;
+        while i < n {
+            unsafe { kn[obase + i] = g_conv[xbase + i] * scale1 * scale2 };
+            i += 256;
+        }
+    }
+}
+
+/// Batched `gdn_recurrence`: one block per v-head (as the single-token
+/// kernel), looping positions inside. State is read/written per position ->
+/// bit-identical per position. `v` is read directly from `g_conv` at
+/// `p*ch_stride + v_off + h*st`.
+#[kernel]
+pub fn gdn_recurrence_batch(
+    state: &mut [f32],
+    qn: &[f32],
+    kn: &[f32],
+    g_conv: &[f32],
+    v_off: u32,
+    ch_stride: u32,
+    beta: &[f32],
+    g: &[f32],
+    out: &mut [f32],
+    st: u32,
+    kh: u32,
+    vh: u32,
+    bt: u32,
+) {
+    const ST: usize = 128;
+    const WARPS: usize = 8;
+    let gid = thread::index_1d().get();
+    let block = gid / 256;
+    let tid = gid % 256;
+    let warp = tid / 32;
+    let lane = tid % 32;
+    let h = block as u32;
+    if h >= vh {
+        return;
+    }
+    let hh = h as usize;
+    let khead = (h % kh) as usize;
+    let kh = kh as usize;
+    let vhu = vh as usize;
+    static mut SK: SharedArray<f32, ST> = SharedArray::UNINIT;
+    static mut SQ: SharedArray<f32, ST> = SharedArray::UNINIT;
+    static mut SV: SharedArray<f32, ST> = SharedArray::UNINIT;
+    static mut SB: SharedArray<f32, 2> = SharedArray::UNINIT;
+    let qscale = 1.0 / (st as f32).sqrt();
+    let rows = ST / WARPS;
+    let base = hh * ST * ST;
+    let mut p = 0;
+    while p < bt as usize {
+        let qrow = (p * kh + khead) * ST;
+        let vrow = p * ch_stride as usize + v_off as usize + hh * ST;
+        unsafe {
+            if tid < ST {
+                SK[tid] = kn[qrow + tid];
+                SQ[tid] = qn[qrow + tid];
+                SV[tid] = g_conv[vrow + tid];
+            }
+            if tid == 0 {
+                SB[0] = beta[p * vhu + hh];
+                SB[1] = g[p * vhu + hh].exp();
+            }
+        }
+        thread::sync_threads();
+        let beta_h = unsafe { SB[0] };
+        let decay = unsafe { SB[1] };
+        let k0 = unsafe { SK[lane] };
+        let k1 = unsafe { SK[lane + 32] };
+        let k2 = unsafe { SK[lane + 64] };
+        let k3 = unsafe { SK[lane + 96] };
+        let q0 = unsafe { SQ[lane] };
+        let q1 = unsafe { SQ[lane + 32] };
+        let q2 = unsafe { SQ[lane + 64] };
+        let q3 = unsafe { SQ[lane + 96] };
+        let mut r = 0;
+        while r < rows {
+            let j = warp * rows + r;
+            let row = base + j * ST;
+            let mut s0 = unsafe { state[row + lane] } * decay;
+            let mut s1 = unsafe { state[row + lane + 32] } * decay;
+            let mut s2 = unsafe { state[row + lane + 64] } * decay;
+            let mut s3 = unsafe { state[row + lane + 96] } * decay;
+            let sk = warp::reduce_sum_f32(s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3);
+            let vj = unsafe { SV[j] };
+            let d_j = (vj - sk) * beta_h;
+            s0 += k0 * d_j;
+            s1 += k1 * d_j;
+            s2 += k2 * d_j;
+            s3 += k3 * d_j;
+            let o = warp::reduce_sum_f32(s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3);
+            unsafe {
+                state[row + lane] = s0;
+                state[row + lane + 32] = s1;
+                state[row + lane + 64] = s2;
+                state[row + lane + 96] = s3;
+            }
+            if lane == 0 {
+                unsafe { out[p * vhu * ST + hh * ST + j] = o * qscale };
+            }
+            r += 1;
+        }
+        thread::sync_threads();
+        p += 1;
+    }
+}
+
+/// Batched `qk_prep`: block per (token, q head), pos = pos0 + token.
+#[kernel]
+pub fn qk_prep_batch(
+    qg: &mut [f32],
+    kk: &[f32],
+    kn: &mut [f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    pos0: u32,
+    theta_scale: f32,
+    eps: f32,
+    n_rot: u32,
+    n_head: u32,
+    n_kv: u32,
+    bt: u32,
+) {
+    const HD: usize = 256;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let nh = n_head as usize;
+    let nkv = n_kv as usize;
+    let t = blk / nh;
+    let h = blk % nh;
+    if t >= bt as usize {
+        return;
+    }
+    let pos = pos0 + t as u32;
+    let qbase = (t * nh + h) * 2 * HD;
+    static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
+    static mut SK: SharedArray<f32, HD> = SharedArray::UNINIT;
+    let q = unsafe { qg[qbase + tid] };
+    let qs = 1.0 / ((block_sum_256(q * q) / HD as f32) + eps).sqrt();
+    unsafe { SQ[tid] = q * qs * q_norm[tid] };
+    if h < nkv {
+        let kbase = (t * nkv + h) * HD;
+        let k = unsafe { kk[kbase + tid] };
+        let ks = 1.0 / ((block_sum_256(k * k) / HD as f32) + eps).sqrt();
+        unsafe { SK[tid] = k * ks * k_norm[tid] };
+    }
+    thread::sync_threads();
+    let half = (n_rot / 2) as usize;
+    if (tid as usize) < half {
+        let p = tid as usize;
+        let mut theta = pos as f32;
+        let mut j = 0;
+        while j < p {
+            theta *= theta_scale;
+            j += 1;
+        }
+        let c = theta.cos();
+        let s = theta.sin();
+        let x0 = unsafe { SQ[p] };
+        let x1 = unsafe { SQ[p + half] };
+        unsafe {
+            SQ[p] = x0 * c - x1 * s;
+            SQ[p + half] = x0 * s + x1 * c;
+        }
+        if h < nkv {
+            let y0 = unsafe { SK[p] };
+            let y1 = unsafe { SK[p + half] };
+            unsafe {
+                SK[p] = y0 * c - y1 * s;
+                SK[p + half] = y0 * s + y1 * c;
+            }
+        }
+    }
+    thread::sync_threads();
+    unsafe { qg[qbase + tid] = SQ[tid] };
+    if h < nkv {
+        let kbase = (t * nkv + h) * HD;
+        unsafe { kn[kbase + tid] = SK[tid] };
+    }
+}
+
+/// Batched `kv_append`: thread per (token, kv head, dim), row pos0 + token.
+#[kernel]
+pub fn kv_append_batch(
+    kn: &[f32],
+    vv: &[f32],
+    kv_k: &mut [u16],
+    kv_v: &mut [u16],
+    pos0: u32,
+    n_kv: u32,
+    head_dim: u32,
+    bt: u32,
+) {
+    let i = thread::index_1d().get();
+    let per = n_kv as usize * head_dim as usize;
+    if i < bt as usize * per {
+        let t = i / per;
+        let rem = i % per;
+        let base = (pos0 as usize + t) * per + rem;
+        let kf = cuda_device::convert::cvt_f16x2_f32(unsafe { kn[i] }, 0.0);
+        let vf = cuda_device::convert::cvt_f16x2_f32(unsafe { vv[i] }, 0.0);
+        unsafe {
+            kv_k[base] = (kf & 0xFFFF) as u16;
+            kv_v[base] = (vf & 0xFFFF) as u16;
+        }
+    }
+}
+
+/// Batched attention: block per (token, q head), body of `attend_dense`. If
+/// `cells` is empty the dense causal path is used with `n_cells = pos0+t+1`;
+/// otherwise `counts[t]` cells from `cells[t*width ..]`.
+#[kernel]
+pub fn attend_batch(
+    qg: &[f32],
+    kv_k: &[u16],
+    kv_v: &[u16],
+    cells: &[u32],
+    counts: &[u32],
+    out: &mut [f32],
+    pos0: u32,
+    width: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    bt: u32,
+) {
+    const HD: usize = 256;
+    const MAX_CELLS: usize = 2051;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let nh = n_head as usize;
+    let t = blk / nh;
+    let h = blk % nh;
+    if t >= bt as usize {
+        return;
+    }
+    let use_cells = cells.len() > 0;
+    let n_cells = if use_cells {
+        (unsafe { counts[t] }) as usize
+    } else {
+        pos0 as usize + t + 1
+    };
+    let kvh = (h / gqa_group as usize) as u32;
+    let kq_scale = 1.0 / (HD as f32).sqrt();
+    let qbase = (t * nh + h) * 2 * HD;
+    let obase = (t * nh + h) * HD;
+    let cbase = t * width as usize;
+    static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
+    static mut SCORES: SharedArray<f32, MAX_CELLS> = SharedArray::UNINIT;
+    unsafe { SQ[tid] = qg[qbase + tid] };
+    thread::sync_threads();
+    let warp = (tid / 32) as usize;
+    let lane = tid % 32;
+    let mut c = warp;
+    while c < n_cells {
+        let cc = if use_cells {
+            (unsafe { cells[cbase + c] }) as usize
+        } else {
+            c
+        };
+        let mut partial = 0.0f32;
+        let mut j = 0;
+        while j < 8 {
+            let d = lane * 8 + j;
+            let kb = unsafe { kv_k[cc * n_kv as usize * HD + kvh as usize * HD + d] };
+            let kf = cuda_device::convert::cvt_f32_f16x2_lo(kb as u32);
+            partial += unsafe { SQ[d] } * kf;
+            j += 1;
+        }
+        let dot = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            unsafe { SCORES[c] = dot * kq_scale };
+        }
+        c += 8;
+    }
+    thread::sync_threads();
+    let mut m = f32::MIN;
+    let mut i = tid;
+    while i < n_cells {
+        m = m.max(unsafe { SCORES[i] });
+        i += 256;
+    }
+    let m = block_max_256(m);
+    i = tid;
+    while i < n_cells {
+        unsafe { SCORES[i] = (unsafe { SCORES[i] } - m).exp() };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut sum = 0.0f32;
+    i = tid;
+    while i < n_cells {
+        sum += unsafe { SCORES[i] };
+        i += 256;
+    }
+    let sum = block_sum_256(sum);
+    i = tid;
+    while i < n_cells {
+        unsafe { SCORES[i] = unsafe { SCORES[i] } / sum };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut acc = 0.0f32;
+    let mut c = 0;
+    while c < n_cells {
+        let p = unsafe { SCORES[c] };
+        let cc = if use_cells {
+            (unsafe { cells[cbase + c] }) as usize
+        } else {
+            c
+        };
+        let vb = unsafe { kv_v[cc * n_kv as usize * HD + kvh as usize * HD + tid] };
+        let vf = cuda_device::convert::cvt_f32_f16x2_lo(vb as u32);
+        acc += p * vf;
+        c += 1;
+    }
+    let gate = unsafe { qg[qbase + HD + tid] };
+    unsafe { out[obase + tid] = acc * (1.0 / (1.0 + (-gate).exp())) };
+}
+
+/// Batched `rope`: thread per (token, head) row, pos = pos0 + token.
+#[kernel]
+pub fn rope_batch(
+    x: &mut [f32],
+    head_dim: u32,
+    n_rot: u32,
+    pos0: u32,
+    heads_per_token: u32,
+    theta_scale: f32,
+    bt: u32,
+) {
+    let h = thread::index_1d().get();
+    let hpt = heads_per_token as usize;
+    if h < bt as usize * hpt {
+        let t = h / hpt;
+        let pos = pos0 + t as u32;
+        let base = h * head_dim as usize;
+        let half = (n_rot / 2) as usize;
+        let mut theta = pos as f32;
+        let mut p = 0;
+        while p < half {
+            let c = theta.cos();
+            let s = theta.sin();
+            let x0 = unsafe { x[base + p] };
+            let x1 = unsafe { x[base + p + half] };
+            unsafe {
+                x[base + p] = x0 * c - x1 * s;
+                x[base + p + half] = x0 * s + x1 * c;
+            }
+            theta *= theta_scale;
+            p += 1;
+        }
+    }
+}
+
+/// Batched router top-k + renormalise (no doorbell/log publication): block per
+/// token, body of `moe_router_topk`. `sel`/`weights` are `[bt][k]`.
+#[kernel]
+pub fn moe_router_topk_batch(
+    logits: &[f32],
+    sel: &mut [u32],
+    weights: &mut [f32],
+    n: u32,
+    k: u32,
+    bt: u32,
+) {
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    if blk >= bt as usize {
+        return;
+    }
+    let base = blk * n as usize;
+    let sbase = blk * k as usize;
+    let lane = warp::lane_id();
+    let mut bv = f32::NEG_INFINITY;
+    let mut bi: u32 = u32::MAX;
+    if (tid as u32) < n {
+        bv = unsafe { logits[base + tid] };
+        bi = tid as u32;
+    }
+    static mut WV: SharedArray<f32, 8> = SharedArray::UNINIT;
+    static mut WI: SharedArray<u32, 8> = SharedArray::UNINIT;
+    static mut WIN: SharedArray<u32, 1> = SharedArray::UNINIT;
+    let n_sel = k as usize;
+    let mut s = 0;
+    while s < n_sel {
+        let mut rv = bv;
+        let mut ri = bi;
+        let mut delta = 16u32;
+        while delta >= 1 {
+            let ov = f32::from_bits(warp::shuffle_down_sync(u32::MAX, rv.to_bits(), delta));
+            let oi = warp::shuffle_down_sync(u32::MAX, ri, delta);
+            if lane + delta < 32 && beats(ov, oi, rv, ri) {
+                rv = ov;
+                ri = oi;
+            }
+            delta /= 2;
+        }
+        if lane == 0 {
+            unsafe {
+                WV[tid / 32] = rv;
+                WI[tid / 32] = ri;
+            }
+        }
+        thread::sync_threads();
+        if tid == 0 {
+            let mut wv = f32::NEG_INFINITY;
+            let mut wi = u32::MAX;
+            let mut w = 0;
+            while w < 8 {
+                let cv = unsafe { WV[w] };
+                let ci = unsafe { WI[w] };
+                if beats(cv, ci, wv, wi) {
+                    wv = cv;
+                    wi = ci;
+                }
+                w += 1;
+            }
+            unsafe {
+                WIN[0] = wi;
+                sel[sbase + s] = wi;
+            }
+        }
+        thread::sync_threads();
+        let win = unsafe { WIN[0] };
+        if bi == win {
+            bi = u32::MAX;
+        }
+        thread::sync_threads();
+        s += 1;
+    }
+    if tid == 0 {
+        let mut wsum = 0.0f32;
+        let mut q = 0;
+        while q < n_sel {
+            let eid = unsafe { sel[sbase + q] } as usize;
+            wsum += unsafe { logits[base + eid] };
+            q += 1;
+        }
+        let denom = if wsum > 6.103515625e-5 { wsum } else { 6.103515625e-5 };
+        q = 0;
+        while q < n_sel {
+            let eid = unsafe { sel[sbase + q] } as usize;
+            unsafe { weights[sbase + q] = logits[base + eid] / denom };
+            q += 1;
+        }
+    }
+}
+
+/// Batched fused gate+up+silu (Q4_K): `entries[e] = tok * 8 + slot` (sorted by
+/// expert for locality). Same body as `moe_gateup_silu_q4k`; output
+/// `act[entry * 512 + row]`.
+#[kernel]
+pub fn moe_gateup_silu_q4k_batch(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    x: &[f32],
+    act: &mut [f32],
+    entries: &[u32],
+) {
+    const SB: usize = 8;
+    const ROWS: usize = 512;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 144;
+    const NEXP: usize = 8;
+    const NIN: usize = 2048;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let ei = blk / BPE;
+    if ei >= entries.len() {
+        return;
+    }
+    let row = (blk % BPE) * RPB + tid / 32;
+    let entry = entries[ei] as usize;
+    let eid = unsafe { sel[entry] } as usize;
+    let tok = entry / NEXP;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
+    let xr = unsafe { core::slice::from_raw_parts(x.as_ptr().add(tok * NIN), NIN) };
+    let ro = row * SB * 144;
+    let pg = warp::reduce_sum_f32(q4k_row_dot(w, ro, xr, lane, SB));
+    let pu = warp::reduce_sum_f32(q4k_row_dot(u, ro, xr, lane, SB));
+    if lane == 0 {
+        unsafe { act[entry * ROWS + row] = pg * (1.0 / (1.0 + (-pg).exp())) * pu };
+    }
+}
+
+/// Batched fused gate+up+silu (IQ4_XS), geometry as `moe_gateup_silu_q4k_batch`.
+#[kernel]
+pub fn moe_gateup_silu_iq4xs_batch(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    x: &[f32],
+    act: &mut [f32],
+    entries: &[u32],
+) {
+    const SB: usize = 8;
+    const ROWS: usize = 512;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 136;
+    const NEXP: usize = 8;
+    const NIN: usize = 2048;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let ei = blk / BPE;
+    if ei >= entries.len() {
+        return;
+    }
+    let row = (blk % BPE) * RPB + tid / 32;
+    let entry = entries[ei] as usize;
+    let eid = unsafe { sel[entry] } as usize;
+    let tok = entry / NEXP;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
+    let xr = unsafe { core::slice::from_raw_parts(x.as_ptr().add(tok * NIN), NIN) };
+    let ro = row * SB * 136;
+    let pg = warp::reduce_sum_f32(iq4xs_row_dot(w, ro, xr, lane, SB));
+    let pu = warp::reduce_sum_f32(iq4xs_row_dot(u, ro, xr, lane, SB));
+    if lane == 0 {
+        unsafe { act[entry * ROWS + row] = pg * (1.0 / (1.0 + (-pg).exp())) * pu };
+    }
+}
+
+/// Batched fused gate+up+silu (Q5_K), geometry as `moe_gateup_silu_q4k_batch`.
+#[kernel]
+pub fn moe_gateup_silu_q5k_batch(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    x: &[f32],
+    act: &mut [f32],
+    entries: &[u32],
+) {
+    const SB: usize = 8;
+    const ROWS: usize = 512;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 176;
+    const NEXP: usize = 8;
+    const NIN: usize = 2048;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let ei = blk / BPE;
+    if ei >= entries.len() {
+        return;
+    }
+    let row = (blk % BPE) * RPB + tid / 32;
+    let entry = entries[ei] as usize;
+    let eid = unsafe { sel[entry] } as usize;
+    let tok = entry / NEXP;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
+    let xr = unsafe { core::slice::from_raw_parts(x.as_ptr().add(tok * NIN), NIN) };
+    let ro = row * SB * 176;
+    let pg = warp::reduce_sum_f32(q5k_row_dot(w, ro, xr, lane, SB));
+    let pu = warp::reduce_sum_f32(q5k_row_dot(u, ro, xr, lane, SB));
+    if lane == 0 {
+        unsafe { act[entry * ROWS + row] = pg * (1.0 / (1.0 + (-pg).exp())) * pu };
+    }
+}
+
+/// Batched fused down-proj (Q5_K): `xa = act[entry*512..]`, output
+/// `contribs[entry * 2048 + row]`.
+#[kernel]
+pub fn moe_down_q5k_batch(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    act: &[f32],
+    contribs: &mut [f32],
+    entries: &[u32],
+) {
+    const SB: usize = 2;
+    const ROWS: usize = 2048;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 176;
+    const NIN: usize = SB * 256;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let ei = blk / BPE;
+    if ei >= entries.len() {
+        return;
+    }
+    let row = (blk % BPE) * RPB + tid / 32;
+    let entry = entries[ei] as usize;
+    let eid = unsafe { sel[entry] } as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
+    let xa = unsafe { core::slice::from_raw_parts(act.as_ptr().add(entry * NIN), NIN) };
+    let pd = warp::reduce_sum_f32(q5k_row_dot(w, row * SB * 176, xa, lane, SB));
+    if lane == 0 {
+        unsafe { contribs[entry * ROWS + row] = pd };
+    }
+}
+
+/// Batched fused down-proj (Q6_K), geometry as `moe_down_q5k_batch`.
+#[kernel]
+pub fn moe_down_q6k_batch(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    act: &[f32],
+    contribs: &mut [f32],
+    entries: &[u32],
+) {
+    const SB: usize = 2;
+    const ROWS: usize = 2048;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 210;
+    const NIN: usize = SB * 256;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let ei = blk / BPE;
+    if ei >= entries.len() {
+        return;
+    }
+    let row = (blk % BPE) * RPB + tid / 32;
+    let entry = entries[ei] as usize;
+    let eid = unsafe { sel[entry] } as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
+    let xa = unsafe { core::slice::from_raw_parts(act.as_ptr().add(entry * NIN), NIN) };
+    let pd = warp::reduce_sum_f32(q6k_row_dot(w, row * SB * 210, xa, lane, SB));
+    if lane == 0 {
+        unsafe { contribs[entry * ROWS + row] = pd };
+    }
+}

@@ -83,6 +83,148 @@ fn kernel_microbench() {
         }
     }
 
+    // ---- batched q8_gemm: same shapes at bt tokens vs q8_gemv per token
+    {
+        let shapes = [
+            (8192usize, 8u32, "q8_gemm hc_up 8192x256"),
+            (8192, 64, "q8_gemm attn_q 8192x2048"),
+            (4096, 64, "q8_gemm gdn_z 4096x2048"),
+            (2048, 128, "q8_gemm attn_out/ssm_out 2048x4096"),
+            (256, 256, "q8_gemm hc_down 256x8192"),
+            (2048, 16, "q8_gemm shexp_down 2048x512"),
+            (512, 64, "q8_gemm k/v 512x2048"),
+        ];
+        for bt in [1usize, 8, 16] {
+            for (rows, nb, label) in shapes {
+                let wbytes = rows * nb as usize * 34;
+                let w = DeviceBuffer::<u8>::zeroed(&gpu.stream, wbytes).expect("w");
+                let x = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * nb as usize * 32).expect("x");
+                let mut out = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * rows).expect("out");
+                for _ in 0..3 {
+                    kernels
+                        .q8_gemm(&gpu, &w, &x, &mut out, nb, rows as u32, bt as u32)
+                        .expect("q8_gemm");
+                }
+                let iters = 30;
+                let e0 = ev(&gpu);
+                let e1 = ev(&gpu);
+                e0.record(&gpu.stream).expect("rec");
+                for _ in 0..iters {
+                    kernels
+                        .q8_gemm(&gpu, &w, &x, &mut out, nb, rows as u32, bt as u32)
+                        .expect("q8_gemm");
+                }
+                e1.record(&gpu.stream).expect("rec");
+                let ms = e0.elapsed_ms(&e1).expect("elapsed");
+                let us = ms as f64 * 1000.0 / iters as f64;
+                eprintln!(
+                    "{label:44} bt={bt:2} {us:9.2} us  w {:.1} GB/s  per-tok {:.2} us",
+                    wbytes as f64 / (us * 1e3),
+                    us / bt as f64
+                );
+            }
+        }
+    }
+
+    // ---- batched MoE kernels: bt=16 tokens (128 entries) over 32 experts
+    {
+        const NEXP: usize = 32;
+        const BT: usize = 16;
+        const K: usize = 8;
+        let (gsb, dsb) = (144usize, 176usize);
+        let gbytes = 512 * 8 * gsb;
+        let dbytes = 2048 * 2 * dsb;
+        let mut keep: Vec<DeviceBuffer<u8>> = Vec::new();
+        let mut table_vals = vec![0u64; 256 * 3];
+        for e in 0..NEXP {
+            let gate = DeviceBuffer::<u8>::zeroed(&gpu.stream, gbytes).expect("g");
+            let up = DeviceBuffer::<u8>::zeroed(&gpu.stream, gbytes).expect("u");
+            let down = DeviceBuffer::<u8>::zeroed(&gpu.stream, dbytes).expect("d");
+            table_vals[e * 3] = gate.cu_deviceptr();
+            table_vals[e * 3 + 1] = up.cu_deviceptr();
+            table_vals[e * 3 + 2] = down.cu_deviceptr();
+            keep.push(gate);
+            keep.push(up);
+            keep.push(down);
+        }
+        let table = DeviceBuffer::from_host(&gpu.stream, &table_vals).expect("table");
+        let sel_ids: Vec<u32> = (0..BT * K).map(|i| ((i * 37) % NEXP) as u32).collect();
+        let sel = DeviceBuffer::from_host(&gpu.stream, &sel_ids).expect("sel");
+        let mut entries: Vec<u32> = (0..(BT * K) as u32).collect();
+        entries.sort_by_key(|&e| sel_ids[e as usize]);
+        let entries_d = DeviceBuffer::from_host(&gpu.stream, &entries).expect("entries");
+        let x = DeviceBuffer::<f32>::zeroed(&gpu.stream, BT * 2048).expect("x");
+        let mut act = DeviceBuffer::<f32>::zeroed(&gpu.stream, BT * K * 512).expect("act");
+        let mut contribs =
+            DeviceBuffer::<f32>::zeroed(&gpu.stream, BT * K * 2048).expect("contribs");
+        let n_entries = (BT * K) as u32;
+        let time = |launch: &dyn Fn(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
+                    act: &mut DeviceBuffer<f32>,
+                    contribs: &mut DeviceBuffer<f32>|
+         -> f64 {
+            for _ in 0..3 {
+                launch(act, contribs);
+            }
+            let e0 = ev(&gpu);
+            let e1 = ev(&gpu);
+            e0.record(&gpu.stream).expect("rec");
+            for _ in 0..20 {
+                launch(act, contribs);
+            }
+            e1.record(&gpu.stream).expect("rec");
+            let ms = e0.elapsed_ms(&e1).expect("elapsed");
+            ms as f64 * 1000.0 / 20.0
+        };
+        let us = time(
+            &|act, _contribs| {
+                kernels
+                    .moe_gateup_silu_q4k_batch(
+                        &gpu,
+                        &table,
+                        &sel,
+                        0,
+                        NEXP as u32,
+                        &x,
+                        act,
+                        &entries_d,
+                        n_entries,
+                        BT as u32,
+                    )
+                    .expect("gateup batch");
+            },
+            &mut act,
+            &mut contribs,
+        );
+        eprintln!(
+            "moe_gateup_silu_q4k_batch (bt=16, 128 entries, 32 experts) {us:9.2} us  ({:.1} us/token)",
+            us / BT as f64
+        );
+        let us = time(
+            &|act, contribs| {
+                kernels
+                    .moe_down_q5k_batch(
+                        &gpu,
+                        &table,
+                        &sel,
+                        0,
+                        NEXP as u32,
+                        act,
+                        contribs,
+                        &entries_d,
+                        n_entries,
+                        BT as u32,
+                    )
+                    .expect("down batch");
+            },
+            &mut act,
+            &mut contribs,
+        );
+        eprintln!(
+            "moe_down_q5k_batch  (bt=16, 128 entries, 32 experts) {us:9.2} us  ({:.1} us/token)",
+            us / BT as f64
+        );
+    }
+
     // ---- fused MoE kernels: 8 experts, real geometry
     {
         const NEXP: usize = 8;
