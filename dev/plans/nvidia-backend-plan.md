@@ -409,7 +409,11 @@ prefill: +1% long decode, neutral bench, measured 44% fewer misses under cache
 overflow), and
 `gemv-coalescing-plan.md` (P8, warp-per-element dequant gemv: cold bench 12.91
 -> 16.91 tok/s on GPU1, kernel time 50.95 -> 29.82 ms/step, +18% on GPU0).
-Between them sits P7, QSA device selection (see its section below). P5d (CUDA graphs)
+Between them sits P7, QSA device selection (see its section below). Planned next is
+`expert-slot-graphs-plan.md` (P10: per-layer expert slabs plus a device-resolved
+pointer table, so residency stops being decided inside a layer, which is the
+prerequisite for graph capture and for removing the 41 per-layer host syncs).
+P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,
 not stalled - so its follow-up on this card is reducing H2D bytes (cache
