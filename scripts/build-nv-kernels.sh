@@ -22,7 +22,12 @@ export PATH="$CUDA_TOOLKIT_PATH/bin:$PATH"
 # point the crate at the configured checkout
 sed -i "s|path = \"[^\"]*/cuda-oxide/crates/cuda-device\"|path = \"$CUDA_OXIDE_ROOT/cuda-oxide/crates/cuda-device\"|" Cargo.toml
 
-cargo-oxide build --arch "$ARCH" -- --release
+# --unchecked-indexing: elides the per-access bounds checks cuda-oxide otherwise
+# emits in every kernel (get_unchecked contract: the host launchers validate every
+# buffer length and the kernels guard their own indices). Validated with
+# compute-sanitizer memcheck over the kernel suite; see
+# dev/plans/kernel-efficiency-plan.md.
+cargo-oxide build --arch "$ARCH" --unchecked-indexing -- --release
 mkdir -p artifact
 # artifact name without the underscore (qwen4_sm89.ptx)
 NAME="qwen4_$(echo "$ARCH" | tr -d '_')"

@@ -1,0 +1,101 @@
+# Kernel-efficiency pass (P12)
+
+Status: in progress. Starts after P10d (`5427f3e`).
+
+## Where the time goes now
+
+Post-P10d measurement (GPU1 4060 Ti x2, `nsys` 120 tokens, warm profile):
+
+- Wall: ~45 ms/token (25 tok/s). Kernels 28.0 ms/token, `moe_wait` spin the rest.
+- P8 left `q8_gemv` at 59% of kernel time (16.4 ms/token) and nothing else above
+  3 ms/token. The `q8_gemv` shapes per token are a fixed set (rows, nb n_embd-blocks,
+  seg K-split), all Q8_0:
+
+| shape (rows, nb, seg) | grid | calls/tok | bytes/call | what |
+|---|---:|---:|---:|---|
+| 8192, 8, 1 | 1024 | 82 | 2.23 MB | HC up (attn + ffn) |
+| 8192, 64, 1 | 1024 | 10 | 17.8 MB | attn q+gate |
+| 8192, 64, 1 | 1024 | 30 | 17.8 MB | GDN qkv |
+| 4096, 64, 1 | 512 | 30 | 8.9 MB | GDN z |
+| 2048, 128, 1 | 256 | 40 | 8.9 MB | attn output + GDN ssm_out |
+| 2048, 16, 1 | 256 | 41 | 1.11 MB | shexp down |
+| 256, 256, 4 | 128 | 82 | 2.23 MB | HC down |
+| 512, 64, 2 | 128 | 102 | 1.11 MB | attn k/v + shexp gate/up |
+| 4, 256, 8 | 4 | 82 | 34.8 KB | HC inject |
+| 32, 64, 8 | 32 | 60 | 70 KB | GDN beta/alpha |
+| 248320, 64, 1 | 31040 | 1 | 540 MB | lm_head |
+
+Total Q8_0 weight bytes read per token: **2.41 GB**. At GPU1's 288 GB/s that is
+8.4 ms; measured 16.4 ms (147 GB/s, 51% of peak) before this pass.
+
+Decode still has an exposed demand-upload wait on GPU1 (~14 ms/token steady state,
+`moe_wait` p90 1.2 ms) because its link is x2; on GPU0 the same wait is ~2.6 ms.
+That is the transfer-path lever (P10 plan follow-up), separate from kernels.
+
+## 1. Unchecked kernel indexing (DONE)
+
+The first look at the PTX explained the 51%: cuda-oxide emits a bounds check and a
+`trap; exit;` for **every** slice index (Lean `#[verify]` proofs are unavailable
+here - elan/lake not installed). `q8_gemv` was 435 PTX lines with 21 traps and
+`moe_gateup_silu_q4k` 347 lines with 6; the 45 kernels had 307 trap sites in
+total. Each access paid a compare+branch, and it also blocked the backend from
+optimising the loops.
+
+Fix: `cargo-oxide build --unchecked-indexing` in `scripts/build-nv-kernels.sh`.
+That is cuda-oxide's documented `get_unchecked` contract for the whole build
+(including `#[device]` helpers). 307 traps -> 7, and those 7 are division/rem
+checks (`rem.u64` on a runtime `n`), not slice bounds. `q8_gemv` 435 -> 251 lines,
+the 4-block unroll is now 8 scale loads + 4 payload loads + 4 `x` loads + 8 cvt +
+4 mul + 4 fma with no branches.
+
+Safety: every launcher validates buffer lengths host-side
+(`q8_gemv`: `w >= rows*nb*34`, `x >= nb*32`), and the kernels keep their own
+explicit range guards (`if valid`, `if b < status.len()`, `if i < total`). The
+trust-me contract is recorded in the build script comment. Validated with
+`compute-sanitizer --tool memcheck` over the whole `nvidia_kernels` suite
+(16 tests, 0 errors).
+
+Result (alternating A/B, same session, 250-token warm profile):
+
+| case | checked | unchecked | delta |
+|---|---|---|---|
+| GPU0 warm 250 | 42.88 / 43.12 / 42.43 | **59.71 / 61.46 / 59.50** | **+39%** |
+| GPU1 warm 250 | 25.29 / 25.30 / 24.92 | **32.00 / 32.03 / 31.10** | **+27%** |
+
+Kernel time per token (GPU1, nsys 120 tokens): `q8_gemv` 16.4 -> 11.3 ms
+(lm_head 2.98 -> 2.18 ms = **248 GB/s, 86% of peak**; the 4096x64 shape
+243 GB/s = 97% of peak), `moe_gateup_silu_q4k` 2.65 -> 1.34 ms, `f32_gemv`
+0.78 -> 0.36 ms, `moe_down_q5k` 1.30 -> 1.03 ms, `moe_gateup_silu_q5k`
+0.96 -> 0.59 ms. Total non-wait kernel time 28.0 -> 19.5 ms/token.
+
+Token-exact: `scripts/parity.sh` on GPU0 and GPU1, `nvidia_forward` lockstep
+(max|dlogit| 2e-4), `nvidia_kernels` 16, `nvidia_load` 2.
+
+## 2. Remaining kernel work (ranked by measured time/token, GPU1)
+
+1. `gdn_recurrence` 2.40 ms/token (30 calls x 76 us, grid 16 = 4096 threads).
+   Unchanged in relative terms since P4 and now the second-largest kernel.
+2. `moe_gateup_silu_*` + `moe_down_*` 3.66 ms/token total (q4k 1.34, down_q5k
+   1.03, gateup_q5k 0.59, iq4xs 0.44, down_q6k 0.26). Expert bytes read are
+   ~0.62 GB/token, so 3.66 ms is ~170 GB/s.
+3. `q8_gemv` 11.3 ms/token (2.41 GB, 213 GB/s = 74%): the big shapes are at
+   86-97% of peak, so the left-over is the 82 HC up/down calls (11.4 us p50
+   each, still with a fat tail from H2D contention), the two 16-bit scale byte
+   loads in the inner loop, and 162 small launches/token (`inject` grid 4 and
+   `beta/alpha` grid 32 are launch-latency bound at 4.5/2.1 us).
+4. `moe_router_topk` 0.51 ms/token (41 x 12.8 us) - includes the mapped-memory
+   publication (10 host-visible stores + system fence).
+5. Elementwise/small kernels: `f32_gemv` 0.36, `bf16_gemv` 0.23,
+   `hc_grouped_norm` 0.17, `attend_dense` 0.11 - not worth touching yet.
+
+Beyond kernels, the exposed upload wait (GPU1 ~14 ms/token, GPU0 ~2.6 ms) is the
+transfer-path follow-up, and P10e (whole-token graph) would remove ~0.4 ms/token
+of launch overhead.
+
+## Method / gates
+
+- `scripts/bench.sh` A/B same-session alternating binaries, 250-token warm
+  profile on both cards; `scripts/util.sh` for busy fraction.
+- `nsys` kernel sum for attribution; `ncu` when a kernel's bottleneck is unclear.
+- Gates for every change: fmt, clippy default+nvidia, lib tests, kernel/load/
+  forward suites, parity on GPU0 and GPU1, PTX regenerated.

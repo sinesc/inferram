@@ -421,7 +421,11 @@ pins for eviction, no per-layer host sync left in a token. Throughput is neutral
 the remaining decode stall is the exposed upload wait (~2.6 ms/token on GPU0,
 measured with `INFERRAM_NVIDIA_NOWAIT`), not host serialisation, so the
 kernel-efficiency pass is the next lever and P10e (graphs) would reclaim the ~0.4
-ms/token the extra launches cost).
+ms/token the extra launches cost). **P12 (kernel-efficiency) started** with
+`kernel-efficiency-plan.md`: enabling cuda-oxide's `--unchecked-indexing` (the
+bounds checks it emits per slice access were ~half the instructions of every
+kernel) gave GPU0 +39% and GPU1 +27% with token-exact parity and a clean
+compute-sanitizer run; kernel time per token 28.0 -> 19.5 ms on GPU1.
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,
