@@ -71,21 +71,39 @@ Kernel time per token (GPU1, nsys 120 tokens): `q8_gemv` 16.4 -> 11.3 ms
 Token-exact: `scripts/parity.sh` on GPU0 and GPU1, `nvidia_forward` lockstep
 (max|dlogit| 2e-4), `nvidia_kernels` 16, `nvidia_load` 2.
 
-## 2. Remaining kernel work (ranked by measured time/token, GPU1)
+## 2. `gdn_recurrence` row layout (DONE)
 
-1. `gdn_recurrence` 2.40 ms/token (30 calls x 76 us, grid 16 = 4096 threads).
-   Unchanged in relative terms since P4 and now the second-largest kernel.
-2. `moe_gateup_silu_*` + `moe_down_*` 3.66 ms/token total (q4k 1.34, down_q5k
-   1.03, gateup_q5k 0.59, iq4xs 0.44, down_q6k 0.26). Expert bytes read are
-   ~0.62 GB/token, so 3.66 ms is ~170 GB/s.
-3. `q8_gemv` 11.3 ms/token (2.41 GB, 213 GB/s = 74%): the big shapes are at
+2.40 ms/token (30 calls x 76 us, grid 16) made it the second-largest kernel. The
+old mapping was one thread per state row (j) looping over the 128 columns (i), so
+a warp's 32 lanes touched 32 cache lines 512 bytes apart (uncoalesced), the state
+was read and written **twice** per token, and only 16 blocks were launched.
+
+New mapping: one block per v-head (32 blocks), 8 warps per block, each warp owns a
+contiguous chunk of `st/8` rows, each lane four columns (lane, +32, +64, +96). A
+row is loaded into four registers, decayed, dotted against k (warp reduce), updated
+in place with `k * d_j`, dotted against q (warp reduce) and stored **once**. k/q/v
+are staged in shared memory per head, beta and exp(g) in a 2-word shared slot.
+
+| case | before | after | delta |
+|---|---|---|---|
+| GPU1 warm 250 | 31.28 / 30.60 / 31.66 | **33.54 / 33.33 / 33.73** | **+7.2%** |
+| GPU0 warm 250 | 61.61 / 60.98 / 61.08 | **67.25 / 67.67 / 67.24** | **+9.2%** |
+
+`gdn_step_matches_cpu` passes, forward lockstep token-exact, parity on both cards.
+
+## 3. Remaining kernel work (ranked by measured time/token, GPU1)
+
+1. `q8_gemv` 11.3 ms/token (2.41 GB, 213 GB/s = 74%): the big shapes are at
    86-97% of peak, so the left-over is the 82 HC up/down calls (11.4 us p50
    each, still with a fat tail from H2D contention), the two 16-bit scale byte
    loads in the inner loop, and 162 small launches/token (`inject` grid 4 and
    `beta/alpha` grid 32 are launch-latency bound at 4.5/2.1 us).
-4. `moe_router_topk` 0.51 ms/token (41 x 12.8 us) - includes the mapped-memory
+2. `moe_gateup_silu_*` + `moe_down_*` 3.66 ms/token total (q4k 1.34, down_q5k
+   1.03, gateup_q5k 0.59, iq4xs 0.44, down_q6k 0.26). Expert bytes read are
+   ~0.62 GB/token, so 3.66 ms is ~170 GB/s.
+3. `moe_router_topk` 0.51 ms/token (41 x 12.8 us) - includes the mapped-memory
    publication (10 host-visible stores + system fence).
-5. Elementwise/small kernels: `f32_gemv` 0.36, `bf16_gemv` 0.23,
+4. Elementwise/small kernels: `f32_gemv` 0.36, `bf16_gemv` 0.23,
    `hc_grouped_norm` 0.17, `attend_dense` 0.11 - not worth touching yet.
 
 Beyond kernels, the exposed upload wait (GPU1 ~14 ms/token, GPU0 ~2.6 ms) is the

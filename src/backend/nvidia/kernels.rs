@@ -1192,7 +1192,9 @@ impl NvKernels {
         {
             return Err(ModelError("gdn_recurrence: bad shapes".into()));
         }
-        let blocks = (vh / 2) as u32;
+        // one block per v-head (8 warps, each warp owns st/8 rows), see the
+        // kernel's layout comment
+        let blocks = vh as u32;
         let mut p_s = state.cu_deviceptr();
         let mut p_sl = state.len();
         let mut p_qn = qn.cu_deviceptr();

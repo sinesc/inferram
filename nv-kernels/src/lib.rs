@@ -1005,14 +1005,20 @@ pub fn gdn_beta_g(
     }
 }
 
-/// The delta-rule recurrence for one decode token, two v-heads per 256-thread
-/// block (128 rows each). Per row j of head h's state (layout
+/// The delta-rule recurrence for one decode token: one block per v-head, eight
+/// warps per block, each warp owning a contiguous chunk of rows (`st / 8`) and
+/// each lane four columns of every row (lane, lane+32, lane+64, lane+96).
+///
+/// A row is held in four registers between the `sk` dot and the rank-1 update,
+/// so the state is read and written **once** per token instead of twice, and
+/// lane-adjacent columns make the loads/stores coalesced (the earlier
+/// one-thread-per-row mapping strided a warp's 32 lanes by `st` floats, touching
+/// 32 cache lines per instruction). Per row j of head h (layout
 /// S[h*st*st + j*st + i], i contiguous):
 ///   decay: S *= exp(g[h]);  sk_j = dot(row_j, k);  d_j = (v_j - sk_j)*beta
 ///   S[j] += k * d_j;  o_j = dot(S[j], q) * (1/sqrt(st))
-/// Rows are disjoint per thread, so the fused passes match the CPU's op
-/// order (only exp differs by ~1 ULP). qn/kn are indexed by h % kh (GDN
-/// head sharing); vv/beta/g by h. st must be 128.
+/// qn/kn are indexed by h % kh (GDN head sharing); vv/beta/g by h. st must be
+/// 128 (the host launcher enforces it).
 #[kernel]
 pub fn gdn_recurrence(
     state: &mut [f32],
@@ -1027,70 +1033,86 @@ pub fn gdn_recurrence(
     vh: u32,
 ) {
     const ST: usize = 128;
+    const WARPS: usize = 8;
     let gid = thread::index_1d().get();
     let block = gid / 256;
     let tid = gid % 256;
-    let hl = tid / ST; // which of the two heads in this block
-    let j = tid % ST; // the row this thread owns
-    let h = (block * 2 + hl) as u32;
-    if h < vh {
-        let khead = (h % kh) as usize;
-        // stage q/k/v for both heads in this block: every thread stages its
-        // own head's slice (thread tid -> head hl = tid/128, dim j = tid%128)
-        static mut SK: SharedArray<f32, { 2 * ST }> = SharedArray::UNINIT;
-        static mut SQ: SharedArray<f32, { 2 * ST }> = SharedArray::UNINIT;
-        static mut SV: SharedArray<f32, { 2 * ST }> = SharedArray::UNINIT;
-        static mut SC: SharedArray<f32, 4> = SharedArray::UNINIT; // [beta0,g0,beta1,g1]
-        // SAFETY: kn/qn have kh*st, vv vh*st elements; h < vh checked above
-        unsafe {
-            SK[hl * ST + j] = kn[khead * ST + j];
-            SQ[hl * ST + j] = qn[khead * ST + j];
-            SV[hl * ST + j] = vv[h as usize * ST + j];
+    let warp = tid / 32;
+    let lane = tid % 32;
+    let h = block as u32;
+    if h >= vh {
+        return;
+    }
+    let hh = h as usize;
+    let khead = (h % kh) as usize;
+    static mut SK: SharedArray<f32, ST> = SharedArray::UNINIT;
+    static mut SQ: SharedArray<f32, ST> = SharedArray::UNINIT;
+    static mut SV: SharedArray<f32, ST> = SharedArray::UNINIT;
+    static mut SB: SharedArray<f32, 2> = SharedArray::UNINIT; // [beta, exp(g)]
+    // SAFETY: kn/qn have kh*st elements, vv/beta/g have vh elements, h < vh
+    unsafe {
+        if tid < ST {
+            SK[tid] = kn[khead * ST + tid];
+            SQ[tid] = qn[khead * ST + tid];
+            SV[tid] = vv[hh * ST + tid];
         }
-        if tid < 2 {
-            let hh = (block * 2 + tid) as u32;
-            // SAFETY: hh < vh (host rejects odd vh); beta/g have vh elements
-            unsafe {
-                SC[tid * 2] = beta[hh as usize];
-                SC[tid * 2 + 1] = g[hh as usize].exp();
-            }
+        if tid == 0 {
+            SB[0] = beta[hh];
+            SB[1] = g[hh].exp();
         }
-        thread::sync_threads();
-        let decay = unsafe { SC[hl * 2 + 1] };
-        let beta_h = unsafe { SC[hl * 2] };
-        let k_base = hl * ST;
-        let q_base = hl * ST;
-        let v_base = hl * ST;
-        // SAFETY: h < vh; state slice for head h is st*st elements
-        let s_base = unsafe { h as usize * ST * ST + j * ST };
-        // decay + sk_j in one pass (row j only depends on itself)
-        let mut sk = 0.0f32;
-        let mut i = 0;
-        while i < ST {
-            // SAFETY: i < ST; s_base in bounds
-            let sv = unsafe { state[s_base + i] } * decay;
-            // SAFETY: as above
-            unsafe { state[s_base + i] = sv };
-            // SAFETY: i < ST = staged k length
-            sk += sv * unsafe { SK[k_base + i] };
-            i += 1;
-        }
-        let vj = unsafe { SV[v_base + j] };
+    }
+    thread::sync_threads();
+    let beta_h = unsafe { SB[0] };
+    let decay = unsafe { SB[1] };
+    // SAFETY: all four indices are < ST
+    let (k0, k1, k2, k3) = unsafe {
+        (
+            SK[lane],
+            SK[lane + 32],
+            SK[lane + 64],
+            SK[lane + 96],
+        )
+    };
+    let (q0, q1, q2, q3) = unsafe {
+        (
+            SQ[lane],
+            SQ[lane + 32],
+            SQ[lane + 64],
+            SQ[lane + 96],
+        )
+    };
+    let qscale = 1.0 / (st as f32).sqrt();
+    let rows = ST / WARPS;
+    let base = hh * ST * ST;
+    let mut r = 0;
+    while r < rows {
+        let j = warp * rows + r;
+        let row = base + j * ST;
+        // SAFETY: row + 95 < (h+1)*ST*ST <= state.len(); j < ST
+        let mut s0 = unsafe { state[row + lane] } * decay;
+        let mut s1 = unsafe { state[row + lane + 32] } * decay;
+        let mut s2 = unsafe { state[row + lane + 64] } * decay;
+        let mut s3 = unsafe { state[row + lane + 96] } * decay;
+        let sk = warp::reduce_sum_f32(s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3);
+        let vj = unsafe { SV[j] };
         let d_j = (vj - sk) * beta_h;
-        // rank-1 update + o_j in one pass
-        let mut o_j = 0.0f32;
-        let mut i = 0;
-        while i < ST {
-            // SAFETY: i < ST
-            let sv = unsafe { state[s_base + i] } + unsafe { SK[k_base + i] } * d_j;
-            // SAFETY: as above
-            unsafe { state[s_base + i] = sv };
-            o_j += sv * unsafe { SQ[q_base + i] };
-            i += 1;
+        s0 += k0 * d_j;
+        s1 += k1 * d_j;
+        s2 += k2 * d_j;
+        s3 += k3 * d_j;
+        let o = warp::reduce_sum_f32(s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3);
+        // SAFETY: as above
+        unsafe {
+            state[row + lane] = s0;
+            state[row + lane + 32] = s1;
+            state[row + lane + 64] = s2;
+            state[row + lane + 96] = s3;
         }
-        let qscale = 1.0 / (st as f32).sqrt();
-        // SAFETY: out has vh*st elements; h < vh
-        out[h as usize * ST + j] = o_j * qscale;
+        if lane == 0 {
+            // SAFETY: j < ST, h < vh
+            unsafe { out[hh * ST + j] = o * qscale };
+        }
+        r += 1;
     }
 }
 
