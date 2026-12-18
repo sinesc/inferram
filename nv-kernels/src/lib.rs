@@ -21,6 +21,7 @@
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32, SystemAtomicU32};
 use cuda_device::barrier::nanosleep;
 use cuda_device::fence::threadfence_system;
+use cuda_device::vector::F32x2;
 use cuda_device::{SharedArray, device, kernel, thread, warp};
 
 // ---- P10b capability spikes ---------------------------------------------------
@@ -131,7 +132,7 @@ pub fn mark_done(done: &[SystemAtomicU32], seq: u32) {
 pub fn q8_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, seg: u32) {
     let gid = thread::index_1d().get();
     let wid = (gid / 32) as usize;
-    let lane = gid % 32;
+    let lane = (gid % 32) as usize;
     let seg = seg.max(1).min(8) as usize;
     // block-local warp index: slots of one row are contiguous within a block
     let wb = wid % 8;
@@ -144,28 +145,41 @@ pub fn q8_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, seg: u32) {
     let valid = row < out.len();
     // row is uniform across the warp, so the collective stays convergent
     let mut acc = 0.0f32;
-    if valid {
+    if valid && lo < hi {
+        // Two blocks per warp instruction: lanes 0..15 take block b0, lanes
+        // 16..31 block b0+1, and lane j of each half takes element positions
+        // 2j and 2j+1. That makes the 32 quant bytes of a block 16 aligned
+        // 2-byte loads (a 34-byte block only guarantees 2-byte alignment) and
+        // pairs each with one 8-byte activation load (F32x2): 3 loads per 2
+        // blocks instead of 8.
+        let g = lane / 16;
+        let j = lane % 16;
         let base = row * nb * 34;
-        let mut b = lo;
-        // four blocks in flight to hide the byte-gather latency
-        while b + 4 <= hi {
+        // SAFETY: x is a device allocation (256-byte aligned) holding at least
+        // nb * 32 floats, so the F32x2 view covers nb * 16 pairs.
+        let xv = unsafe { core::slice::from_raw_parts(x.as_ptr() as *const F32x2, nb * 16) };
+        let nfull = (hi - lo) / 2;
+        let mut p = 0;
+        while p < nfull {
+            let b = lo + 2 * p + g;
             let o = base + b * 34;
-            let d0 = f16_bits_to_f32(read_u16_le(w, o));
-            let d1 = f16_bits_to_f32(read_u16_le(w, o + 34));
-            let d2 = f16_bits_to_f32(read_u16_le(w, o + 68));
-            let d3 = f16_bits_to_f32(read_u16_le(w, o + 102));
-            let k = b * 32 + lane;
-            acc += (w[o + 2 + lane] as i8 as f32) * d0 * x[k];
-            acc += (w[o + 36 + lane] as i8 as f32) * d1 * x[k + 32];
-            acc += (w[o + 70 + lane] as i8 as f32) * d2 * x[k + 64];
-            acc += (w[o + 104 + lane] as i8 as f32) * d3 * x[k + 96];
-            b += 4;
+            // SAFETY: o is even, o + 34 <= w.len() (host validates w >= rows*nb*34)
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
+            p += 1;
         }
-        while b < hi {
+        // an odd block left over (nb odd) goes to the lower half-warp
+        if ((hi - lo) & 1) != 0 && g == 0 {
+            let b = hi - 1;
             let o = base + b * 34;
-            let d = f16_bits_to_f32(read_u16_le(w, o));
-            acc += (w[o + 2 + lane] as i8 as f32) * d * x[b * 32 + lane];
-            b += 1;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
         }
     }
     let sum = warp::reduce_sum_f32(acc);

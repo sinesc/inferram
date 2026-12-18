@@ -127,20 +127,61 @@ sometimes stalled for tens of seconds, so `spike_wait_observes...` and
 `moe_wait_exits` exhausted their spin budgets (they failed ~50% of runs, and the
 suite took 55 s instead of 0.3 s). Serialized: 6/6 clean runs, 0.4 s.
 
-## 4. Remaining kernel work (ranked by measured time/token, GPU1)
+## 4. q8_gemv: two blocks per warp with paired loads (DONE)
 
-1. `q8_gemv` 11.3 ms/token (2.41 GB, 213 GB/s = 74%): the big shapes are at
-   86-97% of peak, so the left-over is the 82 HC up/down calls (11.4 us p50
-   each, still with a fat tail from H2D contention), the two 16-bit scale byte
-   loads in the inner loop, and 162 small launches/token (`inject` grid 4 and
-   `beta/alpha` grid 32 are launch-latency bound at 4.5/2.1 us).
-2. `moe_gateup_silu_*` + `moe_down_*` 3.66 ms/token total (q4k 1.34, down_q5k
-   1.03, gateup_q5k 0.59, iq4xs 0.44, down_q6k 0.26). Expert bytes read are
-   ~0.62 GB/token, so 3.66 ms is ~170 GB/s.
-3. `moe_router_topk` 0.51 ms/token (41 x 12.8 us) - includes the mapped-memory
-   publication (10 host-visible stores + system fence).
-4. Elementwise/small kernels: `f32_gemv` 0.36, `bf16_gemv` 0.23,
-   `hc_grouped_norm` 0.17, `attend_dense` 0.11 - not worth touching yet.
+`q8_gemv` was 60-69% of kernel time and issued 4 loads per 32-element block
+(2 byte loads for the f16 scale, 1 payload byte, 1 f32 activation) per lane. Now
+a warp covers two blocks per iteration: lanes 0..15 take block b0, lanes 16..31
+b0+1, lane j of each half holds element positions 2j and 2j+1. The payload is
+then one 16-bit load per lane (a 34-byte block only guarantees 2-byte
+alignment, so u16 is the widest safe load) and the activation pair is one
+64-bit `F32x2` load (`cuda_device::vector::F32x2` -> `ld.global.nc.v2.b32`):
+3 loads per 2 blocks instead of 8. An odd trailing block goes to the lower
+half-warp.
+
+Microbench (GPU1, isolated):
+
+| shape | before | after | |
+|---|---|---|---|
+| attn_q 8192x2048 | 55.8 us | **24.4 us** | 732 GB/s |
+| gdn_z 4096x2048 | 30.0 | **14.1** | 634 GB/s |
+| attn_out/ssm_out 2048x4096 | 30.1 | **16.7** | 535 GB/s |
+| hc_down 256x8192 | 9.5 | **5.5** | |
+| k/v 512x2048 | 5.8 | **3.8** | |
+| lm_head 248320x2048 | 2.06 ms | 2.02 ms | DRAM-bound, unchanged |
+
+Model A/B (250-token warm profile, same session):
+
+| case | before | after | delta |
+|---|---|---|---|
+| GPU0 | 68.67 / 70.09 / 68.50 | **83.71 / 84.51 / 82.73** | **+22%** |
+| GPU1 | 34.76 / 34.32 / 34.99 | 34.78 / 34.79 / 34.60 | neutral |
+
+The split is exactly what the roofline predicts: GPU0 (5070 Ti, 672 GB/s) was
+issue-bound on these gemvs (341 GB/s achieved) and is now near its DRAM roof,
+while GPU1 (4060 Ti, 288 GB/s) was already DRAM-bound, so the load count barely
+matters there. GPU0 went 43 -> 84 tok/s across this pass (+96%), GPU1 25.3 -> 34.8
+(+38%).
+
+## 5. Remaining kernel work (ranked by measured time/token)
+
+1. Remaining `q8_gemv` cost after section 4 is DRAM-bound (~3.6 ms/token of
+   2.41 GB on GPU0's 672 GB/s roof; lm_head alone is 2.0 ms = 265 GB/s). The
+   small shapes `inject` (grid 4, 4.5 us) and `beta/alpha` (grid 32, 2.1 us) are
+   launch-latency bound, and 162 small launches/token in total.
+2. The MoE fused kernels after section 3: q4k gateup 0.54 ms/token on GPU0 /
+   1.22 on GPU1, down_q5k 0.40 / 0.93, iq4xs 0.24 / 0.45, q5k gateup 0.21 / 0.46,
+   down_q6k 0.12 / 0.25. `iq4xs_row_dot` still does per-sub-block scale decoding
+   (the same hoisting could apply) and `q6k_row_dot` still uses byte loads.
+3. `moe_router_topk` 0.33-0.46 ms/token (40 x 8-11 us): the top-k itself is tiny;
+   most of it is the mapped-memory publication (10 host-visible stores + a
+   system fence).
+4. Elementwise/small kernels: `f32_gemv` 0.27-0.36, `bf16_gemv` 0.23,
+   `hc_grouped_norm` 0.17, `attend_dense` 0.11, plus ~1.5 ms/token of launch
+   dispatch across ~1670 launches - this is where P10e (whole-token graph) pays.
+5. On GPU1 the exposed demand-upload wait is now 2x the kernel time (23 ms/token
+   vs ~11 ms); on GPU0 it is ~5 ms of ~12 ms. That is the transfer path, not
+   kernels.
 
 Beyond kernels, the exposed upload wait (GPU1 ~14 ms/token, GPU0 ~2.6 ms) is the
 transfer-path follow-up, and P10e (whole-token graph) would remove ~0.4 ms/token
