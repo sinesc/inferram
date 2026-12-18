@@ -122,8 +122,12 @@ fn qsa_verbose() -> bool {
     })
 }
 
-/// All per-token scratch buffers, allocated once per `forward()` call.
-struct Scratch {
+/// All per-token scratch buffers. Allocated once per session (`NvSession`), not
+/// per `forward()` call: a per-call allocation was ~50 `DeviceBuffer::zeroed`s,
+/// each a synchronous `cuMemAlloc` + memset + `cuStreamSynchronize`, and their
+/// deferred `cuMemFree`s could overlap the next token's `moe_wait` and stall the
+/// decode thread inside `cuLaunchKernel` (the P13b hang).
+pub struct Scratch {
     x: DeviceBuffer<f32>,
     res: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
@@ -203,7 +207,7 @@ pub struct Forward<'a> {
     gpu: &'a Gpu,
     kernels: &'a NvKernels,
     weights: &'a NvWeights,
-    scratch: Scratch,
+    scratch: &'a mut Scratch,
 }
 
 fn alloc_f(gpu: &Gpu, n: usize) -> R<DeviceBuffer<f32>> {
@@ -214,20 +218,14 @@ fn alloc_u32(gpu: &Gpu, n: usize) -> R<DeviceBuffer<u32>> {
     DeviceBuffer::zeroed(&gpu.stream, n).map_err(|e| ModelError(format!("scratch alloc: {e:?}")))
 }
 
-impl<'a> Forward<'a> {
+impl Scratch {
     /// `cap` is the session's position capacity: it bounds the indexer block-score
     /// scratch (one score per pooled block).
-    pub fn new(
-        gpu: &'a Gpu,
-        kernels: &'a NvKernels,
-        weights: &'a NvWeights,
-        cap: usize,
-    ) -> R<Self> {
-        let a = &weights.arch;
+    pub fn new(gpu: &Gpu, a: &Arch, cap: usize) -> R<Self> {
         let idx_dim = a.indexer_dim.max(1);
         let ratio_max = a.compress_ratios.iter().copied().max().unwrap_or(1).max(1);
         let score_slots = n_blocks(cap, ratio_max).max(1);
-        let s = Scratch {
+        Ok(Scratch {
             x: alloc_f(gpu, a.n_embd)?,
             res: alloc_f(gpu, a.hc_dim)?,
             xn: alloc_f(gpu, a.hc_dim)?,
@@ -289,13 +287,23 @@ impl<'a> Forward<'a> {
             sh: alloc_f(gpu, a.n_embd)?,
             shgate: alloc_f(gpu, 1)?,
             logits: alloc_f(gpu, a.vocab)?,
-        };
-        Ok(Forward {
+        })
+    }
+}
+
+impl<'a> Forward<'a> {
+    pub fn new(
+        gpu: &'a Gpu,
+        kernels: &'a NvKernels,
+        weights: &'a NvWeights,
+        scratch: &'a mut Scratch,
+    ) -> Self {
+        Forward {
             gpu,
             kernels,
             weights,
-            scratch: s,
-        })
+            scratch,
+        }
     }
 
     /// One token through the whole model; returns the last-token logits.

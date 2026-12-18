@@ -144,12 +144,32 @@ impl Backend for NvidiaBackend {
                 s.cap
             )));
         }
-        let mut fwd =
-            forward::Forward::new(&self.weights.gpu, &self.kernels, &self.weights, s.cap)?;
+        // The scratch buffers live in the session: allocating them here would
+        // mean ~50 synchronous allocs (and their deferred frees) per token.
+        let mut scratch = s.scratch.take().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError(
+                "nvidia backend: session has no decode scratch".into(),
+            )
+        })?;
         let mut last = Vec::new();
+        let mut res: R<()> = Ok(());
         for &tok in tokens {
-            last = fwd.forward_token(s, tok)?;
+            let mut fwd = forward::Forward::new(
+                &self.weights.gpu,
+                &self.kernels,
+                &self.weights,
+                &mut scratch,
+            );
+            match fwd.forward_token(s, tok) {
+                Ok(l) => last = l,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
         }
+        s.scratch = Some(scratch);
+        res?;
         Ok(last)
     }
     fn persist(&self) -> crate::backend::R<()> {

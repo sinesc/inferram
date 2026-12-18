@@ -439,7 +439,14 @@ prefetch had never run at all (`warm_up` could not build a target list and the
 fixed both and bounded the background queue to 2 jobs: GPU0 84 -> 94 tok/s
 (+12%), GPU1 34.8 -> 41.8 (+20%), misses 2570 -> 2204 and 5169 -> 2476, warm-up
 from ~100 to ~25 tokens. Cold (no profile) is unchanged by construction. See
-`upload-thread-plan.md` P13.
+`upload-thread-plan.md` P13. **P13b** then fixed a rare decode hang: `forward()`
+was building a fresh `Forward` (50 `DeviceBuffer::zeroed` scratch buffers, each a
+synchronous alloc + memset + `cuStreamSynchronize`) per token, and the deferred
+`cuMemFree` of those buffers on the cuda-core retirement thread could hold the
+driver context lock while the device sat in `moe_wait` for a demand upload the
+blocked decode thread still had to post. The scratch now lives in `NvSession`.
+GPU0 +5.6% warm / +4% cold, GPU1 +2%; 240 hang-soak runs clean. See
+`upload-thread-plan.md` P13b.
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,

@@ -56,6 +56,8 @@ pub struct NvSession {
     pub ple_hist: DeviceBuffer<f32>,
     /// host-side PLE token ring (most recent ple_ngram-1 tokens, oldest first)
     pub ple_toks: std::collections::VecDeque<u32>,
+    /// decode scratch (taken by `forward()` for the duration of a call)
+    pub scratch: Option<crate::backend::nvidia::forward::Scratch>,
     stream: Arc<Stream>,
 }
 
@@ -125,6 +127,7 @@ impl NvSession {
             )
             .map_err(|e| ModelError(format!("ple hist alloc: {e:?}")))?
         };
+        let scratch = crate::backend::nvidia::forward::Scratch::new(gpu, arch, cap)?;
         Ok(NvSession {
             cap,
             pos: 0,
@@ -133,6 +136,7 @@ impl NvSession {
             ssm,
             ple_hist,
             ple_toks: std::collections::VecDeque::new(),
+            scratch: Some(scratch),
             stream: Arc::clone(&gpu.stream),
         })
     }
