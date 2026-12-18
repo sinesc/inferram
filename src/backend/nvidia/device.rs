@@ -68,7 +68,16 @@ impl Gpu {
         let device_name = ctx
             .name()
             .map_err(|e| ModelError(format!("cuda name: {e:?}")))?;
-        let stream = ctx.default_stream();
+        // A real non-blocking stream, deliberately not the legacy default one
+        // (stream zero): `cuStreamBeginCapture` rejects stream 0 with
+        // CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, so the default stream would make
+        // CUDA graphs unreachable. It also drops the legacy stream's implicit
+        // synchronisation with every blocking stream in the process, which this
+        // backend never relied on - all cross-stream ordering is explicit through
+        // events (see `weights.rs` and `uploader.rs`).
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| ModelError(format!("compute stream: {e:?}")))?;
         let copy_stream = stream
             .fork()
             .map_err(|e| ModelError(format!("stream fork: {e:?}")))?;

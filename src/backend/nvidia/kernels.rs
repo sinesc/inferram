@@ -69,6 +69,8 @@ pub struct NvKernels {
     ple_gate: Function,
     ple_conv: Function,
     hc_bcast: Function,
+    spike_wait: Function,
+    spike_read: Function,
 }
 
 /// Warps to split one Q8_0 row's block range across. Warp-per-element is
@@ -138,6 +140,8 @@ impl NvKernels {
             ple_gate: resolve("ple_gate")?,
             ple_conv: resolve("ple_conv")?,
             hc_bcast: resolve("hc_bcast")?,
+            spike_wait: resolve("spike_wait")?,
+            spike_read: resolve("spike_read")?,
             module,
         })
     }
@@ -180,6 +184,49 @@ impl NvKernels {
     /// blocks. Mirrors `cpu::kernels::matvec_q(dtype=8, ...)` semantics; FP
     /// add order differs (per-lane partials + warp butterfly), so compare
     /// with a small relative tolerance.
+    /// P10b spike: bounded acquire-load spin, one waiter per block. `status[block]`
+    /// comes back 1 if the flag was observed, 0 if the budget ran out.
+    pub fn spike_wait(
+        &self,
+        gpu: &Gpu,
+        flag: &DeviceBuffer<u32>,
+        status: &mut DeviceBuffer<u32>,
+        budget: u32,
+    ) -> R<()> {
+        let blocks = status.len().max(1) as u32;
+        let (mut p_f, mut p_fl) = (flag.cu_deviceptr(), flag.len());
+        let (mut p_s, mut p_sl) = (status.cu_deviceptr(), status.len());
+        let mut p_b = budget;
+        let mut params: [*mut c_void; 5] = [
+            (&mut p_f as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_fl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_b as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.spike_wait, blocks, &mut params)
+    }
+
+    /// P10b spike: copy `flag[0]` into every block's status slot, to check that a
+    /// `cuStreamWriteValue32` publication is visible to a later kernel.
+    pub fn spike_read(
+        &self,
+        gpu: &Gpu,
+        flag: &DeviceBuffer<u32>,
+        out: &mut DeviceBuffer<u32>,
+    ) -> R<()> {
+        let blocks = out.len().max(1) as u32;
+        let (mut p_f, mut p_fl) = (flag.cu_deviceptr(), flag.len());
+        let (mut p_o, mut p_ol) = (out.cu_deviceptr(), out.len());
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_f as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_fl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.spike_read, blocks, &mut params)
+    }
+
     pub fn q8_gemv(
         &self,
         gpu: &Gpu,

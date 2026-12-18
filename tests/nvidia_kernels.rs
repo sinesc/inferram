@@ -1851,3 +1851,247 @@ fn order_desc(v: &[f32]) -> Vec<usize> {
     });
     o
 }
+
+// ---- P10b capability spikes ---------------------------------------------------
+//
+// These answer, before any of P10c..P10e is built, whether the mechanisms the plan
+// depends on actually work here (dev/plans/expert-slot-graphs-plan.md). Codegen is
+// already confirmed by reading the PTX: `spike_wait` lowers to
+// `ld.acquire.gpu.b32` inside a loop with `nanosleep.u32` and both exits intact.
+// What is left to prove is runtime behaviour: cross-stream visibility, the bounded
+// escape, stream memops support, and graph replay fidelity.
+
+/// Stream memops support, i.e. whether a copy-engine write-value can ring the
+/// doorbell without the host waiting on an event. Queries enumerator 95
+/// (`..._CAN_USE_STREAM_MEM_OPS_V2`, CUDA 12+): the bindings only carry the V1
+/// enumerator 92, which is deprecated and reports 0 regardless of support.
+fn stream_memops_attr() -> (i32, i32) {
+    use inferram::backend::nvidia::cuda::sys as cb;
+    let q = |n: u32| {
+        let mut v = 0i32;
+        unsafe {
+            cb::cuDeviceGetAttribute(
+                &mut v, n, // CUdevice_attribute is a u32 alias in these bindings
+                0,
+            )
+        };
+        v
+    };
+    (q(92), q(95))
+}
+
+fn q8_inputs(n_out: usize, n_in: usize) -> (Vec<u8>, Vec<f32>) {
+    let nb = n_in / 32;
+    let d_bits: u16 = 0x2400; // f16 2^-6
+    let mut w = Vec::with_capacity(n_out * nb * 34);
+    for r in 0..n_out {
+        for b in 0..nb {
+            w.extend_from_slice(&d_bits.to_le_bytes());
+            for j in 0..32 {
+                let v = ((r as u32)
+                    .wrapping_mul(1103515245)
+                    .wrapping_add((b * 32 + j) as u32 * 12345)
+                    % 251) as f32
+                    / 125.0
+                    - 1.0;
+                w.push(((v / 0.015625).round().clamp(-127.0, 127.0) as i8) as u8);
+            }
+        }
+    }
+    let x: Vec<f32> = (0..n_in)
+        .map(|i| ((i * 2654435761) % 1000) as f32 / 500.0 - 1.0)
+        .collect();
+    (w, x)
+}
+
+#[test]
+fn spike_wait_observes_cross_stream_publication() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    eprintln!(
+        "device {} | CAN_USE_STREAM_MEM_OPS (v1 deprecated, v2) = {:?}",
+        gpu.device_name,
+        stream_memops_attr()
+    );
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let flag = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc flag");
+    let mut status = DeviceBuffer::<u32>::zeroed(&gpu.stream, 8).expect("alloc status");
+
+    // 1M spins at 200 ns is a ~200 ms budget: the compute stream is now blocked on a
+    // value that only another stream can supply. Generous because the whole suite runs
+    // in parallel and 13 other tests contend for the device; at 40 ms this test
+    // intermittently took its escape path simply because the publication queued
+    // behind other work, which is a test artifact, not a mechanism failure.
+    kernels
+        .spike_wait(&gpu, &flag, &mut status, 1_000_000)
+        .expect("launch wait");
+    // Publish with a stream write-value rather than an async H2D: the doorbell needs
+    // no host storage at all, and an async copy from a stack local would be a
+    // dangling source the moment the block ends (which is exactly what this test
+    // caught when the compute stream stopped being the legacy default one).
+    use inferram::backend::nvidia::cuda::sys as cb;
+    let r = unsafe {
+        cb::cuStreamWriteValue32_v2(
+            gpu.copy_stream.cu_stream(),
+            flag.cu_deviceptr(),
+            1,
+            cb::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
+        )
+    };
+    assert_eq!(r, cb::cudaError_enum_CUDA_SUCCESS, "publish write-value");
+
+    let s = status.to_host_vec(&gpu.stream).expect("d2h status");
+    assert!(
+        s.iter().all(|&x| x == 1),
+        "waiter never observed the publication: {s:?}"
+    );
+    eprintln!("PASS spike_wait_observes_cross_stream_publication");
+}
+
+#[test]
+fn spike_wait_budget_escapes_when_nothing_publishes() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+    use std::time::Instant;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let flag = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc flag");
+    let mut status = DeviceBuffer::<u32>::zeroed(&gpu.stream, 8).expect("alloc status");
+
+    let t0 = Instant::now();
+    kernels
+        .spike_wait(&gpu, &flag, &mut status, 400)
+        .expect("launch wait");
+    let s = status.to_host_vec(&gpu.stream).expect("d2h status");
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(
+        s.iter().all(|&x| x == 0),
+        "expected every waiter to take the escape path: {s:?}"
+    );
+    // 400 * 200 ns is 80 us of spinning; anything much larger means the backoff or
+    // the bound is not doing what the PTX says it does
+    assert!(
+        ms < 500.0,
+        "escape took {ms:.1} ms, expected well under a ms"
+    );
+    eprintln!("PASS spike_wait_budget_escapes ({ms:.2} ms)");
+}
+
+#[test]
+fn stream_write_value_rings_a_doorbell_a_kernel_can_see() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::sys as cb;
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let flag = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc flag");
+    let mut out = DeviceBuffer::<u32>::zeroed(&gpu.stream, 4).expect("alloc out");
+
+    let r = unsafe {
+        cb::cuStreamWriteValue32_v2(
+            gpu.copy_stream.cu_stream(),
+            flag.cu_deviceptr(),
+            7,
+            cb::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
+        )
+    };
+    if r != cb::cudaError_enum_CUDA_SUCCESS {
+        eprintln!(
+            "SKIP stream_write_value: driver returned {r} on {}",
+            gpu.device_name
+        );
+        return;
+    }
+    // order the compute stream behind the copy stream's write, then read
+    let ev = gpu.copy_stream.record_event(None).expect("record");
+    gpu.stream.wait(&ev).expect("wait");
+    kernels
+        .spike_read(&gpu, &flag, &mut out)
+        .expect("launch spike_read");
+    let v = out.to_host_vec(&gpu.stream).expect("d2h");
+    assert!(v.iter().all(|&x| x == 7), "write-value not visible: {v:?}");
+    eprintln!("PASS stream_write_value_rings_a_doorbell_a_kernel_can_see");
+}
+
+#[test]
+fn graph_capture_replays_bit_exact() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::sys as cb;
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let (n_out, n_in) = (64usize, 2048usize);
+    let (w, x) = q8_inputs(n_out, n_in);
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("h2d w");
+    let x_dev = DeviceBuffer::from_host(&gpu.stream, &x).expect("h2d x");
+    let mut y_eager = DeviceBuffer::<f32>::zeroed(&gpu.stream, n_out).expect("alloc y1");
+    let mut y_graph = DeviceBuffer::<f32>::zeroed(&gpu.stream, n_out).expect("alloc y2");
+
+    kernels
+        .q8_gemv(&gpu, &w_dev, &x_dev, &mut y_eager, (n_in / 32) as u32)
+        .expect("eager launch");
+    let eager = y_eager.to_host_vec(&gpu.stream).expect("d2h eager");
+
+    // capture exactly the same launch the eager path performed
+    let cs = gpu.stream.cu_stream();
+    let r = unsafe {
+        cb::cuStreamBeginCapture_v2(
+            cs,
+            cb::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+        )
+    };
+    assert_eq!(r, cb::cudaError_enum_CUDA_SUCCESS, "begin capture");
+    let launched = kernels.q8_gemv(&gpu, &w_dev, &x_dev, &mut y_graph, (n_in / 32) as u32);
+    let mut graph: cb::CUgraph = std::ptr::null_mut();
+    let re = unsafe { cb::cuStreamEndCapture(cs, &mut graph) };
+    assert_eq!(re, cb::cudaError_enum_CUDA_SUCCESS, "end capture");
+    launched.expect("launch while capturing");
+
+    let mut exec: cb::CUgraphExec = std::ptr::null_mut();
+    let ri = unsafe { cb::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+    assert_eq!(ri, cb::cudaError_enum_CUDA_SUCCESS, "instantiate");
+    let ru = unsafe { cb::cuGraphUpload(exec, cs) };
+    assert_eq!(ru, cb::cudaError_enum_CUDA_SUCCESS, "upload");
+
+    // wipe the destination so a passing result can only come from the replay
+    y_graph
+        .copy_from_host(&gpu.stream, &vec![0.0f32; n_out])
+        .expect("clear");
+    let rl = unsafe { cb::cuGraphLaunch(exec, cs) };
+    assert_eq!(rl, cb::cudaError_enum_CUDA_SUCCESS, "graph launch");
+    let after = y_graph.to_host_vec(&gpu.stream).expect("d2h graph");
+    assert_eq!(
+        eager, after,
+        "graph replay diverged from the eager sequence"
+    );
+
+    unsafe {
+        cb::cuGraphExecDestroy(exec);
+        cb::cuGraphDestroy(graph);
+    }
+    eprintln!(
+        "PASS graph_capture_replays_bit_exact ({} outputs, exact)",
+        n_out
+    );
+}

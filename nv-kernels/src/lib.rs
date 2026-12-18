@@ -18,7 +18,55 @@
 //! (`__nv_*`), a few ULP off glibc - fine under that policy, never for
 //! bit-exact comparisons.
 
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
+use cuda_device::barrier::nanosleep;
 use cuda_device::{SharedArray, device, kernel, thread, warp};
+
+// ---- P10b capability spikes ---------------------------------------------------
+//
+// These exist to answer, before any of P10c..P10e is built, whether a *bounded*
+// atomic spin loop survives cuda-oxide codegen and whether a value published by
+// another stream (cuStreamWriteValue32 or an H2D) becomes visible to a thread that
+// is already spinning. That is the shape `moe_wait` needs: one block waiting for a
+// doorbell the upload path rings, so a token never needs the host to pause.
+
+/// Thread 0 of every block waits until `flag[0]` is non-zero, then records 1 in
+/// `status[block]`; if the spin budget runs out first it records 0 and returns.
+/// The budget makes the loop testable in both directions: publish and observe, or
+/// never publish and confirm the escape path (and that the compiler kept the poll).
+#[kernel]
+pub fn spike_wait(flag: &[DeviceAtomicU32], status: &mut [u32], budget: u32) {
+    let gid = thread::index_1d().get();
+    if gid % 256 != 0 {
+        return;
+    }
+    let b = (gid / 256) as usize;
+    let mut spins = 0u32;
+    // an acquire load, so whatever the writer ordered before the flag is visible here
+    while flag[0].load(AtomicOrdering::Acquire) == 0 {
+        if spins >= budget {
+            if b < status.len() {
+                status[b] = 0;
+            }
+            return;
+        }
+        unsafe { nanosleep(200) };
+        spins += 1;
+    }
+    if b < status.len() {
+        status[b] = 1;
+    }
+}
+
+/// Reads `flag[0]` once and stores it, so a `cuStreamWriteValue32` publication can be
+/// checked for visibility without any spinning in the picture.
+#[kernel]
+pub fn spike_read(flag: &[u32], out: &mut [u32]) {
+    let gid = thread::index_1d().get();
+    if gid % 256 == 0 && ((gid / 256) as usize) < out.len() {
+        out[(gid / 256) as usize] = flag[0];
+    }
+}
 
 // ---- quantized gemv -----------------------------------------------------------
 

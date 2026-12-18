@@ -288,7 +288,7 @@ the user sees in nvtop rather than by summing CUPTI durations (which are inflate
 at ~1672 launches/token). *Gate:* a table of where the ~40% idle sits. If the
 sel-sync share turns out to be small, stop after P10c and re-evaluate priorities.
 
-**P10b - Three capability spikes in `nv-kernels` (gates sections 3 and 4).**
+**P10b - Three capability spikes in `nv-kernels`. DONE, all three positive.**
 1. `moe_wait` as above, tested two ways: (a) launch it with a large budget, then
    publish the doorbell from the copy stream while it runs and assert it completes
    with `status == 1` (proves the loop polls and that a copy-engine write is
@@ -303,8 +303,37 @@ sel-sync share turns out to be small, stop after P10c and re-evaluate priorities
    layer), in `tests/nvidia_kernels.rs`: capture with `cuStreamBeginCapture_v2`,
    replay, compare logits bit-for-bit against the eager sequence. This de-risks P10e
    independently of everything else and may already show the launch-cost win.
-*Gate:* all three answered with tests in `tests/nvidia_kernels.rs`. If (1) fails,
-P10d is dropped and the plan stops after P10c; if (3) fails, P10e is dropped.
+Results, on both cards (`tests/nvidia_kernels.rs`, 14 tests pass):
+
+1. **The atomic wait works and survives codegen.** `spike_wait` (a bounded
+   acquire-load spin with `nanosleep` backoff) lowers to exactly what is needed -
+   `ld.acquire.gpu.b32` inside the loop, `nanosleep.u32`, both exits intact - and
+   `spike_wait_observes_cross_stream_publication` proves a kernel already spinning on
+   the compute stream sees a value published from the copy stream.
+   `spike_wait_budget_escapes_when_nothing_publishes` proves the escape path returns in
+   0.44 ms rather than hanging.
+2. **Stream memops are supported**: `cuStreamWriteValue32_v2` publishes a device word
+   that a later kernel reads correctly. The attribute to query is enumerator **95**
+   (`..._CAN_USE_STREAM_MEM_OPS_V2`), which these bindings do not name; the V1
+   enumerator 92 is deprecated and reports 0 even on a card that supports it. The
+   bindings expose `CUdevice_attribute` as a u32, so 95 can be passed directly.
+3. **Graph capture works, but only after a fix this spike found**: `Gpu::new` had been
+   using `ctx.default_stream()` (stream zero), and `cuStreamBeginCapture` rejects it
+   with `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` (900). `device.rs` now creates a real
+   non-blocking stream (`ctx.new_stream()`), which is what `fork()` already used for
+   the copy stream. `graph_capture_replays_bit_exact` then captures a `q8_gemv` launch,
+   instantiates, uploads, replays into a cleared buffer and compares against the eager
+   result - **bit-exact** ✓. Throughput is unchanged by the switch (GPU0
+   42.34/43.04/43.01 -> 42.39/42.81/43.00; GPU1 25.35/25.40/25.47 ->
+   25.10/25.44/25.70, same session alternating), parity is token-exact on both cards,
+   and lockstep still matches.
+
+Two test lessons worth keeping: an async H2D published from a *stack* local is a
+dangling source the moment the scope ends (that is what broke first, and it only
+appeared once the compute stream stopped being the legacy default one - the legacy
+stream's implicit synchronisation had been hiding it), and a spin-budget test must be
+generous because the suite runs in parallel; at 40 ms the publication intermittently
+queued behind 13 other tests' work.
 
 **P10c - Slabs + device-resolved table (the core, keeps today's sync).** Implement
 sections 1 and 2. The host still syncs per layer, but only to observe routing for

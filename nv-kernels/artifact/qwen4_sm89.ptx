@@ -10737,6 +10737,156 @@ $L__BB46_25:                            // %bb26
 	trap; exit;
                                         // -- End function
 }
+	// .globl	spike_read              // -- Begin function spike_read
+.visible .entry spike_read(
+	.param .u64 .ptr .align 4 spike_read_param_0,
+	.param .u64 spike_read_param_1,
+	.param .u64 .ptr .align 4 spike_read_param_2,
+	.param .u64 spike_read_param_3
+)                                       // @spike_read
+{
+	.reg .pred 	%p<8>;
+	.reg .b32 	%r<9>;
+	.reg .b64 	%rd<18>;
+
+// %bb.0:                               // %entry
+	ld.param.b64 	%rd7, [spike_read_param_0];
+	cvta.to.global.u64 	%rd1, %rd7;
+	ld.param.b64 	%rd8, [spike_read_param_2];
+	cvta.to.global.u64 	%rd2, %rd8;
+	mov.u32 	%r1, %ctaid.x;
+	mov.u32 	%r2, %ntid.x;
+	mov.u32 	%r3, %tid.x;
+	mul.wide.u32 	%rd9, %r1, %r2;
+	cvt.u64.u32 	%rd10, %r3;
+	add.s64 	%rd11, %rd9, %rd10;
+	mov.u32 	%r4, %ntid.y;
+	mov.u32 	%r5, %nctaid.y;
+	setp.eq.b32 	%p1, %r4, 1;
+	setp.eq.b32 	%p2, %r5, 1;
+	mov.u32 	%r6, %ntid.z;
+	setp.eq.b32 	%p3, %r6, 1;
+	mov.u32 	%r7, %nctaid.z;
+	setp.eq.b32 	%p4, %r7, 1;
+	selp.b64 	%rd12, %rd11, -1, %p4;
+	selp.b64 	%rd13, %rd12, -1, %p3;
+	selp.b64 	%rd14, %rd13, -1, %p2;
+	selp.b64 	%rd3, %rd14, -1, %p1;
+	and.b64 	%rd15, %rd3, 255;
+	setp.ne.b64 	%p5, %rd15, 0;
+	@%p5 bra 	$L__BB47_4;
+	bra.uni 	$L__BB47_1;
+$L__BB47_1:                             // %bb2
+	ld.param.b64 	%rd6, [spike_read_param_3];
+	shr.u64 	%rd4, %rd3, 8;
+	setp.ge.u64 	%p6, %rd4, %rd6;
+	@%p6 bra 	$L__BB47_4;
+	bra.uni 	$L__BB47_2;
+$L__BB47_2:                             // %bb3
+	ld.param.b64 	%rd5, [spike_read_param_1];
+	setp.eq.b64 	%p7, %rd5, 0;
+	@%p7 bra 	$L__BB47_5;
+	bra.uni 	$L__BB47_3;
+$L__BB47_3:                             // %bb5
+	ld.global.nc.b32 	%r8, [%rd1];
+	shl.b64 	%rd16, %rd4, 2;
+	add.s64 	%rd17, %rd2, %rd16;
+	st.global.b32 	[%rd17], %r8;
+$L__BB47_4:                             // %bb7
+	ret;
+$L__BB47_5:                             // %bb8
+	trap; exit;
+                                        // -- End function
+}
+	// .globl	spike_wait              // -- Begin function spike_wait
+.visible .entry spike_wait(
+	.param .u64 .ptr .align 4 spike_wait_param_0,
+	.param .u64 spike_wait_param_1,
+	.param .u64 .ptr .align 4 spike_wait_param_2,
+	.param .u64 spike_wait_param_3,
+	.param .u32 spike_wait_param_4
+)                                       // @spike_wait
+{
+	.reg .pred 	%p<11>;
+	.reg .b32 	%r<12>;
+	.reg .b64 	%rd<17>;
+
+// %bb.0:                               // %entry
+	ld.param.b64 	%rd6, [spike_wait_param_2];
+	cvta.to.global.u64 	%rd1, %rd6;
+	mov.u32 	%r1, %ctaid.x;
+	mov.u32 	%r2, %ntid.x;
+	mov.u32 	%r3, %tid.x;
+	mul.wide.u32 	%rd7, %r1, %r2;
+	cvt.u64.u32 	%rd8, %r3;
+	add.s64 	%rd9, %rd7, %rd8;
+	mov.u32 	%r4, %ntid.y;
+	mov.u32 	%r5, %nctaid.y;
+	setp.eq.b32 	%p1, %r4, 1;
+	setp.eq.b32 	%p2, %r5, 1;
+	mov.u32 	%r6, %ntid.z;
+	setp.eq.b32 	%p3, %r6, 1;
+	mov.u32 	%r7, %nctaid.z;
+	setp.eq.b32 	%p4, %r7, 1;
+	selp.b64 	%rd10, %rd9, -1, %p4;
+	selp.b64 	%rd11, %rd10, -1, %p3;
+	selp.b64 	%rd12, %rd11, -1, %p2;
+	selp.b64 	%rd2, %rd12, -1, %p1;
+	and.b64 	%rd13, %rd2, 255;
+	setp.ne.b64 	%p5, %rd13, 0;
+	@%p5 bra 	$L__BB48_9;
+	bra.uni 	$L__BB48_1;
+$L__BB48_1:                             // %bb3
+	ld.param.b64 	%rd4, [spike_wait_param_1];
+	setp.eq.b64 	%p6, %rd4, 0;
+	@%p6 bra 	$L__BB48_10;
+	bra.uni 	$L__BB48_2;
+$L__BB48_2:                             // %bb6.lr.ph
+	ld.param.b32 	%r10, [spike_wait_param_4];
+	ld.param.b64 	%rd5, [spike_wait_param_3];
+	ld.param.b64 	%rd14, [spike_wait_param_0];
+	shr.u64 	%rd3, %rd2, 8;
+$L__BB48_3:                             // %bb6
+                                        // =>This Inner Loop Header: Depth=1
+	// begin inline asm
+	ld.acquire.gpu.b32 %r8, [%rd14];
+	// end inline asm
+	setp.ne.b32 	%p7, %r8, 0;
+	@%p7 bra 	$L__BB48_7;
+	bra.uni 	$L__BB48_4;
+$L__BB48_4:                             // %bb11
+                                        //   in Loop: Header=BB48_3 Depth=1
+	setp.ne.b32 	%p9, %r10, 0;
+	@%p9 bra 	$L__BB48_6;
+	bra.uni 	$L__BB48_5;
+$L__BB48_5:                             // %bb12
+	setp.lt.u64 	%p10, %rd3, %rd5;
+	mov.b32 	%r11, 0;
+	@%p10 bra 	$L__BB48_8;
+	bra.uni 	$L__BB48_9;
+$L__BB48_6:                             // %bb15
+                                        //   in Loop: Header=BB48_3 Depth=1
+	mov.b32 	%r9, 200;
+	// begin inline asm
+	nanosleep.u32 %r9;
+	// end inline asm
+	add.s32 	%r10, %r10, -1;
+	bra.uni 	$L__BB48_3;
+$L__BB48_7:                             // %bb17
+	setp.ge.u64 	%p8, %rd3, %rd5;
+	mov.b32 	%r11, 1;
+	@%p8 bra 	$L__BB48_9;
+	bra.uni 	$L__BB48_8;
+$L__BB48_8:                             // %bb21.sink.split
+	shl.b64 	%rd15, %rd3, 2;
+	add.s64 	%rd16, %rd1, %rd15;
+	st.global.b32 	[%rd16], %r11;
+$L__BB48_9:                             // %bb21
+	ret;
+$L__BB48_10:                            // %bb22
+	trap; exit;
+                                        // -- End function
+}
 	// .globl	vec_dot                 // -- Begin function vec_dot
 .visible .entry vec_dot(
 	.param .u64 .ptr .align 4 vec_dot_param_0,
@@ -10782,9 +10932,9 @@ $L__BB46_25:                            // %bb26
 	selp.b64 	%rd4, %rd20, 255, %p1;
 	setp.ge.u64 	%p5, %rd4, %rd5;
 	mov.b32 	%r41, 0f00000000;
-	@%p5 bra 	$L__BB47_5;
-	bra.uni 	$L__BB47_1;
-$L__BB47_1:                             // %bb3.preheader
+	@%p5 bra 	$L__BB49_5;
+	bra.uni 	$L__BB49_1;
+$L__BB49_1:                             // %bb3.preheader
 	ld.param.b64 	%rd8, [vec_dot_param_3];
 	ld.param.b64 	%rd7, [vec_dot_param_1];
 	shl.b64 	%rd21, %rd4, 2;
@@ -10792,18 +10942,18 @@ $L__BB47_1:                             // %bb3.preheader
 	add.s64 	%rd30, %rd2, %rd21;
 	mov.b32 	%r41, 0f00000000;
 	mov.b64 	%rd32, %rd4;
-$L__BB47_2:                             // %bb3
+$L__BB49_2:                             // %bb3
                                         // =>This Inner Loop Header: Depth=1
 	setp.ge.u64 	%p6, %rd32, %rd7;
-	@%p6 bra 	$L__BB47_13;
-	bra.uni 	$L__BB47_3;
-$L__BB47_3:                             // %bb5
-                                        //   in Loop: Header=BB47_2 Depth=1
+	@%p6 bra 	$L__BB49_13;
+	bra.uni 	$L__BB49_3;
+$L__BB49_3:                             // %bb5
+                                        //   in Loop: Header=BB49_2 Depth=1
 	setp.ge.u64 	%p7, %rd32, %rd8;
-	@%p7 bra 	$L__BB47_14;
-	bra.uni 	$L__BB47_4;
-$L__BB47_4:                             // %bb7
-                                        //   in Loop: Header=BB47_2 Depth=1
+	@%p7 bra 	$L__BB49_14;
+	bra.uni 	$L__BB49_4;
+$L__BB49_4:                             // %bb7
+                                        //   in Loop: Header=BB49_2 Depth=1
 	ld.global.nc.b32 	%r11, [%rd31];
 	ld.global.nc.b32 	%r12, [%rd30];
 	fma.rn.f32 	%r41, %r11, %r12, %r41;
@@ -10811,9 +10961,9 @@ $L__BB47_4:                             // %bb7
 	add.s64 	%rd31, %rd31, 1024;
 	add.s64 	%rd30, %rd30, 1024;
 	setp.lt.u64 	%p8, %rd32, %rd5;
-	@%p8 bra 	$L__BB47_2;
-	bra.uni 	$L__BB47_5;
-$L__BB47_5:                             // %bb8
+	@%p8 bra 	$L__BB49_2;
+	bra.uni 	$L__BB49_5;
+$L__BB49_5:                             // %bb8
 	mul.wide.u32 	%rd22, %r4, %r5;
 	add.s64 	%rd23, %rd22, %rd15;
 	selp.b64 	%rd24, %rd23, -1, %p4;
@@ -10832,9 +10982,9 @@ $L__BB47_5:                             // %bb8
 	shfl.sync.bfly.b32 	%r21, %r20, 1, 31, -1;
 	and.b64 	%rd28, %rd27, 31;
 	setp.ne.b64 	%p9, %rd28, 0;
-	@%p9 bra 	$L__BB47_7;
-	bra.uni 	$L__BB47_6;
-$L__BB47_6:                             // %bb4.i
+	@%p9 bra 	$L__BB49_7;
+	bra.uni 	$L__BB49_6;
+$L__BB49_6:                             // %bb4.i
 	add.f32 	%r1, %r20, %r21;
 	bfe.u64 	%rd29, %rd27, 5, 3;
 	cvt.u32.u64 	%r22, %rd29;
@@ -10842,12 +10992,12 @@ $L__BB47_6:                             // %bb4.i
 	mov.b32 	%r24, __shared_mem_c8cd715b3de72502_ff551dbc70f46aa3;
 	add.s32 	%r2, %r24, %r23;
 	st.shared.b32 	[%r2], %r1;
-$L__BB47_7:                             // %bb7.i
+$L__BB49_7:                             // %bb7.i
 	bar.sync 	0;
 	setp.ne.b64 	%p10, %rd6, 0;
-	@%p10 bra 	$L__BB47_9;
-	bra.uni 	$L__BB47_8;
-$L__BB47_8:                             // %bb12.preheader.i
+	@%p10 bra 	$L__BB49_9;
+	bra.uni 	$L__BB49_8;
+$L__BB49_8:                             // %bb12.preheader.i
 	ld.shared.b32 	%r25, [__shared_mem_c8cd715b3de72502_ff551dbc70f46aa3];
 	add.f32 	%r26, %r25, 0f00000000;
 	ld.shared.b32 	%r27, [__shared_mem_c8cd715b3de72502_ff551dbc70f46aa3+4];
@@ -10865,26 +11015,26 @@ $L__BB47_8:                             // %bb12.preheader.i
 	ld.shared.b32 	%r39, [__shared_mem_c8cd715b3de72502_ff551dbc70f46aa3+28];
 	add.f32 	%r40, %r38, %r39;
 	st.shared.b32 	[__shared_mem_c8cd715b3de72502_ff551dbc70f46aa3], %r40;
-$L__BB47_9:                             // %block_sum_256.exit
+$L__BB49_9:                             // %block_sum_256.exit
 	bar.sync 	0;
 	setp.ne.b64 	%p11, %rd4, 0;
-	@%p11 bra 	$L__BB47_12;
-	bra.uni 	$L__BB47_10;
-$L__BB47_10:                            // %bb9
+	@%p11 bra 	$L__BB49_12;
+	bra.uni 	$L__BB49_10;
+$L__BB49_10:                            // %bb9
 	ld.param.b64 	%rd9, [vec_dot_param_5];
 	setp.eq.b64 	%p12, %rd9, 0;
-	@%p12 bra 	$L__BB47_15;
-	bra.uni 	$L__BB47_11;
-$L__BB47_11:                            // %bb11
+	@%p12 bra 	$L__BB49_15;
+	bra.uni 	$L__BB49_11;
+$L__BB49_11:                            // %bb11
 	ld.shared.b32 	%r3, [__shared_mem_c8cd715b3de72502_ff551dbc70f46aa3];
 	st.global.b32 	[%rd3], %r3;
-$L__BB47_12:                            // %bb12
+$L__BB49_12:                            // %bb12
 	ret;
-$L__BB47_13:                            // %bb14
+$L__BB49_13:                            // %bb14
 	trap; exit;
-$L__BB47_14:                            // %bb15
+$L__BB49_14:                            // %bb15
 	trap; exit;
-$L__BB47_15:                            // %bb16
+$L__BB49_15:                            // %bb16
 	trap; exit;
                                         // -- End function
 }
@@ -10931,16 +11081,16 @@ $L__BB47_15:                            // %bb16
 	selp.b64 	%rd18, %rd17, -1, %p2;
 	selp.b64 	%rd3, %rd18, -1, %p1;
 	setp.ge.u64 	%p5, %rd3, %rd4;
-	@%p5 bra 	$L__BB48_8;
-	bra.uni 	$L__BB48_1;
-$L__BB48_1:                             // %bb3.preheader
+	@%p5 bra 	$L__BB50_8;
+	bra.uni 	$L__BB50_1;
+$L__BB50_1:                             // %bb3.preheader
 	ld.param.b32 	%r1, [weighted_add_param_6];
 	setp.eq.b32 	%p6, %r1, 0;
 	mov.b32 	%r11, 0f00000000;
 	shl.b64 	%rd20, %rd3, 2;
-	@%p6 bra 	$L__BB48_6;
-	bra.uni 	$L__BB48_2;
-$L__BB48_2:                             // %bb4.preheader
+	@%p6 bra 	$L__BB50_6;
+	bra.uni 	$L__BB50_2;
+$L__BB50_2:                             // %bb4.preheader
 	ld.param.b64 	%rd23, [weighted_add_param_5];
 	ld.param.b64 	%rd9, [weighted_add_param_3];
 	cvt.u64.u32 	%rd24, %r1;
@@ -10948,19 +11098,19 @@ $L__BB48_2:                             // %bb4.preheader
 	shl.b64 	%rd5, %rd4, 2;
 	sub.s64 	%rd21, %rd3, %rd4;
 	mov.b32 	%r11, 0f00000000;
-$L__BB48_3:                             // %bb4
+$L__BB50_3:                             // %bb4
                                         // =>This Inner Loop Header: Depth=1
 	add.s64 	%rd21, %rd21, %rd4;
 	setp.ge.u64 	%p7, %rd21, %rd9;
-	@%p7 bra 	$L__BB48_9;
-	bra.uni 	$L__BB48_4;
-$L__BB48_4:                             // %bb6
-                                        //   in Loop: Header=BB48_3 Depth=1
+	@%p7 bra 	$L__BB50_9;
+	bra.uni 	$L__BB50_4;
+$L__BB50_4:                             // %bb6
+                                        //   in Loop: Header=BB50_3 Depth=1
 	setp.eq.b64 	%p8, %rd23, 0;
-	@%p8 bra 	$L__BB48_10;
-	bra.uni 	$L__BB48_5;
-$L__BB48_5:                             // %bb8
-                                        //   in Loop: Header=BB48_3 Depth=1
+	@%p8 bra 	$L__BB50_10;
+	bra.uni 	$L__BB50_5;
+$L__BB50_5:                             // %bb8
+                                        //   in Loop: Header=BB50_3 Depth=1
 	add.s64 	%rd6, %rd25, 4;
 	add.s64 	%rd24, %rd24, -1;
 	add.s64 	%rd23, %rd23, -1;
@@ -10971,23 +11121,23 @@ $L__BB48_5:                             // %bb8
 	setp.ne.b64 	%p9, %rd24, 0;
 	mov.b64 	%rd22, %rd7;
 	mov.b64 	%rd25, %rd6;
-	@%p9 bra 	$L__BB48_3;
-	bra.uni 	$L__BB48_6;
-$L__BB48_6:                             // %bb9
+	@%p9 bra 	$L__BB50_3;
+	bra.uni 	$L__BB50_6;
+$L__BB50_6:                             // %bb9
 	ld.param.b64 	%rd8, [weighted_add_param_1];
 	setp.ge.u64 	%p10, %rd3, %rd8;
-	@%p10 bra 	$L__BB48_11;
-	bra.uni 	$L__BB48_7;
-$L__BB48_7:                             // %bb11
+	@%p10 bra 	$L__BB50_11;
+	bra.uni 	$L__BB50_7;
+$L__BB50_7:                             // %bb11
 	add.s64 	%rd19, %rd2, %rd20;
 	st.global.b32 	[%rd19], %r11;
-$L__BB48_8:                             // %bb12
+$L__BB50_8:                             // %bb12
 	ret;
-$L__BB48_9:                             // %bb13
+$L__BB50_9:                             // %bb13
 	trap; exit;
-$L__BB48_10:                            // %bb14
+$L__BB50_10:                            // %bb14
 	trap; exit;
-$L__BB48_11:                            // %bb15
+$L__BB50_11:                            // %bb15
 	trap; exit;
                                         // -- End function
 }
