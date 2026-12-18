@@ -425,7 +425,15 @@ ms/token the extra launches cost). **P12 (kernel-efficiency) started** with
 `kernel-efficiency-plan.md`: enabling cuda-oxide's `--unchecked-indexing` (the
 bounds checks it emits per slice access were ~half the instructions of every
 kernel) gave GPU0 +39% and GPU1 +27% with token-exact parity and a clean
-compute-sanitizer run; kernel time per token 28.0 -> 19.5 ms on GPU1.
+compute-sanitizer run; kernel time per token 28.0 -> 19.5 ms on GPU1. Then
+gdn_recurrence (coalesced columns, one read/write of the state: GPU1 +7.2%,
+GPU0 +9.2%), the MoE row dots (fewer/wider loads after finding the kernel was
+LSU-instruction bound, not bandwidth bound: +2.5% both) and q8_gemv (two blocks
+per warp, u16 quant + F32x2 activation loads: GPU0 +22%, GPU1 neutral because
+it was already DRAM-bound). End of the pass: GPU0 43 -> 84 tok/s, GPU1 25.3 ->
+34.8; on GPU0 the gemvs are now at the DRAM roof and the exposed upload wait
+(~5 ms) plus launch dispatch (~1.5 ms) are the remaining costs; on GPU1 the
+wait (23 ms/token) dominates.
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,
