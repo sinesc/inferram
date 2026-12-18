@@ -12,6 +12,16 @@ use inferram::backend::nvidia::cuda::DeviceBuffer;
 use inferram::backend::nvidia::device::Gpu;
 use inferram::backend::nvidia::kernels::NvKernels;
 
+/// One GPU test at a time. Concurrent tests mean concurrent CUDA contexts on the
+/// same device, and a cross-stream publication (`cuStreamWriteValue32` on the copy
+/// stream) can then stall behind the other contexts long enough to exhaust a
+/// spin-wait budget: the same tests pass deterministically when serialized. The
+/// whole suite takes ~0.3 s, so serializing costs nothing.
+fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn skip_msg() -> bool {
     if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
         eprintln!("SKIP: set INFERRAM_NVIDIA_TEST=1 (needs a CUDA GPU)");
@@ -81,6 +91,7 @@ fn q8_gemv_matches_cpu() {
     matvec_q(8, &w, &x, &mut y_cpu, n_in, n_out).expect("cpu matvec_q");
 
     // GPU
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     eprintln!("device: {}", gpu.device_name);
     let kernels = NvKernels::load(&gpu).expect("load kernels");
@@ -111,6 +122,7 @@ fn elementwise_norm_rope_match_cpu() {
     use inferram::backend::nvidia::device::Gpu;
     use inferram::backend::nvidia::kernels::NvKernels;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let rand = |n: usize, seed: u32| -> Vec<f32> {
@@ -218,6 +230,7 @@ fn quantized_gemvs_match_cpu() {
     use inferram::backend::nvidia::device::Gpu;
     use inferram::backend::nvidia::kernels::NvKernels;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let n_out = 256usize;
@@ -480,6 +493,7 @@ fn attention_dense_matches_cpu() {
     const N_CELLS: usize = POS + 1;
     const EPS: f32 = 1e-5;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let hash = |i: u32, seed: u32| -> u32 {
@@ -748,6 +762,7 @@ fn gdn_step_matches_cpu() {
     const KERN: usize = 4;
     const EPS: f32 = 1e-5;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let hash = |i: u32, seed: u32| -> u32 {
@@ -970,6 +985,7 @@ fn moe_step_matches_cpu() {
     const K: usize = 8;
     const N_EMBD: usize = 2048;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let hash = |i: u32, seed: u32| -> u32 {
@@ -1219,6 +1235,7 @@ fn hc_step_matches_cpu() {
     const INV_HC: f32 = 0.25;
     const EPS: f32 = 1e-5;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let hash = |i: u32, seed: u32| -> u32 {
@@ -1434,6 +1451,7 @@ fn embedding_ple_matches_cpu() {
     const DIL: usize = 3;
     const EPS: f32 = 1e-5;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let hash = |i: u32, seed: u32| -> u32 {
@@ -1614,6 +1632,7 @@ fn moe_gateup_silu_q4k_matches_reference() {
     const SB: usize = NIN / 256; // 8 super-blocks per row
     const BLOB: usize = ROWS * SB * 144;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
 
@@ -1734,6 +1753,7 @@ fn qsa_indexer_matches_cpu() {
     const EPS: f32 = 1e-6;
     const TS: f32 = 0.001f32;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let hash = |i: u32, seed: u32| -> u32 {
@@ -1990,6 +2010,7 @@ fn spike_wait_observes_cross_stream_publication() {
     use inferram::backend::nvidia::device::Gpu;
     use inferram::backend::nvidia::kernels::NvKernels;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     eprintln!(
         "device {} | CAN_USE_STREAM_MEM_OPS (v1 deprecated, v2) = {:?}",
@@ -2000,11 +2021,10 @@ fn spike_wait_observes_cross_stream_publication() {
     let flag = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc flag");
     let mut status = DeviceBuffer::<u32>::zeroed(&gpu.stream, 8).expect("alloc status");
 
-    // 1M spins at 200 ns is a ~200 ms budget: the compute stream is now blocked on a
-    // value that only another stream can supply. Generous because the whole suite runs
-    // in parallel and 13 other tests contend for the device; at 40 ms this test
-    // intermittently took its escape path simply because the publication queued
-    // behind other work, which is a test artifact, not a mechanism failure.
+    // The compute stream is now blocked on a value that only another stream can
+    // supply. Tests are serialized (one CUDA context at a time) so the publication
+    // cannot stall behind another context's kernels; the expiry path has its own
+    // test with a tiny budget.
     kernels
         .spike_wait(&gpu, &flag, &mut status, 1_000_000)
         .expect("launch wait");
@@ -2041,6 +2061,7 @@ fn spike_wait_budget_escapes_when_nothing_publishes() {
     use inferram::backend::nvidia::kernels::NvKernels;
     use std::time::Instant;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let flag = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc flag");
@@ -2075,6 +2096,7 @@ fn stream_write_value_rings_a_doorbell_a_kernel_can_see() {
     use inferram::backend::nvidia::device::Gpu;
     use inferram::backend::nvidia::kernels::NvKernels;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let flag = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc flag");
@@ -2120,6 +2142,7 @@ fn mapped_host_memory_carries_publications_both_ways() {
     use inferram::backend::nvidia::kernels::NvKernels;
     use std::time::Instant;
 
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let sh = MappedHost::zeroed(&gpu.ctx, 16).expect("mapped host");
@@ -2170,6 +2193,7 @@ fn moe_wait_exits() {
 
     const NEXP: usize = 16;
     const K: usize = 8;
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let doorbell = DeviceBuffer::<u32>::zeroed(&gpu.stream, NEXP).expect("doorbell");
@@ -2306,6 +2330,7 @@ fn graph_capture_replays_bit_exact() {
 
     let (n_out, n_in) = (64usize, 2048usize);
     let (w, x) = q8_inputs(n_out, n_in);
+    let _serial = gpu_test_lock();
     let gpu = Gpu::new(0, 512).expect("gpu");
     let kernels = NvKernels::load(&gpu).expect("load kernels");
     let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("h2d w");

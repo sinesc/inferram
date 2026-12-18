@@ -91,7 +91,43 @@ are staged in shared memory per head, beta and exp(g) in a 2-word shared slot.
 
 `gdn_step_matches_cpu` passes, forward lockstep token-exact, parity on both cards.
 
-## 3. Remaining kernel work (ranked by measured time/token, GPU1)
+## 3. MoE row dots: fewer, wider loads (DONE)
+
+Diagnosis first: `moe_gateup_silu_q4k` ran at 188 GB/s while `q8_gemv` reached
+~317 GB/s on the same 8-9 MB shapes. Two experiments pinned it down:
+
+- **Not bandwidth.** Pointing all 8 experts at one L2-resident blob changed the
+  time by nothing (53.28 -> 53.49 us), so the kernel was issue-bound, not
+  memory-bound.
+- **The LSU, not the ALU.** Halving the *arithmetic* (hoisting the 8 scale/min
+  decodes per super-block and pairing the two nibble sub-blocks per payload byte)
+  changed nothing (50.1 vs 49.8 us). Cutting the *load count* is what moved it:
+  the 12 scale bytes were 12 uniform byte loads and d/dmin were 4 more, so a
+  super-block cost ~30 LDG instructions per lane. `load_u32` + `load_u16`
+  (raw aligned loads, 2+3 instead of 4+12) took gateup_q4k 50.1 -> 41.3 us
+  (-17.6%), gateup_q5k 52.6 -> 47.2 us (-10.3%), down_q5k 28.3 -> 26.6 us.
+
+Added `tests/nvidia_bench.rs`: times each kernel shape in isolation with CUDA
+events and prints achieved GB/s, so kernel work no longer needs a model load or
+an nsys capture. (Streaming shapes vary +-20% between runs on this card - DRAM
+placement/clock - but the L2-resident ones and the relative comparisons within a
+run are stable.)
+
+Model A/B (250-token warm profile, same session):
+
+| case | before | after | delta |
+|---|---|---|---|
+| GPU1 | 33.61 / 33.41 / 33.63 | **34.44 / 34.62 / 33.86** | **+2.5%** |
+| GPU0 | 68.06 / 68.02 / 67.49 | **69.70 / 69.39 / 69.78** | **+2.5%** |
+
+Also in this change: `nvidia_kernels` now serializes its GPU tests with a mutex.
+Two consecutive failures traced to *concurrent CUDA contexts*: with 16 tests
+holding 16 contexts, a `cuStreamWriteValue32` publication on the copy stream
+sometimes stalled for tens of seconds, so `spike_wait_observes...` and
+`moe_wait_exits` exhausted their spin budgets (they failed ~50% of runs, and the
+suite took 55 s instead of 0.3 s). Serialized: 6/6 clean runs, 0.4 s.
+
+## 4. Remaining kernel work (ranked by measured time/token, GPU1)
 
 1. `q8_gemv` 11.3 ms/token (2.41 GB, 213 GB/s = 74%): the big shapes are at
    86-97% of peak, so the left-over is the 82 HC up/down calls (11.4 us p50

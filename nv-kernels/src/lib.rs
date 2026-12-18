@@ -207,6 +207,21 @@ fn read_u16_le(b: &[u8], off: usize) -> u16 {
     (b[off] as u16) | ((b[off + 1] as u16) << 8)
 }
 
+/// One aligned 2-byte load (the caller guarantees `off` is even): halves the
+/// LSU instruction count of the f16 scale reads versus two byte loads.
+#[device]
+fn load_u16(b: &[u8], off: usize) -> u16 {
+    // SAFETY: caller guarantees off + 2 <= b.len() and 2-byte alignment
+    unsafe { *(b.as_ptr().add(off) as *const u16) }
+}
+
+/// One aligned 4-byte load (the caller guarantees `off` is a multiple of 4).
+#[device]
+fn load_u32(b: &[u8], off: usize) -> u32 {
+    // SAFETY: caller guarantees off + 4 <= b.len() and 4-byte alignment
+    unsafe { *(b.as_ptr().add(off) as *const u32) }
+}
+
 /// f16 bit pattern -> f32 (hardware cvt; exact for all f16 values).
 #[device]
 fn f16_bits_to_f32(bits: u16) -> f32 {
@@ -1392,28 +1407,68 @@ pub fn moe_wait(
 /// than 32 single-byte gathers at a 144-byte inter-lane stride. A row is one
 /// flat sum (the sub-block scale and min fold into each term), so the caller
 /// needs only a single butterfly reduce whatever `nsb` is.
+///
+/// The scale/min bytes are decoded once per super-block into eight `(d*sc,
+/// dmin*m)` pairs, and the payload byte of a sub-block pair is loaded once and
+/// split into its two nibbles: the kernel is instruction-issue bound on the
+/// small expert shapes, so the per-element work is two FMAs.
 #[device]
 fn q4k_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
     let mut acc = 0.0f32;
     let mut sb = 0;
     while sb < nsb {
         let o = off + sb * 144;
-        let d = f16_bits_to_f32(read_u16_le(w, o));
-        let dmin = f16_bits_to_f32(read_u16_le(w, o + 2));
-        let mut t = 0;
-        while t < 8 {
-            let (sc, m) = get_scale_min_k4(t, w, o + 4);
-            // sub-block t pairs elements (64g + l) low and (64g + 32 + l) high
-            // in byte 32g + l, g = t / 2
-            let byte = w[o + 16 + 32 * (t / 2) + p];
-            let q = if (t & 1) == 0 {
-                (byte & 15) as f32
-            } else {
-                (byte >> 4) as f32
-            };
-            acc += (d * sc as f32 * q - dmin * m as f32) * x[sb * 256 + t * 32 + p];
-            t += 1;
-        }
+        let d = f16_bits_to_f32(load_u16(w, o));
+        let dmin = f16_bits_to_f32(load_u16(w, o + 2));
+        // 12 scale bytes at o+4: low 6 bits of bytes 0..4 are scales 0..3,
+        // low 6 bits of bytes 4..8 are mins 0..3, and the high bits of those
+        // bytes carry the top 2 bits of scales/mins 4..7 (see get_scale_min_k4).
+        // Three 4-byte loads instead of twelve byte loads: the kernel is LSU
+        // instruction bound, not bandwidth bound.
+        let sw0 = load_u32(w, o + 4);
+        let sw1 = load_u32(w, o + 8);
+        let sw2 = load_u32(w, o + 12);
+        let q0 = sw0 as u8;
+        let q1 = (sw0 >> 8) as u8;
+        let q2 = (sw0 >> 16) as u8;
+        let q3 = (sw0 >> 24) as u8;
+        let q4 = sw1 as u8;
+        let q5 = (sw1 >> 8) as u8;
+        let q6 = (sw1 >> 16) as u8;
+        let q7 = (sw1 >> 24) as u8;
+        let q8 = sw2 as u8;
+        let q9 = (sw2 >> 8) as u8;
+        let q10 = (sw2 >> 16) as u8;
+        let q11 = (sw2 >> 24) as u8;
+        let ds0 = d * (q0 & 63) as f32;
+        let dm0 = dmin * (q4 & 63) as f32;
+        let ds1 = d * (q1 & 63) as f32;
+        let dm1 = dmin * (q5 & 63) as f32;
+        let ds2 = d * (q2 & 63) as f32;
+        let dm2 = dmin * (q6 & 63) as f32;
+        let ds3 = d * (q3 & 63) as f32;
+        let dm3 = dmin * (q7 & 63) as f32;
+        let ds4 = d * ((q8 & 15) | ((q0 >> 6) << 4)) as f32;
+        let dm4 = dmin * ((q8 >> 4) | ((q4 >> 6) << 4)) as f32;
+        let ds5 = d * ((q9 & 15) | ((q1 >> 6) << 4)) as f32;
+        let dm5 = dmin * ((q9 >> 4) | ((q5 >> 6) << 4)) as f32;
+        let ds6 = d * ((q10 & 15) | ((q2 >> 6) << 4)) as f32;
+        let dm6 = dmin * ((q10 >> 4) | ((q6 >> 6) << 4)) as f32;
+        let ds7 = d * ((q11 & 15) | ((q3 >> 6) << 4)) as f32;
+        let dm7 = dmin * ((q11 >> 4) | ((q7 >> 6) << 4)) as f32;
+        let xb = sb * 256 + p;
+        let b0 = w[o + 16 + p];
+        acc += (ds0 * (b0 & 15) as f32 - dm0) * x[xb];
+        acc += (ds1 * (b0 >> 4) as f32 - dm1) * x[xb + 32];
+        let b1 = w[o + 48 + p];
+        acc += (ds2 * (b1 & 15) as f32 - dm2) * x[xb + 64];
+        acc += (ds3 * (b1 >> 4) as f32 - dm3) * x[xb + 96];
+        let b2 = w[o + 80 + p];
+        acc += (ds4 * (b2 & 15) as f32 - dm4) * x[xb + 128];
+        acc += (ds5 * (b2 >> 4) as f32 - dm5) * x[xb + 160];
+        let b3 = w[o + 112 + p];
+        acc += (ds6 * (b3 & 15) as f32 - dm6) * x[xb + 192];
+        acc += (ds7 * (b3 >> 4) as f32 - dm7) * x[xb + 224];
         sb += 1;
     }
     acc
@@ -1421,30 +1476,70 @@ fn q4k_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
 
 /// Row dot for Q5_K (256 elements, 176 bytes per super-block: the 5th bit of
 /// each nibble lives in a separate 32-byte bit array). Warp-cooperative like
-/// `q4k_row_dot`; `p` selects the element position and bit plane.
+/// `q4k_row_dot`; `p` selects the element position and bit plane. Same scale
+/// hoisting and nibble-pair loads; the 5th bit is ORed into each nibble before
+/// the conversion.
 #[device]
 fn q5k_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
     let mut acc = 0.0f32;
     let mut sb = 0;
     while sb < nsb {
         let o = off + sb * 176;
-        let d = f16_bits_to_f32(read_u16_le(w, o));
-        let dmin = f16_bits_to_f32(read_u16_le(w, o + 2));
+        let d = f16_bits_to_f32(load_u16(w, o));
+        let dmin = f16_bits_to_f32(load_u16(w, o + 2));
         let qh = w[o + 16 + p];
-        let mut t = 0;
-        while t < 8 {
-            let (sc, m) = get_scale_min_k4(t, w, o + 4);
-            let byte = w[o + 48 + 32 * (t / 2) + p];
-            let lo = if (t & 1) == 0 {
-                (byte & 15) as i32
-            } else {
-                (byte >> 4) as i32
-            };
-            let hi = (((qh >> (2 * (t / 2) + (t & 1))) & 1) as i32) << 4;
-            acc += (d * sc as f32 * (lo | hi) as f32 - dmin * m as f32)
-                * x[sb * 256 + t * 32 + p];
-            t += 1;
-        }
+        let sw0 = load_u32(w, o + 4);
+        let sw1 = load_u32(w, o + 8);
+        let sw2 = load_u32(w, o + 12);
+        let q0 = sw0 as u8;
+        let q1 = (sw0 >> 8) as u8;
+        let q2 = (sw0 >> 16) as u8;
+        let q3 = (sw0 >> 24) as u8;
+        let q4 = sw1 as u8;
+        let q5 = (sw1 >> 8) as u8;
+        let q6 = (sw1 >> 16) as u8;
+        let q7 = (sw1 >> 24) as u8;
+        let q8 = sw2 as u8;
+        let q9 = (sw2 >> 8) as u8;
+        let q10 = (sw2 >> 16) as u8;
+        let q11 = (sw2 >> 24) as u8;
+        let ds0 = d * (q0 & 63) as f32;
+        let dm0 = dmin * (q4 & 63) as f32;
+        let ds1 = d * (q1 & 63) as f32;
+        let dm1 = dmin * (q5 & 63) as f32;
+        let ds2 = d * (q2 & 63) as f32;
+        let dm2 = dmin * (q6 & 63) as f32;
+        let ds3 = d * (q3 & 63) as f32;
+        let dm3 = dmin * (q7 & 63) as f32;
+        let ds4 = d * ((q8 & 15) | ((q0 >> 6) << 4)) as f32;
+        let dm4 = dmin * ((q8 >> 4) | ((q4 >> 6) << 4)) as f32;
+        let ds5 = d * ((q9 & 15) | ((q1 >> 6) << 4)) as f32;
+        let dm5 = dmin * ((q9 >> 4) | ((q5 >> 6) << 4)) as f32;
+        let ds6 = d * ((q10 & 15) | ((q2 >> 6) << 4)) as f32;
+        let dm6 = dmin * ((q10 >> 4) | ((q6 >> 6) << 4)) as f32;
+        let ds7 = d * ((q11 & 15) | ((q3 >> 6) << 4)) as f32;
+        let dm7 = dmin * ((q11 >> 4) | ((q7 >> 6) << 4)) as f32;
+        let xb = sb * 256 + p;
+        let b0 = w[o + 48 + p];
+        let h0 = ((qh & 1) << 4) as u8;
+        let h1 = (((qh >> 1) & 1) << 4) as u8;
+        acc += (ds0 * ((b0 & 15) | h0) as f32 - dm0) * x[xb];
+        acc += (ds1 * ((b0 >> 4) | h1) as f32 - dm1) * x[xb + 32];
+        let b1 = w[o + 80 + p];
+        let h2 = (((qh >> 2) & 1) << 4) as u8;
+        let h3 = (((qh >> 3) & 1) << 4) as u8;
+        acc += (ds2 * ((b1 & 15) | h2) as f32 - dm2) * x[xb + 64];
+        acc += (ds3 * ((b1 >> 4) | h3) as f32 - dm3) * x[xb + 96];
+        let b2 = w[o + 112 + p];
+        let h4 = (((qh >> 4) & 1) << 4) as u8;
+        let h5 = (((qh >> 5) & 1) << 4) as u8;
+        acc += (ds4 * ((b2 & 15) | h4) as f32 - dm4) * x[xb + 128];
+        acc += (ds5 * ((b2 >> 4) | h5) as f32 - dm5) * x[xb + 160];
+        let b3 = w[o + 144 + p];
+        let h6 = (((qh >> 6) & 1) << 4) as u8;
+        let h7 = (((qh >> 7) & 1) << 4) as u8;
+        acc += (ds6 * ((b3 & 15) | h6) as f32 - dm6) * x[xb + 192];
+        acc += (ds7 * ((b3 >> 4) | h7) as f32 - dm7) * x[xb + 224];
         sb += 1;
     }
     acc
