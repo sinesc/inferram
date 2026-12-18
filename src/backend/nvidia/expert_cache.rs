@@ -118,17 +118,43 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         None
     }
 
+    /// Evict the lowest-priority entry (oldest first within a priority class)
+    /// that `keep` accepts.
+    fn evict_first<F: Fn(&K) -> bool>(&mut self, keep: F) -> Option<(K, V)> {
+        let (prio, t, key) = self.order.iter().find(|(_, _, k)| keep(k)).cloned()?;
+        let (v, sz, _, _) = self.entries.remove(&key)?;
+        self.used_bytes -= sz;
+        self.order.remove(&(prio, t, key.clone()));
+        self.stats.evictions += 1;
+        self.stats.evicted_bytes += sz as u64;
+        Some((key, v))
+    }
+
     /// Evict the lowest-priority entry, oldest first within a priority class.
     fn evict_lru(&mut self) -> Option<(K, V)> {
-        let (prio, t, key) = self.order.iter().next().cloned()?;
-        if let Some((v, sz, _, _)) = self.entries.remove(&key) {
-            self.used_bytes -= sz;
-            self.order.remove(&(prio, t, key.clone()));
-            self.stats.evictions += 1;
-            self.stats.evicted_bytes += sz as u64;
-            return Some((key, v));
+        self.evict_first(|_| true)
+    }
+
+    /// Priority of the coldest resident entry whose key is not in `excluded`.
+    /// The decode thread uses this to pick a victim that the token in flight did
+    /// not select (those ids may be the ones a waiting kernel is about to read).
+    pub fn coldest_except(&self, excluded: &[K]) -> Option<u64> {
+        self.order
+            .iter()
+            .find(|(_, _, k)| !excluded.contains(k))
+            .map(|(p, _, _)| *p)
+    }
+
+    /// Evict up to `n` coldest entries whose key is not in `excluded`.
+    pub fn evict_coldest_except(&mut self, n: usize, excluded: &[K]) -> Vec<(K, V)> {
+        let mut out = Vec::with_capacity(n.min(self.entries.len()));
+        while out.len() < n {
+            match self.evict_first(|k| !excluded.contains(k)) {
+                Some(kv) => out.push(kv),
+                None => break,
+            }
         }
-        None
+        out
     }
 
     /// Priority of the coldest resident entry, if any (callers use this to
@@ -394,6 +420,24 @@ mod tests {
         out.sort_by_key(|kv| kv.0);
         assert_eq!(out, vec![(1, vec![1; 50]), (2, vec![2; 50])]);
         assert_eq!(c.used_bytes(), 100);
+    }
+
+    #[test]
+    fn pinned_keys_are_skipped_by_eviction() {
+        let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
+        c.insert(1, vec![0; 10], 1);
+        c.insert(2, vec![0; 10], 2);
+        c.insert(3, vec![0; 10], 3);
+        // the two coldest are pinned: only 3 is a legal victim
+        assert_eq!(c.coldest_except(&[1, 2]), Some(3));
+        assert_eq!(c.coldest_except(&[1, 2, 3]), None);
+        let ev = c.evict_coldest_except(1, &[1, 2]);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, 3);
+        // nothing left to evict without touching a pinned key
+        assert!(c.evict_coldest_except(1, &[1, 2]).is_empty());
+        assert!(c.peek(&1).is_some() && c.peek(&2).is_some());
+        assert_eq!(c.len(), 2);
     }
 
     #[test]

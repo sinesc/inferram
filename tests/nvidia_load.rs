@@ -117,16 +117,19 @@ fn nvidia_load_and_cache() {
     // out-of-range expert is a clean error
     assert!(w.expert_resident(0, &[n_expert as u32]).is_err());
 
-    // eviction pressure: hold each layer to two slots and stream 48 experts
-    // through layer 1, so every load evicts the previous entry's neighbour. The
-    // evicted expert's slot-table entry must be cleared, and the table must agree
-    // with the cache (one live entry per resident expert, no stale ones).
+    // eviction pressure: ask for a tiny cap (2, floored to one routing's worth of
+    // slots = n_expert_used) and stream 48 experts through layer 1, so every load
+    // past the eighth evicts. The evicted expert's doorbell and slot-table entry must be
+    // cleared, and the table must agree with the cache (one live entry per resident
+    // expert, no stale ones).
     let full_cap = w.cache_cap();
     w.set_slot_capacity(2).expect("shrink");
     let cap = w.cache_cap();
+    // the slab allocation stays fixed; only the logical capacity shrinks
+    assert_eq!(w.cache_slots(), slots, "slab allocation must not move");
     assert!(
         cap > 0 && cap < full_cap / 10,
-        "expected a cap of a couple of slots per layer, got {cap} of {full_cap}"
+        "expected a cap of a few slots per layer, got {cap} of {full_cap}"
     );
     for e in 0..48u32 {
         w.expert_resident(1, &[e]).expect("expert under pressure");
@@ -167,8 +170,8 @@ fn nvidia_load_and_cache() {
         live, resident_n,
         "slot table and cache disagree: {live} live entries vs {resident_n} resident:{live_list}"
     );
-    // the two most recent layer-1 experts are still there
-    for e in [46u32, 47] {
+    // the most recent layer-1 experts are still there
+    for e in [40u32, 46, 47] {
         assert!(entry(&table, 1, e as usize) != 0);
     }
     assert_eq!(entry(&table, 1, 0), 0, "evicted entry was not cleared");

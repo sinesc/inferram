@@ -414,9 +414,14 @@ Between them sits P7, QSA device selection (see its section below). Planned next
 pointer table, so residency stops being decided inside a layer, which is the
 prerequisite for graph capture and for removing the 41 per-layer host syncs; P10a
 added phase attribution and corrected the idle premise, P10b verified the atomic
-wait / stream memops / graph capture spikes, **P10c implemented the slabs and the
-slot table**: GPU0 +1.2% warm / +1.0% cold, cache bookkeeping simplified, the pool
-and OOM retry deleted).
+wait / stream memops / graph capture spikes, P10c implemented the slabs and the
+slot table (GPU0 +1.2% warm), **P10d implemented the device-side wait and the
+async miss service** - mapped host-memory log, router publication, `moe_wait`,
+pins for eviction, no per-layer host sync left in a token. Throughput is neutral:
+the remaining decode stall is the exposed upload wait (~2.6 ms/token on GPU0,
+measured with `INFERRAM_NVIDIA_NOWAIT`), not host serialisation, so the
+kernel-efficiency pass is the next lever and P10e (graphs) would reclaim the ~0.4
+ms/token the extra launches cost).
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,

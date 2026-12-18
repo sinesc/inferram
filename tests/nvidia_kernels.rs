@@ -1006,18 +1006,88 @@ fn moe_step_matches_cpu() {
 
     let mut sel_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, K).expect("alloc");
     let mut w_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, K).expect("alloc");
+    // P10d publication: the router reads the doorbell for each selected id, writes
+    // the per-layer mask and the host-visible log entry, then releases the head.
+    let doorbell = DeviceBuffer::<u32>::zeroed(&gpu.stream, N_EXP).expect("alloc doorbell");
+    let mut mask = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc mask");
+    let shared = inferram::backend::nvidia::device::MappedHost::zeroed(&gpu.ctx, 32)
+        .expect("shared mapped host");
     kernels
         .moe_router_topk(
             &gpu,
             &logits_dev,
             &mut sel_dev,
             &mut w_dev,
+            &doorbell,
+            &mut mask,
+            shared.dev_slice(16, 2 + K),
+            shared.dev_slice(0, 1),
+            0,
+            1,
             N_EXP as u32,
             K as u32,
+            N_EXP as u32,
         )
         .expect("topk");
     let sel_gpu = sel_dev.to_host_vec(&gpu.stream).expect("d2h");
     let w_gpu = w_dev.to_host_vec(&gpu.stream).expect("d2h");
+    // nothing is resident, so every selected id must be reported missing, and the
+    // host-visible log entry must be visible once the head word is (acquire load).
+    // The host read is not stream-ordered, so wait for the kernel first.
+    gpu.stream.synchronize().expect("sync");
+    assert_eq!(
+        shared.load(0),
+        1,
+        "router did not publish the log head to mapped host memory"
+    );
+    assert_eq!(shared.get(17), 0xFF, "expected every selected id missing");
+    for (i, &id) in sel_gpu.iter().enumerate() {
+        assert_eq!(
+            shared.get(16 + 2 + i),
+            id,
+            "host log entry disagrees with sel at k={i}"
+        );
+    }
+    assert_eq!(mask.to_host_vec(&gpu.stream).expect("d2h")[0], 0xFF);
+    // now mark one selected expert resident: the router must clear its bit only
+    {
+        use inferram::backend::nvidia::cuda::sys as cb;
+        let r = unsafe {
+            cb::cuStreamWriteValue32_v2(
+                gpu.copy_stream.cu_stream(),
+                doorbell.cu_deviceptr() + sel_gpu[3] as u64 * 4,
+                1,
+                cb::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
+            )
+        };
+        assert_eq!(r, cb::cudaError_enum_CUDA_SUCCESS, "ring doorbell");
+        let ev = gpu.copy_stream.record_event(None).expect("record");
+        gpu.stream.wait(&ev).expect("wait");
+    }
+    kernels
+        .moe_router_topk(
+            &gpu,
+            &logits_dev,
+            &mut sel_dev,
+            &mut w_dev,
+            &doorbell,
+            &mut mask,
+            shared.dev_slice(16, 2 + K),
+            shared.dev_slice(0, 1),
+            0,
+            2,
+            N_EXP as u32,
+            K as u32,
+            N_EXP as u32,
+        )
+        .expect("topk again");
+    gpu.stream.synchronize().expect("sync");
+    assert_eq!(shared.load(0), 2, "second publication");
+    assert_eq!(
+        shared.get(17),
+        0xFF & !(1 << 3),
+        "the resident id must not be reported missing"
+    );
     assert_eq!(
         sel_cpu.iter().map(|x| *x as u32).collect::<Vec<u32>>(),
         sel_gpu,
@@ -2034,6 +2104,194 @@ fn stream_write_value_rings_a_doorbell_a_kernel_can_see() {
     let v = out.to_host_vec(&gpu.stream).expect("d2h");
     assert!(v.iter().all(|&x| x == 7), "write-value not visible: {v:?}");
     eprintln!("PASS stream_write_value_rings_a_doorbell_a_kernel_can_see");
+}
+
+/// P10d: mapped pinned host memory is shared state between the kernel and the
+/// decode thread with matching atomics - the device publishes an entry with a
+/// system release store and the host acquires it, and the host's word is visible
+/// to a kernel without any copy or stream operation.
+#[test]
+fn mapped_host_memory_carries_publications_both_ways() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::{Gpu, MappedHost};
+    use inferram::backend::nvidia::kernels::NvKernels;
+    use std::time::Instant;
+
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let sh = MappedHost::zeroed(&gpu.ctx, 16).expect("mapped host");
+    kernels
+        .spike_sys_write(&gpu, sh.dev_slice(8, 2), sh.dev_slice(4, 1), 42)
+        .expect("launch sys write");
+    // the host must observe the head with an acquire load and then see the payload
+    let t0 = Instant::now();
+    while sh.load(4) == 0 {
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "kernel publication never became visible to the host"
+        );
+        std::hint::spin_loop();
+    }
+    assert_eq!(sh.get(8), 42);
+    assert_eq!(sh.get(9), 43);
+
+    // host -> device: the word the host stores is what the kernel acquires
+    sh.store(5, 7);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    let mut out = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc out");
+    kernels
+        .spike_sys_read(&gpu, sh.dev_slice(5, 1), &mut out)
+        .expect("launch sys read");
+    assert_eq!(
+        out.to_host_vec(&gpu.stream).expect("d2h")[0],
+        7,
+        "kernel did not see the host's word"
+    );
+    eprintln!("PASS mapped_host_memory_carries_publications_both_ways");
+}
+
+/// P10d: `moe_wait`'s four exits. The fast path (router says nothing missing)
+/// returns without touching the doorbell; the slow path spins until every missing
+/// doorbell is rung by a *copy-stream* write (the publication path), and escapes
+/// both when the budget runs out and when the host raises the stop flag in mapped
+/// memory.
+#[test]
+fn moe_wait_exits() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::{Gpu, MappedHost};
+    use inferram::backend::nvidia::kernels::NvKernels;
+    use std::time::Instant;
+
+    const NEXP: usize = 16;
+    const K: usize = 8;
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let doorbell = DeviceBuffer::<u32>::zeroed(&gpu.stream, NEXP).expect("doorbell");
+    let sel_ids: Vec<u32> = vec![5, 2, 7, 0, 4, 1, 6, 3];
+    let sel = DeviceBuffer::from_host(&gpu.stream, &sel_ids).expect("sel");
+    let sh = MappedHost::zeroed(&gpu.ctx, 8).expect("mapped host");
+    let mut status = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("status");
+    let masks = [
+        DeviceBuffer::from_host(&gpu.stream, &[0u32]).expect("mask"),
+        DeviceBuffer::from_host(&gpu.stream, &[0b101u32]).expect("mask"),
+        DeviceBuffer::from_host(&gpu.stream, &[0b1u32]).expect("mask"),
+    ];
+
+    // 1. fast path: the router saw everything resident
+    sh.store(0, 0);
+    kernels
+        .moe_wait(
+            &gpu,
+            &doorbell,
+            &masks[0],
+            &sel,
+            sh.dev_slice(0, 1),
+            &mut status,
+            0,
+            NEXP as u32,
+            K as u32,
+            8_000_000,
+        )
+        .expect("launch moe_wait");
+    assert_eq!(status.to_host_vec(&gpu.stream).expect("d2h")[0], 1);
+
+    // 2. slow path, then publish from the copy stream while the kernel spins
+    sh.store(0, 0);
+    kernels
+        .moe_wait(
+            &gpu,
+            &doorbell,
+            &masks[1],
+            &sel,
+            sh.dev_slice(0, 1),
+            &mut status,
+            0,
+            NEXP as u32,
+            K as u32,
+            8_000_000,
+        )
+        .expect("launch moe_wait");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    {
+        use inferram::backend::nvidia::cuda::sys as cb;
+        for &k in &[0usize, 2] {
+            let r = unsafe {
+                cb::cuStreamWriteValue32_v2(
+                    gpu.copy_stream.cu_stream(),
+                    doorbell.cu_deviceptr() + sel_ids[k] as u64 * 4,
+                    1,
+                    cb::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
+                )
+            };
+            assert_eq!(r, cb::cudaError_enum_CUDA_SUCCESS);
+        }
+    }
+    let t0 = Instant::now();
+    assert_eq!(
+        status.to_host_vec(&gpu.stream).expect("d2h")[0],
+        1,
+        "moe_wait did not proceed after the doorbells were rung"
+    );
+    assert!(t0.elapsed().as_secs_f64() < 1.0, "wake took too long");
+    // reset the doorbell words for the remaining checks
+    for &k in &[0usize, 2] {
+        inferram::backend::nvidia::uploader::write_u32(
+            &gpu.copy_stream,
+            doorbell.cu_deviceptr() + sel_ids[k] as u64 * 4,
+            0,
+        )
+        .expect("clear doorbell");
+    }
+    gpu.copy_stream.synchronize().expect("sync");
+
+    // 3. budget escape: nothing publishes
+    sh.store(0, 0);
+    kernels
+        .moe_wait(
+            &gpu,
+            &doorbell,
+            &masks[2],
+            &sel,
+            sh.dev_slice(0, 1),
+            &mut status,
+            0,
+            NEXP as u32,
+            K as u32,
+            400,
+        )
+        .expect("launch moe_wait");
+    assert_eq!(status.to_host_vec(&gpu.stream).expect("d2h")[0], 0);
+
+    // 4. cooperative stop: host writes the mapped stop word while the kernel spins
+    sh.store(0, 0);
+    kernels
+        .moe_wait(
+            &gpu,
+            &doorbell,
+            &masks[2],
+            &sel,
+            sh.dev_slice(0, 1),
+            &mut status,
+            0,
+            NEXP as u32,
+            K as u32,
+            8_000_000,
+        )
+        .expect("launch moe_wait");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    sh.store(0, 1);
+    assert_eq!(
+        status.to_host_vec(&gpu.stream).expect("d2h")[0],
+        2,
+        "moe_wait did not observe the host's stop flag"
+    );
+    eprintln!("PASS moe_wait_exits");
 }
 
 #[test]

@@ -15,6 +15,13 @@
 //! rows through a cell list. While the selection covers every causal cell
 //! (n_cached <= width) the dense path runs unchanged.
 //!
+//! P10d made the MoE layer asynchronous: the decode thread launches a whole token
+//! and then services the expert cache while the device runs it. The router kernel
+//! publishes each layer's selection (and which of its ids are not resident) into a
+//! host-visible log, `moe_wait` spins on device doorbells until the misses have
+//! landed, and the host's service loop answers the log as it arrives. There is no
+//! per-layer host sync anywhere in a decode token.
+//!
 //! The step helpers are free functions over (gpu, kernels, weights, scratch)
 //! so the orchestrator can destructure `Forward` and borrow scratch mutably
 //! while the helpers borrow the rest immutably.
@@ -38,6 +45,12 @@ use crate::backend::R;
 /// it, and the selected set never exceeds it. `NvWeights::load` rejects artifacts
 /// that would need a wider selection.
 pub const MAX_DENSE_CELLS: usize = 2051;
+
+/// How many layers the decode thread may launch ahead of the layer the device
+/// has routed. Eight layers is ~330 launches, well inside the driver's command
+/// buffer, and it bounds how long the host can be parked inside a launch call
+/// while the device waits for an upload (see the layer loop in `forward_token`).
+const LOOKAHEAD_LAYERS: usize = 8;
 
 /// Layer-steps served through the selection path (cumulative diagnostics).
 static QSA_SELECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -165,11 +178,15 @@ struct Scratch {
     scores_event: CudaEvent,
     // MoE
     logits_r: DeviceBuffer<f32>,
-    sel: DeviceBuffer<u32>,
-    /// pinned staging for the async per-layer selection D2H
-    sel_pinned: PinnedHostBuffer<u32>,
-    /// marks the selection D2H complete on the compute stream
-    sel_event: CudaEvent,
+    /// per-layer selection, `n_layer * n_expert_used` ids: the router writes its
+    /// layer's slice, the fused gemvs and `moe_wait` index it, and nothing per
+    /// token is copied from the host
+    sel_all: DeviceBuffer<u32>,
+    /// per-layer miss mask the router computed (`n_layer` words): 0 means every
+    /// selected id was resident, which is `moe_wait`'s fast path
+    masks: DeviceBuffer<u32>,
+    /// per-layer `moe_wait` outcome (`n_layer` words: 1 ok, 0 budget, 2 stopped)
+    wait_status: DeviceBuffer<u32>,
     weights_m: DeviceBuffer<f32>,
     /// [n_expert_used * n_ff_exp] fused gateup output / down input
     act: DeviceBuffer<f32>,
@@ -261,14 +278,9 @@ impl<'a> Forward<'a> {
                 .new_event()
                 .map_err(|e| ModelError(format!("qsa event: {e:?}")))?,
             logits_r: alloc_f(gpu, a.n_expert)?,
-            sel: DeviceBuffer::<u32>::zeroed(&gpu.stream, a.n_expert_used)
-                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
-            sel_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, a.n_expert_used)
-                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
-            sel_event: gpu
-                .ctx
-                .new_event()
-                .map_err(|e| ModelError(format!("sel event: {e:?}")))?,
+            sel_all: alloc_u32(gpu, a.n_layer * a.n_expert_used)?,
+            masks: alloc_u32(gpu, a.n_layer)?,
+            wait_status: alloc_u32(gpu, a.n_layer)?,
             weights_m: alloc_f(gpu, a.n_expert_used)?,
             act: alloc_f(gpu, a.n_expert_used * a.n_ff_exp)?,
             contribs: alloc_f(gpu, a.n_expert_used * a.n_embd)?,
@@ -325,10 +337,30 @@ impl<'a> Forward<'a> {
             a.hc_count as u32,
         )?;
 
+        // Open the token: this resets the host-visible routing log and the
+        // eviction pins. Everything below is enqueued on the compute stream; the
+        // device proceeds on its own, and the host's only job until the token ends
+        // is `service` (answer the routers' misses).
+        let seq = weights.begin_token();
+        let head_base = weights.token_head_base();
+        let _ti = std::time::Instant::now();
+
         let mut ssm_slot = 0usize;
         let mut kv_slot = 0usize;
         let mut idx_slot = 0usize;
         for il in 0..a.n_layer {
+            // Keep the launch queue bounded. The driver's command buffer holds
+            // about a thousand launches and a token is ~1700: launching the whole
+            // token up front parks the decode thread inside cuLaunchKernel once the
+            // buffer fills, which is fatal when the device is then waiting in
+            // `moe_wait` for a miss this very thread has to answer. Never let the
+            // host sit inside a launch while the device could be waiting: stay at
+            // most LOOKAHEAD_LAYERS ahead of what the device has routed, and service
+            // the cache in the meantime.
+            while weights.layers_logged() + LOOKAHEAD_LAYERS < il {
+                weights.service()?;
+                std::hint::spin_loop();
+            }
             if a.ple_layers.contains(&il) {
                 ple_step(gpu, kernels, weights, scratch, sess, tok)?;
             }
@@ -347,8 +379,13 @@ impl<'a> Forward<'a> {
             }
             hc_combine(gpu, kernels, weights, scratch)?;
             hc_mix(gpu, kernels, weights, scratch, il, "ffn")?;
-            moe_step(gpu, kernels, weights, scratch, il)?;
+            moe_step(gpu, kernels, weights, scratch, il, head_base)?;
             hc_combine(gpu, kernels, weights, scratch)?;
+            // The host is ahead of the device by design here; between layers it
+            // answers whatever the routers have logged so far, which keeps a
+            // demand miss from stalling the device for more than one layer's
+            // launch time.
+            weights.service()?;
         }
 
         // final HC mix (= output norm) + output head
@@ -360,17 +397,70 @@ impl<'a> Forward<'a> {
             &mut scratch.logits,
             (a.n_embd / 32) as u32,
         )?;
-        sess.pos += 1;
-        let _tl = std::time::Instant::now();
-        let logits = scratch
-            .logits
-            .to_host_vec(&gpu.stream)
+        weights.t_issue_add(_ti.elapsed().as_nanos() as u64);
+
+        // Logits and wait status travel asynchronously into pinned staging, then
+        // the done marker publishes the token sequence into mapped host memory:
+        // the decode thread waits for that word, not for a GPU event.
+        unsafe {
+            cuda_core::memory::memcpy_dtoh_async(
+                weights.logits_pinned().as_ptr() as *mut f32,
+                scratch.logits.cu_deviceptr(),
+                a.vocab * std::mem::size_of::<f32>(),
+                gpu.stream.cu_stream(),
+            )
             .map_err(|e| ModelError(format!("logits d2h: {e:?}")))?;
-        weights.t_out_add(_tl.elapsed().as_nanos() as u64);
-        weights.t_token_add(_tt0.elapsed().as_nanos() as u64);
+            cuda_core::memory::memcpy_dtoh_async(
+                weights.status_pinned().as_ptr() as *mut u32,
+                scratch.wait_status.cu_deviceptr(),
+                a.n_layer * std::mem::size_of::<u32>(),
+                gpu.stream.cu_stream(),
+            )
+            .map_err(|e| ModelError(format!("status d2h: {e:?}")))?;
+        }
+        kernels.mark_done(gpu, weights.shared_done(), seq)?;
+
+        let _tw = std::time::Instant::now();
+        weights.wait_token(seq)?;
+        sess.pos += 1;
+
+        // A layer whose wait gave up ran with that layer's missing experts
+        // skipped (the fused gemvs return early on a null slot entry), so its
+        // logits are not a result - never return them.
+        let status = &weights.status_pinned().as_slice()[..a.n_layer];
+        // INFERRAM_NVIDIA_NOWAIT skips the wait kernel, so it writes no status:
+        // the debug bypass is the one case where "no status" is not a failure
+        if weights.wait_bypass() != 0 {
+            let logits = weights.logits_pinned().as_slice()[..a.vocab].to_vec();
+            weights.t_total_add(_tt0.elapsed().as_nanos() as u64);
+            weights.profile_end_token();
+            return Ok(logits);
+        }
+        if let Some((l, &st)) = status.iter().enumerate().find(|(_, &s)| s != 1) {
+            return Err(ModelError(format!(
+                "expert wait failed in layer {l} (status {st}): {}",
+                match st {
+                    0 => "spin budget expired without the upload landing",
+                    2 => "token was cancelled",
+                    _ => "unknown wait status",
+                }
+            )));
+        }
+        let logits = weights.logits_pinned().as_slice()[..a.vocab].to_vec();
+        weights.t_total_add(_tt0.elapsed().as_nanos() as u64);
         // token complete: slide the routing-frequency window the cache ranks by
+        // and drop the eviction pins
         weights.profile_end_token();
         Ok(logits)
+    }
+}
+
+impl Drop for Forward<'_> {
+    fn drop(&mut self) {
+        // a Forward dropped mid-token (an error part way through the layer loop)
+        // must release any kernel still waiting on a miss; `begin_token` clears
+        // the flag again, so this is harmless on the normal path
+        self.weights.stop_token();
     }
 }
 
@@ -845,11 +935,10 @@ fn attn_step(
     if select {
         // the scores D2H was recorded before the projections were queued, so this
         // wait is normally already satisfied
-        let _tc = std::time::Instant::now();
-        s.scores_event
-            .synchronize()
-            .map_err(|e| ModelError(format!("qsa score wait: {e:?}")))?;
-        w.t_scores_add(_tc.elapsed().as_nanos() as u64);
+        // the host needs the block scores to select cells, so this layer is a
+        // real host/device round trip; the wait services the expert cache
+        // meanwhile, so a MoE miss earlier in the token cannot deadlock it
+        w.wait_event(&s.scores_event)?;
         let nb_blocks = n_cached.div_ceil(ratio);
         let host = &mut s.scores_host;
         host.clear();
@@ -913,13 +1002,23 @@ fn attn_step(
 /// Bytes to hand the upload threads per token. Since P9 this only bounds the work
 /// `service_prefetch` does on the decode thread (queueing is a mutex push, the copy
 /// happens elsewhere), so it is set high enough to keep the queue saturated; the
-/// real limits are the cache cap and `PENDING_MAX_BLOBS`.
-const PREFILL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-
 /// MoE token mixer; writes `scratch.block_out`.
-fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize) -> R<()> {
+///
+/// Asynchronous since P10d: the router publishes its selection and miss mask into
+/// the host-visible log, `moe_wait` spins on the device doorbells, and the decode
+/// thread answers the log from its service loop. Nothing here waits for the host.
+fn moe_step(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    il: usize,
+    head_base: u32,
+) -> R<()> {
     let a = &w.arch;
     let b = format!("blk.{il}.");
+    let n_expert = a.n_expert as u32;
+    let n_used = a.n_expert_used as u32;
 
     // router (F32 [n_embd, n_expert] = row-major [n_expert][n_embd])
     k.f32_gemv(
@@ -929,37 +1028,31 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         &mut s.logits_r,
         a.n_embd as u32,
     )?;
-    k.softmax_1d(gpu, &mut s.logits_r, a.n_expert as u32)?;
+    k.softmax_1d(gpu, &mut s.logits_r, n_expert)?;
+    // top-k + publication: the router writes this layer's ids into `sel_all`, the
+    // per-layer miss mask (which ids the doorbell said were not resident), and the
+    // host-visible log entry, then releases the log head. The host reads that
+    // asynchronously and posts the misses; nothing waits for it here.
     k.moe_router_topk(
         gpu,
         &s.logits_r,
-        &mut s.sel,
+        &mut s.sel_all,
         &mut s.weights_m,
-        a.n_expert as u32,
-        a.n_expert_used as u32,
+        w.doorbell(),
+        &mut s.masks,
+        w.shared_log(il),
+        w.shared_head(),
+        il as u32,
+        head_base + il as u32 + 1,
+        n_expert,
+        n_used,
+        n_expert,
     )?;
 
-    // Async D2H of the selection into pinned staging. The host still needs
-    // the ids (the LRU expert cache decides upload-vs-hit per expert), but
-    // the copy is event-gated instead of a full stream sync, and the
-    // shared-expert gemvs below - independent of `sel` - keep the GPU busy
-    // while the host waits.
-    unsafe {
-        cuda_core::memory::memcpy_dtoh_async(
-            s.sel_pinned.as_mut_ptr(),
-            s.sel.cu_deviceptr(),
-            a.n_expert_used * std::mem::size_of::<u32>(),
-            gpu.stream.cu_stream(),
-        )
-    }
-    .map_err(|e| ModelError(format!("sel d2h: {e:?}")))?;
-    s.sel_event
-        .record(&gpu.stream)
-        .map_err(|e| ModelError(format!("sel event record: {e:?}")))?;
-
     // shared expert gemvs: silu(gate)*up -> down, times sigmoid(dot(mixed,
-    // shgate)). These write only their own scratch buffers, so launching
-    // them ahead of the selection wait changes timing, not results.
+    // shgate)). They do not depend on the routed selection, so they sit between
+    // the router and the wait: the device does useful work while the host is
+    // still fetching the misses the router just logged.
     k.q8_gemv(
         gpu,
         w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
@@ -990,58 +1083,45 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         a.n_embd as u32,
     )?;
 
-    // The host is about to block on the selection. Use that window to stream
-    // the profile's ranked experts in ahead of demand: issuing here costs
-    // nothing (the copy stream is otherwise idle) and the transfers overlap
-    // the wait, so by the time a later token needs one it is already resident.
-    // service_prefetch never blocks and never makes the compute stream wait.
-    if w.prefill_enabled() {
-        w.service_prefetch(PREFILL_BUDGET_BYTES)?;
+    // wait for this layer's selected experts to be published. One block, one
+    // thread, spinning on the device doorbells; when the router found everything
+    // resident (the common case) it returns after a single load.
+    // INFERRAM_NVIDIA_NOWAIT skips the wait kernel entirely: the fused gemvs then
+    // skip whatever is not published yet, which keeps parity/load runs possible
+    // while a wait bug is hunted (Strata's STRATA_DOORBELL_NOCHECK lesson)
+    if w.wait_bypass() == 0 {
+        k.moe_wait(
+            gpu,
+            w.doorbell(),
+            &s.masks,
+            &s.sel_all,
+            w.shared_stop(),
+            &mut s.wait_status,
+            il as u32,
+            n_expert,
+            n_used,
+            w.wait_budget(),
+        )?;
     }
-
-    // wait for the selection, then run the routed experts
-    let _ts = std::time::Instant::now();
-    s.sel_event
-        .synchronize()
-        .map_err(|e| ModelError(format!("sel event wait: {e:?}")))?;
-    w.t_sel_add(_ts.elapsed().as_nanos() as u64);
-    // copy the ids out of the pinned buffer so the borrow ends before the
-    // expert loop mutates other scratch fields
-    let mut sel_ids = [0u32; 16];
-    assert!(a.n_expert_used <= sel_ids.len());
-    sel_ids[..a.n_expert_used].copy_from_slice(&s.sel_pinned.as_slice()[..a.n_expert_used]);
-
-    // Make the selected experts resident. With the slab in place this is the only
-    // host work per layer: a hit costs nothing (the slot-table entry is already
-    // published and its address is constant), a miss uploads into a reserved slab
-    // slot and publishes the entry on the copy stream, and the compute stream is
-    // ordered after that event. The kernels then resolve expert id -> pointer
-    // themselves through the persistent table, so nothing is written per token.
-    let (gd, _, dd) = w.expert_dtypes(il as u32)?;
-    let nused = a.n_expert_used;
-    // Feed the residency profile with what this token actually routes to here.
-    // This is a hint only - an expert that is not resident is fetched and used
-    // identically - so it cannot change results, only miss rates.
-    w.profile_record(il, &sel_ids[..nused]);
-    w.expert_resident(il as u32, &sel_ids[..nused])?;
 
     // dtype ids in this artifact family: 12 = Q4_K, 13 = Q5_K, 14 = Q6_K,
     // 23 = IQ4_XS. gate/up share a dtype per layer (Unsloth Dynamic); the
     // fused gateup writes act[expert * n_ff_exp + row] and down writes the
     // contribs slot directly (weighted_add applies the top-k weights in
-    // selection order, matching the CPU's sequential accumulation). The fused
-    // kernels hardcode 8 experts (qwen4exp n_expert_used).
+    // selection order, matching the CPU's sequential accumulation). Both kernels
+    // resolve expert id -> slot through the device table; a zero entry means the
+    // wait gave up, and they skip that expert instead of dereferencing null.
+    let (gd, _, dd) = w.expert_dtypes(il as u32)?;
     let table = w.slot_table();
-    let n_expert = a.n_expert as u32;
     match gd {
         23 => k.moe_gateup_silu_iq4xs(
-            gpu, table, &s.sel, il as u32, n_expert, &s.mixed, &mut s.act,
+            gpu, table, &s.sel_all, il as u32, n_expert, &s.mixed, &mut s.act,
         )?,
         12 => k.moe_gateup_silu_q4k(
-            gpu, table, &s.sel, il as u32, n_expert, &s.mixed, &mut s.act,
+            gpu, table, &s.sel_all, il as u32, n_expert, &s.mixed, &mut s.act,
         )?,
         13 => k.moe_gateup_silu_q5k(
-            gpu, table, &s.sel, il as u32, n_expert, &s.mixed, &mut s.act,
+            gpu, table, &s.sel_all, il as u32, n_expert, &s.mixed, &mut s.act,
         )?,
         d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
     }
@@ -1049,7 +1129,7 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         13 => k.moe_down_q5k(
             gpu,
             table,
-            &s.sel,
+            &s.sel_all,
             il as u32,
             n_expert,
             &s.act,
@@ -1058,7 +1138,7 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         14 => k.moe_down_q6k(
             gpu,
             table,
-            &s.sel,
+            &s.sel_all,
             il as u32,
             n_expert,
             &s.act,
@@ -1071,7 +1151,7 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
         &mut s.block_out,
         &s.contribs,
         &s.weights_m,
-        a.n_expert_used as u32,
+        n_used,
         a.n_embd as u32,
     )?;
 

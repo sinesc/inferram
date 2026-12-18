@@ -1,31 +1,44 @@
-//! Weight placement for the nvidia backend (P1: load + residency + expert
-//! cache; kernels come in P2).
+//! Weight placement for the nvidia backend: resident tensors, per-layer expert
+//! slabs, and the residency bookkeeping the asynchronous decode path (P10d)
+//! drives.
 //!
-//! The model does not fit in VRAM (23.7 GB trunk + 21.7 GB engram vs 16 GB),
-//! so placement follows Strata's tiered design in its simplest useful form:
+//! The model does not fit in VRAM (23.7 GB trunk + 21.7 GB engram vs 16 GB), so
+//! placement follows Strata's tiered design:
 //!
 //! - every non-expert tensor is uploaded to VRAM once at load (raw quantized
 //!   bytes; ~5 GB for this artifact family);
-//! - the three stacked expert tensors per layer (`ffn_{gate,up,down}_exps`,
-//!   expert axis outermost => one contiguous byte slice per expert) stay on
-//!   the mmap and are pulled into a byte-budgeted LRU VRAM cache on demand;
+//! - each MoE layer owns three contiguous expert slabs (`LayerSlab`: gate, up,
+//!   down) cut at the layer's own stride, and a per-layer count-based LRU decides
+//!   which expert id lives in which slot. One `slot_table` array
+//!   (`n_layer x n_expert x 3` device addresses) and one `doorbell` array
+//!   (`n_layer x n_expert` flags) are allocated at load and never reallocated: the
+//!   fused MoE kernels resolve expert id -> pointer through them, so a cache hit
+//!   needs no host work and the kernel arguments are the same every token;
 //! - the engram/PLE table stays a sparse CPU mmap (only ~136-byte rows are
-//!   touched per token); fetching rows is P2/P3 work.
+//!   touched per token).
+//!
+//! P10d moved residency out of the host's critical path: the decode thread
+//! launches a token and then services the cache while the device runs it. The
+//! router publishes each layer's selection and miss mask into a host-visible log
+//! in mapped pinned memory (`MappedHost`), `moe_wait` spins on the device
+//! doorbells until the misses have landed, and upload workers ring the doorbell on
+//! the copy stream after the bytes and the slot-table entry. Evictions respect the
+//! `Pins` of the token in flight (see `pins_for`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use cuda_core::DeviceBuffer;
+use cuda_core::{DeviceBuffer, PinnedHostBuffer};
 
 use crate::backend::nvidia::uploader;
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::layout;
-use crate::backend::nvidia::device::Gpu;
+use crate::backend::nvidia::device::{Gpu, MappedHost};
 use crate::backend::nvidia::expert_cache::{CacheStats, LruCache};
 use crate::backend::nvidia::forward;
 use crate::backend::nvidia::profile::ExpertProfile;
@@ -76,17 +89,122 @@ struct Layer {
 }
 
 impl Layer {
-    /// Same question as `LruCache::admits`, with the slab's free slots spent first.
-    /// A prefetch that cannot survive eviction would only displace something hotter.
-    fn admits(&self, prio: u64) -> bool {
-        if !self.free.is_empty() && self.lru.len() < self.lru.cap_bytes() {
-            return true;
-        }
-        match self.lru.coldest() {
-            Some(c) => prio > c,
-            None => !self.free.is_empty(),
+    /// Logical capacity left to reserve: the slab may be bigger than the
+    /// logical cap (`set_slot_capacity` shrinks the cap without moving the
+    /// allocation), so the free list alone cannot decide when to evict. Counting
+    /// `inflight` here is what guarantees `publish` never has to evict - and thus
+    /// never evicts an expert the token in flight pinned.
+    fn room(&self) -> usize {
+        self.lru
+            .cap_bytes()
+            .saturating_sub(self.lru.len() + self.inflight.len())
+    }
+}
+
+/// Words in the host-visible shared block (P10d's observation channel).
+///
+/// The router writes one `LOG_WORDS` entry per layer - `(layer, missed_mask,
+/// ids[..k])` - into words `SH_LOG + layer * LOG_WORDS`, then publishes
+/// `SH_HEAD = token_base + layer + 1` with a system-scope release store. The decode
+/// thread polls `SH_HEAD` and reads the entries it covers, which is how it learns
+/// of misses without a per-layer sync. `SH_STOP` is the host's cooperative cancel
+/// for `moe_wait`, and `SH_DONE` is the token-complete marker the decode thread
+/// waits for instead of a CUDA event.
+const MAX_USED: usize = 16;
+const LOG_WORDS: usize = 2 + MAX_USED;
+const SH_HEAD: usize = 0;
+const SH_STOP: usize = 1;
+const SH_DONE: usize = 2;
+const SH_LOG: usize = 4;
+
+/// Spins `moe_wait` may spend before giving up on an upload. One spin is a
+/// nanosleep(200) plus a few loads (~125 ns measured), so this is ~12 s: a cold
+/// first token reads its 8 experts per layer from disk, which measured 560 ms on
+/// the slowest layer here, so the bound has to sit far above a slow *normal*
+/// upload - a lost job is a bug or an I/O error, never normal operation.
+const MOE_WAIT_BUDGET: u32 = 100_000_000;
+
+/// Upper bound on the experts one layer selects (the router log entry size and
+/// the fused kernels' geometry both depend on it; this artifact family uses 8).
+pub const MAX_EXPERTS_USED: usize = MAX_USED;
+
+/// Which experts of one layer eviction must not touch.
+///
+/// A kernel of the token in flight reads the slot-table entry of every expert the
+/// token selected, and `moe_wait` may be spinning on its doorbell right now. So:
+/// - no token in flight: everything is evictable, nothing is pinned;
+/// - token in flight, layer already routed (its log entry was seen): everything is
+///   evictable except the ids it selected;
+/// - token in flight, layer not routed yet: nothing may be evicted, because its
+///   router may be running and about to read the doorbells.
+///
+/// This rule is what lets `post_expert` reuse a slot with no compute-stream fence:
+/// no kernel of the current token can be reading the victim (and earlier tokens
+/// have completed, since decode is one token at a time).
+#[derive(Clone, Copy)]
+struct Pins {
+    may_evict: bool,
+    ids: [u32; MAX_USED],
+    n: usize,
+}
+
+/// What the device's routing for the token in flight says so far.
+struct PinState {
+    /// a token's kernels are queued or running
+    in_token: bool,
+    /// layers whose log entry has been consumed (layers `0..head` are routable)
+    head: usize,
+    n_used: usize,
+    sel: Vec<[u32; MAX_USED]>,
+    missed: Vec<u32>,
+}
+
+impl PinState {
+    fn new(n_layer: usize, n_used: usize) -> Self {
+        PinState {
+            in_token: false,
+            head: 0,
+            n_used,
+            sel: vec![[0; MAX_USED]; n_layer],
+            missed: vec![0; n_layer],
         }
     }
+
+    fn pins_for(&self, layer: usize) -> Pins {
+        if !self.in_token {
+            Pins {
+                may_evict: true,
+                ids: [0; MAX_USED],
+                n: 0,
+            }
+        } else if layer < self.head {
+            Pins {
+                may_evict: true,
+                ids: self.sel[layer],
+                n: self.n_used,
+            }
+        } else {
+            Pins {
+                may_evict: false,
+                ids: [0; MAX_USED],
+                n: 0,
+            }
+        }
+    }
+}
+
+/// Result of `NvWeights::post_expert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Post {
+    /// a job was submitted, or the expert was already queued/in flight
+    Posted,
+    /// already resident
+    Resident,
+    /// prefill candidate not worth a slot (too cold, or no room)
+    NotAdmitted,
+    /// prefill candidate blocked because its layer's selection is not known yet
+    /// (the token in flight may still route to it): worth retrying later
+    PinBlocked,
 }
 
 /// The whole expert cache: one slab + LRU per MoE layer, plus the uniform slot
@@ -119,6 +237,13 @@ fn blob_bytes_geom(g: &ExpertGeom) -> usize {
 const PREFILL_QUEUE_MAX_BUDGET: usize = 128 * 1024 * 1024;
 /// Tokens between ranked-target rebuilds (see `service_prefetch_inner`).
 const RANK_REFRESH_TOKENS: u64 = 32;
+/// Minimum interval between prefill queue-fill passes, microseconds. The decode
+/// thread sits in the service loop for the whole token, so the fill work (which
+/// is the only service step that can do real work) is paced rather than run on
+/// every poll.
+const PREFETCH_FILL_INTERVAL_US: u64 = 200;
+/// Bytes the decode thread may queue per service pass.
+pub const PREFETCH_CALL_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Per-layer byte geometry of the stacked expert tensors: (slice base, bytes
 /// per expert). Bases are 0 - each expert's slice starts at its index within
@@ -173,6 +298,29 @@ pub struct NvWeights {
     /// device slot table: [n_layer][n_expert][3] base addresses, published on the
     /// copy stream when an expert lands in a slot and cleared when it leaves
     slot_table: DeviceBuffer<u64>,
+    /// device doorbell: one word per (layer, expert), set to 1 by the upload
+    /// worker after the entry is written and cleared by an eviction. The router
+    /// reads it to build a layer's miss mask, and `moe_wait` spins on it.
+    doorbell: DeviceBuffer<u32>,
+    /// host-visible shared block (mapped pinned memory): routing log, log head,
+    /// stop flag, token-complete marker
+    shared: MappedHost,
+    /// the token in flight's routing, as far as the decode thread has consumed it
+    pins: Mutex<PinState>,
+    /// log entries already drained this token (lock-free fast path)
+    log_seen: AtomicU32,
+    /// token sequence number (also the value `mark_done` publishes)
+    token_seq: AtomicU32,
+    /// base of the current token's log-head values: `(seq - 1) * n_layer`
+    token_base: AtomicU32,
+    /// `INFERRAM_NVIDIA_NOWAIT` debug bypass for `moe_wait`
+    nowait: u32,
+    /// expert wait budget in spins (see `moe_wait`)
+    wait_budget: u32,
+    /// pinned staging the token's logits and wait status are copied into before
+    /// the done marker; the decode thread reads them straight after it
+    logits_pinned: PinnedHostBuffer<f32>,
+    status_pinned: PinnedHostBuffer<u32>,
     /// decayed routing frequencies: what the cache should be holding
     profile: Mutex<ExpertProfile>,
     /// background expert prefill on/off (--expert-prefill)
@@ -180,22 +328,23 @@ pub struct NvWeights {
     /// uploads the background prefill had to abandon (VRAM/driver errors); it
     /// never fails a token, so the count is the only visible trace
     prefetch_fails: std::sync::atomic::AtomicU64,
-    /// host-time accounting for INFERRAM_STATS: the decode loop is host-bound
-    /// whenever these add up to more than the kernel time, so they are the first
-    /// numbers to look at when GPU utilisation is below 100%.
+    /// host-time accounting for INFERRAM_STATS, ns: where the decode thread's time
+    /// goes between the first launch of a token and the logits it returns.
+    /// `t_issue` is the launch loop, `t_wait` the service loop waiting for the
+    /// token-done marker (of which `t_service` is the part spent serving the
+    /// cache), `t_qsa` is a long-context QSA score wait, `t_total` the whole token.
+    t_issue: AtomicU64,
+    t_service: AtomicU64,
     t_wait: AtomicU64,
+    t_qsa: AtomicU64,
+    t_total: AtomicU64,
+    /// wall time of the last prefill queue-fill pass (microseconds since epoch)
+    last_fill_us: AtomicU64,
     /// split of `service_prefetch`: publishing finished uploads vs queueing new ones
     t_publish: AtomicU64,
     t_fill: AtomicU64,
     /// how often the ranked target list was rebuilt (it is not cheap)
     n_rank: AtomicU64,
-    /// P10a per-token host phases, ns: what the decode thread is doing between the
-    /// first launch of a token and the logits it returns. `host_issue` is derived as
-    /// the token span minus the waits, i.e. launch and stream-booking cost.
-    t_sel: AtomicU64,
-    t_scores: AtomicU64,
-    t_out: AtomicU64,
-    t_token: AtomicU64,
     rank_epoch: AtomicU64,
     /// upload-thread job failures seen at the last stats read
     up_fails: AtomicU64,
@@ -341,6 +490,9 @@ impl NvWeights {
         // slots and only the slot table exists.
         let slot_table = DeviceBuffer::<u64>::zeroed(&gpu.stream, prof_dims.0 * prof_dims.1 * 3)
             .map_err(|e| ModelError(format!("slot table alloc: {e:?}")))?;
+        let doorbell = DeviceBuffer::<u32>::zeroed(&gpu.stream, prof_dims.0 * prof_dims.1)
+            .map_err(|e| ModelError(format!("doorbell alloc: {e:?}")))?;
+        let shared = MappedHost::zeroed(&gpu.ctx, SH_LOG + prof_dims.0 * LOG_WORDS)?;
         let cache = Mutex::new(CacheState {
             layers: (0..prof_dims.0).map(|_| None).collect(),
             slots: 0,
@@ -362,6 +514,12 @@ impl NvWeights {
         )?;
 
         let theta_scale = (arch.rope_freq_base as f32).powf(-2.0 / arch.rope_dim_count as f32);
+        let n_expert_used = arch.n_expert_used;
+        let n_vocab = arch.vocab;
+        let logits_pinned_buf = PinnedHostBuffer::zeroed(&gpu.ctx, n_vocab)
+            .map_err(|e| ModelError(format!("logits staging: {e:?}")))?;
+        let status_pinned_buf = PinnedHostBuffer::zeroed(&gpu.ctx, prof_dims.0)
+            .map_err(|e| ModelError(format!("status staging: {e:?}")))?;
         Ok(NvWeights {
             arch,
             gpu,
@@ -374,17 +532,28 @@ impl NvWeights {
             expert_geom,
             cache,
             slot_table,
+            doorbell,
+            shared,
+            pins: Mutex::new(PinState::new(prof_dims.0, n_expert_used)),
+            log_seen: AtomicU32::new(0),
+            token_seq: AtomicU32::new(0),
+            token_base: AtomicU32::new(0),
+            nowait: u32::from(std::env::var("INFERRAM_NVIDIA_NOWAIT").ok().as_deref() == Some("1")),
+            wait_budget: MOE_WAIT_BUDGET,
+            logits_pinned: logits_pinned_buf,
+            status_pinned: status_pinned_buf,
             profile: Mutex::new(ExpertProfile::new(prof_dims.0, prof_dims.1)),
             prefetch: std::sync::atomic::AtomicBool::new(true),
             prefetch_fails: std::sync::atomic::AtomicU64::new(0),
-            t_wait: AtomicU64::new(0),
+            last_fill_us: AtomicU64::new(0),
             t_publish: AtomicU64::new(0),
             t_fill: AtomicU64::new(0),
             n_rank: AtomicU64::new(0),
-            t_sel: AtomicU64::new(0),
-            t_scores: AtomicU64::new(0),
-            t_out: AtomicU64::new(0),
-            t_token: AtomicU64::new(0),
+            t_issue: AtomicU64::new(0),
+            t_service: AtomicU64::new(0),
+            t_wait: AtomicU64::new(0),
+            t_qsa: AtomicU64::new(0),
+            t_total: AtomicU64::new(0),
             rank_epoch: AtomicU64::new(0),
             up_fails: AtomicU64::new(0),
             t_prefetch: AtomicU64::new(0),
@@ -406,6 +575,58 @@ impl NvWeights {
     /// model - which is also what a captured graph needs.
     pub fn slot_table(&self) -> &DeviceBuffer<u64> {
         &self.slot_table
+    }
+
+    /// Device doorbell array (`n_layer * n_expert` words, 1 = published).
+    pub fn doorbell(&self) -> &DeviceBuffer<u32> {
+        &self.doorbell
+    }
+
+    /// The host-visible shared block.
+    pub fn shared(&self) -> &MappedHost {
+        &self.shared
+    }
+
+    /// `(device address, words)` of one layer's routing-log entry.
+    pub fn shared_log(&self, layer: usize) -> (u64, usize) {
+        self.shared
+            .dev_slice(SH_LOG + layer * LOG_WORDS, 2 + self.arch.n_expert_used)
+    }
+
+    /// `(device address, words)` of the shared log head.
+    pub fn shared_head(&self) -> (u64, usize) {
+        self.shared.dev_slice(SH_HEAD, 1)
+    }
+
+    /// `(device address, words)` of the shared cooperative stop flag.
+    pub fn shared_stop(&self) -> (u64, usize) {
+        self.shared.dev_slice(SH_STOP, 1)
+    }
+
+    /// `(device address, words)` of the shared token-done marker.
+    pub fn shared_done(&self) -> (u64, usize) {
+        self.shared.dev_slice(SH_DONE, 1)
+    }
+
+    /// Pinned staging for a token's logits D2H.
+    pub fn logits_pinned(&self) -> &PinnedHostBuffer<f32> {
+        &self.logits_pinned
+    }
+
+    /// Pinned staging for a token's `moe_wait` status words.
+    pub fn status_pinned(&self) -> &PinnedHostBuffer<u32> {
+        &self.status_pinned
+    }
+
+    /// Spin budget for `moe_wait`.
+    pub fn wait_budget(&self) -> u32 {
+        self.wait_budget
+    }
+
+    /// Non-zero when `INFERRAM_NVIDIA_NOWAIT` is set: the decode path then skips
+    /// launching `moe_wait` (a debug bypass for a suspected wait bug).
+    pub fn wait_bypass(&self) -> u32 {
+        self.nowait
     }
 
     /// Bytes one slot costs across every MoE layer at once (Unsloth Dynamic makes
@@ -440,21 +661,28 @@ impl NvWeights {
         }
     }
 
-    /// Clear one expert's slot-table entry and fence the copy stream behind the
-    /// compute stream, so the slot's bytes cannot be overwritten while a kernel
-    /// that was queued earlier is still reading them. Everything this thread does
-    /// on the copy stream afterwards is ordered behind both writes.
+    /// Unpublish one expert: drop its doorbell, then clear its slot-table entry,
+    /// both on the copy stream (the doorbell first, so a waiter never observes a
+    /// live bell over a cleared entry). Everything this thread does on the copy
+    /// stream afterwards - the upload that reuses the slot - is ordered behind
+    /// both.
+    ///
+    /// No compute-stream fence is needed, and that is a consequence of `Pins`: the
+    /// victim is never an expert the token in flight selected, so no queued kernel
+    /// of this token reads its bytes; earlier tokens have completed (decode runs
+    /// one token at a time); and no later token has been launched. The next token's
+    /// router will see the cleared doorbell and treat it as a miss, which is the
+    /// correct answer for a slot that is being reused.
     fn invalidate(&self, layer: u32, expert: u32) -> R<()> {
-        let ev = self
-            .gpu
-            .stream
-            .record_event(None)
-            .map_err(|e| ModelError(format!("evict fence: {e:?}")))?;
-        self.gpu
-            .copy_stream
-            .wait(&ev)
-            .map_err(|e| ModelError(format!("evict fence wait: {e:?}")))?;
+        let bell = self.doorbell_word(layer, expert);
+        uploader::write_u32(&self.gpu.copy_stream, bell, 0)?;
         uploader::write_entry(&self.gpu.copy_stream, self.table_entry(layer, expert), None)
+    }
+
+    /// Device address of one (layer, expert) doorbell word.
+    fn doorbell_word(&self, layer: u32, expert: u32) -> u64 {
+        self.doorbell.cu_deviceptr()
+            + ((layer as usize * self.arch.n_expert + expert as usize) * 4) as u64
     }
 
     /// Reserve a slab slot for one expert and queue its upload, unless it is
@@ -465,7 +693,7 @@ impl NvWeights {
     ///
     /// The slot is reserved *here*, before the job is posted, so an upload never
     /// allocates and no two uploads can target the same slot.
-    fn post_expert(&self, layer: u32, expert: u32, urgent: bool) -> R<bool> {
+    fn post_expert(&self, layer: u32, expert: u32, urgent: bool) -> R<Post> {
         let li = layer as usize;
         let geom = self
             .expert_geom
@@ -490,6 +718,8 @@ impl NvWeights {
             parts[i] = (geom.off[i] + expert as u64 * per[i] as u64, per[i]);
         }
         let prio = self.profile_prio(li, expert as usize);
+        let pins = self.pins.lock().unwrap().pins_for(li);
+        let n_used = self.arch.n_expert_used;
 
         let mut st = self.cache.lock().unwrap();
         let Some(l) = st.layers[li].as_mut() else {
@@ -498,37 +728,58 @@ impl NvWeights {
             )));
         };
         if l.lru.peek(&expert).is_some() {
-            return Ok(false);
+            return Ok(Post::Resident);
         }
         if l.inflight.contains_key(&expert) {
             drop(st);
             if urgent {
                 self.up.promote((layer, expert));
             }
-            return Ok(false);
+            return Ok(Post::Posted);
         }
-        if !urgent && !l.admits(prio) {
-            return Ok(false);
-        }
-        let slot = match l.free.pop() {
-            Some(slip) => slip,
-            None => {
-                let evicted = l.lru.evict_coldest(1);
-                match evicted.into_iter().next() {
-                    Some((old_expert, old_slot)) => {
-                        // the old entry's bytes are still readable by kernels
-                        // queued earlier: fence, clear its table entry, then reuse
-                        self.invalidate(layer, old_expert)?;
-                        old_slot
-                    }
-                    None => {
-                        return Err(ModelError(format!(
-                            "layer {layer}: no free expert slot (all {} reserved by uploads)",
+        // Background prefill must leave the next routing room to land in: keep
+        // `n_used` slots of logical room, and once the headroom is at that floor
+        // replace the coldest resident instead - but never one the token in flight
+        // selected. `room()` (not the free list) is the budget, because the slab
+        // allocation and the logical capacity can differ.
+        let room = l.room();
+        let evict = if urgent {
+            room == 0 || l.free.is_empty()
+        } else if room <= n_used {
+            if !pins.may_evict {
+                return Ok(Post::PinBlocked);
+            }
+            match l.lru.coldest_except(&pins.ids[..pins.n]) {
+                Some(cold) if prio > cold => true,
+                _ => return Ok(Post::NotAdmitted),
+            }
+        } else {
+            l.free.is_empty()
+        };
+        let slot = if evict {
+            if !pins.may_evict {
+                return Ok(Post::PinBlocked);
+            }
+            let evicted = l.lru.evict_coldest_except(1, &pins.ids[..pins.n]);
+            match evicted.into_iter().next() {
+                Some((old_expert, old_slot)) => {
+                    self.invalidate(layer, old_expert)?;
+                    old_slot
+                }
+                None => {
+                    return if urgent {
+                        Err(ModelError(format!(
+                            "layer {layer}: no evictable expert slot ({} of {} resident, all pinned by the token in flight)",
+                            l.lru.len(),
                             l.slab.slots
                         )))
-                    }
+                    } else {
+                        Ok(Post::NotAdmitted)
+                    };
                 }
             }
+        } else {
+            l.free.pop().expect("free slot")
         };
         let dst = l.slab.addr(slot as usize);
         l.inflight.insert(expert, slot);
@@ -538,13 +789,15 @@ impl NvWeights {
             parts,
             dst,
             entry: self.table_entry(layer, expert),
+            doorbell: self.doorbell_word(layer, expert),
             urgent,
         });
-        Ok(true)
+        Ok(Post::Posted)
     }
 
     /// Move a finished upload from `inflight` into the resident set.
     fn publish(&self, layer: u32, expert: u32, prio: u64) -> R<()> {
+        let pins = self.pins.lock().unwrap().pins_for(layer as usize);
         let mut st = self.cache.lock().unwrap();
         let Some(l) = st.layers.get_mut(layer as usize).and_then(|l| l.as_mut()) else {
             return Ok(());
@@ -552,10 +805,17 @@ impl NvWeights {
         let Some(slot) = l.inflight.remove(&expert) else {
             return Ok(());
         };
-        // the slot was reserved for this expert, so this insert does not evict
-        // unless the logical capacity was shrunk while the upload was running
+        // `post_expert` reserved a slot within the logical capacity, so this insert
+        // does not evict - unless the capacity shrank while the upload was running
         let evicted = l.lru.insert(expert, slot, prio);
         for (old_expert, old_slot) in evicted {
+            if pins.may_evict && pins.ids[..pins.n].contains(&old_expert) {
+                // unreachable by construction: the token in flight still needs this
+                // expert, and its slot has already been handed to someone else
+                return Err(ModelError(format!(
+                    "layer {layer}: publish evicted pinned expert {old_expert}"
+                )));
+            }
             l.free.push(old_slot);
             self.invalidate(layer, old_expert)?;
         }
@@ -583,10 +843,7 @@ impl NvWeights {
                 self.post_expert(layer, expert, true)?;
             }
         }
-        let t0 = Instant::now();
         let got = self.up.wait_for((layer, expert));
-        self.t_wait
-            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let ev = match got {
             Ok(ev) => ev,
             Err(e) => {
@@ -604,13 +861,9 @@ impl NvWeights {
         self.publish(layer, expert, prio)
     }
 
-    /// Make one layer's selected experts resident and published in the slot table.
-    ///
-    /// Every miss is posted first, so the upload threads fetch a layer's misses in
-    /// parallel; only then does the decode thread wait for each of them. With the
-    /// slab in place, a hit costs nothing at all: the expert's slot-table entry is
-    /// already populated and its address is in the kernel's table, so the token
-    /// writes no pointers and issues no table H2D.
+    /// Blocking demand load: used by tests and tools outside the decode loop.
+    /// The decode path never calls this - it posts misses asynchronously and lets
+    /// `moe_wait` spin on the doorbell.
     pub fn expert_resident(&self, layer: u32, experts: &[u32]) -> R<()> {
         for &e in experts {
             self.post_expert(layer, e, true)?;
@@ -713,9 +966,17 @@ impl NvWeights {
     }
 
     /// Shrink the per-layer logical capacity to `want` slots (the slab allocation
-    /// itself is fixed). Evicted experts lose their slot-table entry, which is
-    /// cleared on the copy stream behind a compute-stream fence.
+    /// itself is fixed), floored at one routing's worth of experts. Evicted
+    /// experts lose their doorbell and slot-table entry, cleared on the copy
+    /// stream; call this outside a token (no kernel may be reading the victims).
     pub fn set_slot_capacity(&self, want: usize) -> R<()> {
+        // a layer must be able to hold every expert one routing selects at once:
+        // below that the token would have nowhere to put the ids it pins
+        let want = if want > 0 {
+            want.max(self.arch.n_expert_used)
+        } else {
+            0
+        };
         let mut evicted: Vec<(u32, u32)> = Vec::new();
         {
             let mut st = self.cache.lock().unwrap();
@@ -743,8 +1004,14 @@ impl NvWeights {
         }
     }
 
-    /// Close a token so the decay window slides.
+    /// Close a token: slide the decay window and drop the eviction pins, since no
+    /// kernel of the finished token is in flight any more.
     pub fn profile_end_token(&self) {
+        {
+            let mut p = self.pins.lock().unwrap();
+            p.in_token = false;
+            p.head = 0;
+        }
         self.profile.lock().unwrap().end_token();
         self.tokens.fetch_add(1, Ordering::Relaxed);
     }
@@ -778,8 +1045,8 @@ impl NvWeights {
     /// is known yet (a cold start must not spend the link guessing).
     fn rank_targets(&self) -> VecDeque<(u32, u32)> {
         let mut out = VecDeque::new();
-        // the slab gives every layer the same number of slots
-        let per_layer = self.cache.lock().unwrap().slots.max(1);
+        // every layer has the same logical capacity
+        let per_layer = self.logical_cap().max(1);
         let p = self.profile.lock().unwrap();
         if p.uses() == 0 {
             return out;
@@ -807,43 +1074,122 @@ impl NvWeights {
         out
     }
 
-    /// Called once per layer from the decode step: streams the profile's ranked
-    /// experts into VRAM on the copy stream while the GPU is busy, and
-    /// publishes each one only after its transfer completed. Never blocks and
-    /// never makes the compute stream wait, so the only cost is link bandwidth
-    /// that the demand path would not have used in this window anyway.
-    /// `budget` bounds the bytes issued per call.
+    /// Microseconds since process start, for pacing the service loop.
+    fn now_us() -> u64 {
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+
+    // ---- P10d: the asynchronous decode service loop ---------------------------
+
+    /// Open a decode token and return its sequence number.
     ///
-    /// An upload that fails here (a tight card, a driver error) is counted in
-    /// `prefetch_failures`, ends this round and returns Ok: background prefill is
-    /// an optimisation and must never cost a token, unlike the demand path whose
-    /// miss the caller has to report.
-    pub fn service_prefetch(&self, budget: usize) -> R<()> {
-        let _t2 = Instant::now();
-        let r = self.service_prefetch_inner(budget);
-        self.t_prefetch
-            .fetch_add(_t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    /// Resets the log cursor and the cooperative stop flag and marks a token as in
+    /// flight, so eviction respects the pins of whatever the device routes next.
+    /// Must be called with the compute stream idle: the previous token's done
+    /// marker was observed (decode runs one token at a time).
+    pub fn begin_token(&self) -> u32 {
+        let seq = self.token_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        // log-head values for this token start at `base`: the router writes
+        // `base + layer + 1`, so the counter never has to be reset and the host
+        // cannot mistake the previous token's final value for this token's log
+        let base = seq.wrapping_sub(1).wrapping_mul(self.arch.n_layer as u32);
+        self.token_base.store(base, Ordering::Relaxed);
+        self.log_seen.store(0, Ordering::Relaxed);
+        {
+            let mut p = self.pins.lock().unwrap();
+            p.in_token = true;
+            p.head = 0;
+        }
+        self.shared.store(SH_STOP, 0);
+        // make the stop-flag store visible to a kernel launched after this
+        std::sync::atomic::fence(Ordering::SeqCst);
+        seq
+    }
+
+    /// Base value of this token's log-head counter (see `begin_token`).
+    pub fn token_head_base(&self) -> u32 {
+        self.token_base.load(Ordering::Relaxed)
+    }
+
+    /// How many layers the device's routers have published for the token in
+    /// flight. The launch loop paces itself against this so the host never parks
+    /// in a kernel launch while the device is waiting on an upload.
+    pub fn layers_logged(&self) -> usize {
+        let base = self.token_base.load(Ordering::Relaxed);
+        self.shared
+            .load(SH_HEAD)
+            .wrapping_sub(base)
+            .min(self.arch.n_layer as u32) as usize
+    }
+
+    /// Cooperative cancel: every `moe_wait` spinning on the compute stream sees
+    /// this and exits with status 2, and the queued kernels run with the affected
+    /// experts skipped. Safe to call from any thread at any time.
+    pub fn stop_token(&self) {
+        self.shared.store(SH_STOP, 1);
+    }
+
+    /// One service pass on the decode thread: consume the routing log the device
+    /// has written (feed the profile, post demand uploads) and - paced - publish
+    /// finished uploads and queue background prefill. Never blocks on the device.
+    pub fn service(&self) -> R<()> {
+        let t0 = Instant::now();
+        let r = self.service_inner();
+        self.t_service
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         r
     }
 
-    fn service_prefetch_inner(&self, budget: usize) -> R<()> {
-        let _tp = Instant::now();
-        // 1. publish uploads whose copy has completed. `take_ready` only returns
-        // outcomes whose event has cleared, which is what keeps a cache hit free of
-        // cross-stream ordering: the bytes and the slot-table entry are both in place
-        // before the expert becomes a resident cache entry.
-        for (l, e, res) in self.up.take_ready() {
+    fn service_inner(&self) -> R<()> {
+        self.drain_log()?;
+        // publishing and queueing are paced: the service loop runs every couple
+        // of microseconds while a token is in flight, and the log drain is the
+        // only part that has to be immediate
+        let now = Self::now_us();
+        let last = self.last_fill_us.load(Ordering::Relaxed);
+        if now.wrapping_sub(last) < PREFETCH_FILL_INTERVAL_US {
+            return Ok(());
+        }
+        self.last_fill_us.store(now, Ordering::Relaxed);
+        self.publish_ready()?;
+        if self.prefill_enabled() {
+            let _tf = Instant::now();
+            let r = self.prefetch_pass(PREFETCH_CALL_BUDGET);
+            self.t_fill
+                .fetch_add(_tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            r?;
+        }
+        Ok(())
+    }
+
+    /// Turn finished uploads into cache entries. Only an entry whose copy event
+    /// has cleared is published, which is what keeps a cache hit free of
+    /// cross-stream ordering; an entry becomes visible to the *device* earlier, at
+    /// the moment the worker rings its doorbell.
+    fn publish_ready(&self) -> R<()> {
+        let t0 = Instant::now();
+        let mut fail = Ok(());
+        for (l, e, urgent, res) in self.up.take_ready() {
             match res {
                 Ok(_ev) => {
                     let prio = self.profile_prio(l as usize, e as usize);
                     self.publish(l, e, prio)?;
                 }
                 Err(err) => {
-                    // A prefill upload that fails is not worth a token: give the
-                    // reserved slot back, count it, and on the first failure stop
-                    // being optimistic so the demand path (which has to report its
-                    // misses) is the only one queueing.
                     self.release_inflight(l, e);
+                    if urgent {
+                        // a token is waiting on this expert: release its waiters
+                        // and hand the error up
+                        self.stop_token();
+                        fail = Err(ModelError(format!(
+                            "expert upload failed for layer {l} expert {e}: {err}"
+                        )));
+                        break;
+                    }
+                    // A prefill upload that fails is not worth a token: count it,
+                    // and on the first failure stop being optimistic so the demand
+                    // path (which has to report its misses) is the only one queueing.
                     let n = self.prefetch_fails.fetch_add(1, Ordering::Relaxed);
                     if n == 0 {
                         eprintln!(
@@ -855,9 +1201,162 @@ impl NvWeights {
             }
         }
         self.t_publish
-            .fetch_add(_tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let _tf = Instant::now();
-        // 2. refresh the target list when it drains. Rebuilding it ranks every
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        fail
+    }
+
+    /// Consume the layers the device's routers have logged since the last pass:
+    /// feed the routing profile, refresh recency, and post the misses.
+    ///
+    /// The head word lives in mapped host memory, so an empty pass is two loads and
+    /// no lock.
+    fn drain_log(&self) -> R<()> {
+        let n_layer = self.arch.n_layer;
+        let base = self.token_base.load(Ordering::Relaxed);
+        let head = self.shared.load(SH_HEAD);
+        let logged = head.wrapping_sub(base).min(n_layer as u32) as usize;
+        if logged == self.log_seen.load(Ordering::Relaxed) as usize {
+            return Ok(());
+        }
+        let n_used = self.arch.n_expert_used;
+        loop {
+            let item = {
+                let mut p = self.pins.lock().unwrap();
+                let li = p.head;
+                if li >= logged {
+                    break;
+                }
+                let entry = SH_LOG + li * LOG_WORDS;
+                let mut ids = [0u32; MAX_USED];
+                for (i, id) in ids.iter_mut().enumerate().take(n_used) {
+                    *id = self.shared.get(entry + 2 + i);
+                }
+                let mask = self.shared.get(entry + 1);
+                p.sel[li] = ids;
+                p.missed[li] = mask;
+                p.head = li + 1;
+                (li, ids, mask)
+            };
+            let (li, ids, mask) = item;
+            // profile first: `touch`, `post_expert` and `publish` rank by it
+            self.profile_record(li, &ids[..n_used]);
+            for (k, &id) in ids.iter().enumerate().take(n_used) {
+                self.touch(li, id);
+                if (mask >> k) & 1 != 0 {
+                    match self.post_expert(li as u32, id, true)? {
+                        Post::Posted | Post::Resident => {}
+                        other => {
+                            return Err(ModelError(format!(
+                                "layer {li} expert {id}: demand upload refused ({other:?})"
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+        self.log_seen.store(logged as u32, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Record one selection inside the token in flight: count the hit/miss and
+    /// refresh the entry's recency and priority (the same bookkeeping `get` did on
+    /// the synchronous path).
+    fn touch(&self, layer: usize, expert: u32) {
+        let prio = self.profile_prio(layer, expert as usize);
+        let mut st = self.cache.lock().unwrap();
+        if let Some(l) = st.layers.get_mut(layer).and_then(|l| l.as_mut()) {
+            l.lru.get(&expert, prio);
+        }
+    }
+
+    /// Service the cache until the device publishes this token's done marker.
+    ///
+    /// This is the decode thread's whole job while a token runs: answer the
+    /// routers' misses. The marker lives in mapped host memory, so a poll costs a
+    /// load - no event query, no copy, no stream sync.
+    pub fn wait_token(&self, seq: u32) -> R<()> {
+        let t0 = Instant::now();
+        let r = self.wait_token_inner(seq);
+        self.t_wait
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    fn wait_token_inner(&self, seq: u32) -> R<()> {
+        let mut spins = 0u32;
+        let mut seen_head = 0u32;
+        let mut seen_done = self.up.finished();
+        loop {
+            if self.shared.load(SH_DONE) == seq {
+                return Ok(());
+            }
+            spins = spins.wrapping_add(1);
+            let head = self.shared.load(SH_HEAD);
+            let done = self.up.finished();
+            if head != seen_head || done != seen_done || spins & 63 == 0 {
+                seen_head = head;
+                seen_done = done;
+                if let Err(e) = self.service() {
+                    // release the waiters and let the queued kernels drain before
+                    // reporting, so the next request does not inherit a busy stream
+                    self.stop_token();
+                    self.await_done(seq);
+                    return Err(e);
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Bounded spin for the done marker after an abort, so the stream finishes.
+    fn await_done(&self, seq: u32) {
+        let t0 = Instant::now();
+        while self.shared.load(SH_DONE) != seq {
+            if t0.elapsed() > std::time::Duration::from_secs(2) {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Service the cache until a compute-stream event reports completion. Needed
+    /// only by the long-context QSA path, whose cell selection runs on the host in
+    /// the middle of the layer sequence; the decode path never waits on an event.
+    pub fn wait_event(&self, ev: &cuda_core::CudaEvent) -> R<()> {
+        let t0 = Instant::now();
+        loop {
+            if ev
+                .query()
+                .map_err(|e| ModelError(format!("event query: {e:?}")))?
+            {
+                break;
+            }
+            if let Err(e) = self.service() {
+                self.stop_token();
+                return Err(e);
+            }
+            std::hint::spin_loop();
+        }
+        self.t_qsa
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Publish finished uploads and queue ranked prefill targets, unpaced. Used by
+    /// `warm_up` at session start.
+    pub fn service_prefetch(&self, budget: usize) -> R<()> {
+        let _t = Instant::now();
+        let r = self
+            .publish_ready()
+            .and_then(|_| self.prefetch_pass(budget));
+        self.t_prefetch
+            .fetch_add(_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    /// Queue the profile's ranked experts, most wanted first, within `budget`.
+    fn prefetch_pass(&self, budget: usize) -> R<()> {
+        // 1. refresh the target list when it drains. Rebuilding it ranks every
         // layer's experts, so it is throttled: the profile decays per token but its
         // *order* barely moves.
         let toks = self.tokens.load(Ordering::Relaxed);
@@ -869,42 +1368,35 @@ impl NvWeights {
             let t = self.rank_targets();
             *self.targets.lock().unwrap() = t;
         }
-        // 3. queue ranked targets within this call's byte budget. Queueing is cheap
+        // 2. queue ranked targets within this call's byte budget. Queueing is cheap
         // on this thread - a mutex push and a signal - so the budget bounds how much
         // work one call takes on, not how long it blocks: the workers do the reads
         // and the copies.
         let blob = self.avg_blob_bytes();
         let mut issued = 0usize;
-        while issued + blob <= budget {
+        let mut blocked: Vec<(u32, u32)> = Vec::new();
+        let mut tries = 0usize;
+        while issued + blob <= budget && tries < 256 {
+            tries += 1;
             let Some(key) = self.targets.lock().unwrap().pop_front() else {
                 break;
             };
-            let prio = self.profile_prio(key.0 as usize, key.1 as usize);
-            let (resident, inflight, fits) = {
-                let st = self.cache.lock().unwrap();
-                match st.layers.get(key.0 as usize).and_then(|l| l.as_ref()) {
-                    Some(l) => (
-                        l.lru.peek(&key.1).is_some(),
-                        l.inflight.contains_key(&key.1),
-                        l.admits(prio),
-                    ),
-                    None => (true, false, false),
-                }
-            };
-            if resident || inflight {
-                continue;
-            }
-            if !fits {
-                // no room under the cap now, so there is none for the rest of the
-                // list either; stop rather than chew through the target queue
-                break;
-            }
-            if self.post_expert(key.0, key.1, false)? {
-                issued += blob;
+            match self.post_expert(key.0, key.1, false)? {
+                Post::Posted => issued += blob,
+                Post::Resident => {}
+                Post::PinBlocked => blocked.push(key),
+                Post::NotAdmitted => break,
             }
         }
-        self.t_fill
-            .fetch_add(_tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if !blocked.is_empty() {
+            // candidates whose layer the token in flight has not routed yet: put
+            // them back at the front so they are considered again once the layer
+            // is routable (or after the token)
+            let mut t = self.targets.lock().unwrap();
+            for key in blocked.into_iter().rev() {
+                t.push_front(key);
+            }
+        }
         Ok(())
     }
 
@@ -959,7 +1451,7 @@ impl NvWeights {
     /// prefill/prefetch sizing decisions are read from.
     pub fn profile_report(&self) -> String {
         let p = self.profile.lock().unwrap();
-        let per_layer = self.cache.lock().unwrap().slots.max(1);
+        let per_layer = self.logical_cap().max(1);
         let slots = per_layer * p.n_layer().max(1);
         let used = p.used_experts();
         let cov = p.mean_coverage(per_layer);
@@ -992,27 +1484,20 @@ impl NvWeights {
         Ok(())
     }
 
-    /// (worker busy ms, jobs completed, MiB staged, demand-wait ms, prefill ms,
-    /// tokens). The first three belong to the upload threads: time spent there is
-    /// time the decode thread is free to launch kernels.
-    pub fn host_timing(&self) -> (f64, u64, u64, f64, f64, u64) {
+    /// (worker busy ms, jobs completed, MiB staged, tokens). The first three
+    /// belong to the upload threads: time spent there is time the decode thread is
+    /// free to launch kernels.
+    pub fn host_timing(&self) -> (f64, u64, u64, u64) {
         let (mib, busy, done, fails) = self.up.stats();
         self.up_fails.store(fails, Ordering::Relaxed);
-        (
-            busy,
-            done,
-            mib,
-            self.t_wait.load(Ordering::Relaxed) as f64 / 1e6,
-            self.t_prefetch.load(Ordering::Relaxed) as f64 / 1e6,
-            self.tokens.load(Ordering::Relaxed),
-        )
+        (busy, done, mib, self.tokens.load(Ordering::Relaxed))
     }
 
-    /// (publish ms/token, fill ms/token) split of the decode thread's prefill work.
     pub fn rank_rebuilds(&self) -> u64 {
         self.n_rank.load(Ordering::Relaxed)
     }
 
+    /// (publish ms/token, fill ms/token) split of the decode thread's service work.
     pub fn prefill_split(&self, toks: u64) -> (f64, f64) {
         (
             self.t_publish.load(Ordering::Relaxed) as f64 / 1e6 / toks.max(1) as f64,
@@ -1020,28 +1505,28 @@ impl NvWeights {
         )
     }
 
-    /// Host-phase accumulators, written from the decode step (ns).
-    pub fn t_sel_add(&self, ns: u64) {
-        self.t_sel.fetch_add(ns, Ordering::Relaxed);
-    }
-    pub fn t_scores_add(&self, ns: u64) {
-        self.t_scores.fetch_add(ns, Ordering::Relaxed);
-    }
-    pub fn t_out_add(&self, ns: u64) {
-        self.t_out.fetch_add(ns, Ordering::Relaxed);
-    }
-    pub fn t_token_add(&self, ns: u64) {
-        self.t_token.fetch_add(ns, Ordering::Relaxed);
+    /// Total host time spent in the unpaced prefetch service (warm-up), ms.
+    pub fn prefetch_ms(&self) -> f64 {
+        self.t_prefetch.load(Ordering::Relaxed) as f64 / 1e6
     }
 
-    /// (token span ms, sel sync ms, qsa score sync ms, logits fetch ms) for
-    /// INFERRAM_STATS; divide by `tokens` for ms/token.
-    pub fn phase_timing(&self) -> (f64, f64, f64, f64) {
+    /// Host-phase accumulators, written from the decode step (ns).
+    pub fn t_issue_add(&self, ns: u64) {
+        self.t_issue.fetch_add(ns, Ordering::Relaxed);
+    }
+    pub fn t_total_add(&self, ns: u64) {
+        self.t_total.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// (token span, issue, service, wait, qsa) totals in ms for INFERRAM_STATS.
+    /// Divide by `tokens` for ms/token.
+    pub fn phase_timing(&self) -> (f64, f64, f64, f64, f64) {
         (
-            self.t_token.load(Ordering::Relaxed) as f64 / 1e6,
-            self.t_sel.load(Ordering::Relaxed) as f64 / 1e6,
-            self.t_scores.load(Ordering::Relaxed) as f64 / 1e6,
-            self.t_out.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_total.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_issue.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_service.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_wait.load(Ordering::Relaxed) as f64 / 1e6,
+            self.t_qsa.load(Ordering::Relaxed) as f64 / 1e6,
         )
     }
 
@@ -1096,6 +1581,18 @@ impl NvWeights {
     /// Usable slots per layer (0 until the slabs are allocated).
     pub fn cache_slots(&self) -> usize {
         self.cache.lock().unwrap().slots
+    }
+
+    /// Logical slot capacity per layer (what the cache is allowed to hold; equal
+    /// to `cache_slots()` unless a test shrank it with `set_slot_capacity`).
+    fn logical_cap(&self) -> usize {
+        let st = self.cache.lock().unwrap();
+        st.layers
+            .iter()
+            .flatten()
+            .next()
+            .map(|l| l.lru.cap_bytes())
+            .unwrap_or(st.slots)
     }
 
     /// Entries currently resident or reserved for an upload, for diagnostics.

@@ -71,6 +71,10 @@ pub struct NvKernels {
     hc_bcast: Function,
     spike_wait: Function,
     spike_read: Function,
+    spike_sys_write: Function,
+    spike_sys_read: Function,
+    mark_done: Function,
+    moe_wait: Function,
 }
 
 /// Warps to split one Q8_0 row's block range across. Warp-per-element is
@@ -142,6 +146,10 @@ impl NvKernels {
             hc_bcast: resolve("hc_bcast")?,
             spike_wait: resolve("spike_wait")?,
             spike_read: resolve("spike_read")?,
+            spike_sys_write: resolve("spike_sys_write")?,
+            spike_sys_read: resolve("spike_sys_read")?,
+            mark_done: resolve("mark_done")?,
+            moe_wait: resolve("moe_wait")?,
             module,
         })
     }
@@ -225,6 +233,63 @@ impl NvKernels {
             (&mut p_ol as *mut usize).cast(),
         ];
         self.launch(gpu, &self.spike_read, blocks, &mut params)
+    }
+
+    /// P10d spike: thread 0 writes `val`, `val + 1` into mapped host memory, fences
+    /// for system observers, then publishes `head[0] = 1` (release).
+    pub fn spike_sys_write(
+        &self,
+        gpu: &Gpu,
+        log: (u64, usize),
+        head: (u64, usize),
+        val: u32,
+    ) -> R<()> {
+        let mut p_l = log.0;
+        let mut p_ll = log.1;
+        let mut p_h = head.0;
+        let mut p_hl = head.1;
+        let mut p_v = val;
+        let mut params: [*mut c_void; 5] = [
+            (&mut p_l as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ll as *mut usize).cast(),
+            (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_hl as *mut usize).cast(),
+            (&mut p_v as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.spike_sys_write, 1, &mut params)
+    }
+
+    /// P10d spike: thread 0 reads a mapped host word with an acquire load.
+    pub fn spike_sys_read(
+        &self,
+        gpu: &Gpu,
+        word: (u64, usize),
+        out: &mut DeviceBuffer<u32>,
+    ) -> R<()> {
+        let mut p_w = word.0;
+        let mut p_wl = word.1;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+        ];
+        self.launch(gpu, &self.spike_sys_read, 1, &mut params)
+    }
+
+    /// Publish `seq` into the host-visible done word (compute stream).
+    pub fn mark_done(&self, gpu: &Gpu, done: (u64, usize), seq: u32) -> R<()> {
+        let mut p_d = done.0;
+        let mut p_dl = done.1;
+        let mut p_s = seq;
+        let mut params: [*mut c_void; 3] = [
+            (&mut p_d as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_dl as *mut usize).cast(),
+            (&mut p_s as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.mark_done, 1, &mut params)
     }
 
     pub fn q8_gemv(
@@ -1207,17 +1272,42 @@ impl NvKernels {
         self.launch(gpu, &self.softmax_1d, 1, &mut params)
     }
 
-    /// Router top-k + renormalisation into `sel` (u32 ids) and `weights`.
+    /// Router top-k + renormalisation into `sel` (the whole per-layer selection
+    /// array, this layer's ids at `layer * k`) and `weights`, plus the residency
+    /// publication: which selected ids are missing (`mask[layer]`), the host-visible
+    /// log entry (`log` = this layer's words in the shared block) and the release
+    /// store of `head` (the shared counter) that makes the entry visible.
+    ///
+    /// `doorbell` is the device doorbell array (`n_layer * n_expert`) and `mask` the
+    /// per-layer mask array; both are offset for `layer` here.
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
     pub fn moe_router_topk(
         &self,
         gpu: &Gpu,
         logits: &DeviceBuffer<f32>,
         sel: &mut DeviceBuffer<u32>,
         weights: &mut DeviceBuffer<f32>,
+        doorbell: &DeviceBuffer<u32>,
+        mask: &mut DeviceBuffer<u32>,
+        log: (u64, usize),
+        head: (u64, usize),
+        layer: u32,
+        head_value: u32,
         n: u32,
         k: u32,
+        n_expert: u32,
     ) -> R<()> {
-        if logits.len() < n as usize || sel.len() < k as usize || weights.len() < k as usize {
+        let li = layer as usize;
+        let ni = n_expert as usize;
+        let ki = k as usize;
+        if logits.len() < n as usize
+            || sel.len() < (li + 1) * ki
+            || weights.len() < ki
+            || doorbell.len() < (li + 1) * ni
+            || mask.len() <= li
+            || log.1 < 2 + ki
+            || head.1 < 1
+        {
             return Err(ModelError("moe_router_topk: bad shapes".into()));
         }
         let mut p_l = logits.cu_deviceptr();
@@ -1226,19 +1316,98 @@ impl NvKernels {
         let mut p_sl = sel.len();
         let mut p_w = weights.cu_deviceptr();
         let mut p_wl = weights.len();
+        let mut p_d = doorbell.cu_deviceptr() + (li * ni * 4) as u64;
+        let mut p_dl = ni;
+        let mut p_m = mask.cu_deviceptr() + (li * 4) as u64;
+        let mut p_ml = 1usize;
+        let mut p_g = log.0;
+        let mut p_gl = log.1;
+        let mut p_h = head.0;
+        let mut p_hl = head.1;
+        let mut p_layer = layer;
+        let mut p_hv = head_value;
         let mut p_n = n;
         let mut p_k = k;
-        let mut params: [*mut c_void; 8] = [
+        let mut params: [*mut c_void; 18] = [
             (&mut p_l as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ll as *mut usize).cast(),
             (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_sl as *mut usize).cast(),
             (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_wl as *mut usize).cast(),
+            (&mut p_d as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_dl as *mut usize).cast(),
+            (&mut p_m as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ml as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_hl as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_hv as *mut u32).cast(),
             (&mut p_n as *mut u32).cast(),
             (&mut p_k as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_router_topk, 1, &mut params)
+    }
+
+    /// Wait for one layer's selected experts to be published: a dedicated
+    /// one-block kernel that spins on the device doorbells until every id the
+    /// router marked missing has landed (or the host stops the token). `status` is
+    /// the per-layer outcome array (`n_layer` words): 1 proceed, 0 budget expired,
+    /// 2 stopped. `stop` is the shared stop counter in mapped host memory.
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
+    pub fn moe_wait(
+        &self,
+        gpu: &Gpu,
+        doorbell: &DeviceBuffer<u32>,
+        mask: &DeviceBuffer<u32>,
+        sel: &DeviceBuffer<u32>,
+        stop: (u64, usize),
+        status: &mut DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        k: u32,
+        budget: u32,
+    ) -> R<()> {
+        let li = layer as usize;
+        let ni = n_expert as usize;
+        let ki = k as usize;
+        if doorbell.len() < (li + 1) * ni
+            || mask.len() <= li
+            || sel.len() < (li + 1) * ki
+            || status.len() <= li
+            || stop.1 < 1
+        {
+            return Err(ModelError("moe_wait: bad shapes".into()));
+        }
+        let mut p_d = doorbell.cu_deviceptr() + (li * ni * 4) as u64;
+        let mut p_dl = ni;
+        let mut p_m = mask.cu_deviceptr() + (li * 4) as u64;
+        let mut p_ml = 1usize;
+        let mut p_s = sel.cu_deviceptr() + (li * ki * 4) as u64;
+        let mut p_sl = ki;
+        let mut p_st = stop.0;
+        let mut p_stl = stop.1;
+        let mut p_out = status.cu_deviceptr() + (li * 4) as u64;
+        let mut p_outl = 1usize;
+        let mut p_k = k;
+        let mut p_b = budget;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_d as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_dl as *mut usize).cast(),
+            (&mut p_m as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ml as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_outl as *mut usize).cast(),
+            (&mut p_k as *mut u32).cast(),
+            (&mut p_b as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_wait, 1, &mut params)
     }
 
     /// Fused gate+up+silu for all 8 experts of one MoE layer (Q4_K variant).
@@ -1263,7 +1432,7 @@ impl NvKernels {
         const NIN: usize = 2048;
         if x.len() < NIN
             || act.len() < NEXP * ROWS
-            || sel.len() < NEXP
+            || sel.len() < (layer as usize + 1) * NEXP
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q4k: bad shapes".into()));
@@ -1313,7 +1482,7 @@ impl NvKernels {
         const NIN: usize = 2048;
         if x.len() < NIN
             || act.len() < NEXP * ROWS
-            || sel.len() < NEXP
+            || sel.len() < (layer as usize + 1) * NEXP
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_iq4xs: bad shapes".into()));
@@ -1363,7 +1532,7 @@ impl NvKernels {
         const NIN: usize = 2048;
         if x.len() < NIN
             || act.len() < NEXP * ROWS
-            || sel.len() < NEXP
+            || sel.len() < (layer as usize + 1) * NEXP
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q5k: bad shapes".into()));
@@ -1411,7 +1580,7 @@ impl NvKernels {
         const NOUT: usize = 2048;
         if act.len() < NEXP * NIN
             || contribs.len() < NEXP * NOUT
-            || sel.len() < NEXP
+            || sel.len() < (layer as usize + 1) * NEXP
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q5k: bad shapes".into()));
@@ -1459,7 +1628,7 @@ impl NvKernels {
         const NOUT: usize = 2048;
         if act.len() < NEXP * NIN
             || contribs.len() < NEXP * NOUT
-            || sel.len() < NEXP
+            || sel.len() < (layer as usize + 1) * NEXP
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q6k: bad shapes".into()));

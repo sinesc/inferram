@@ -390,35 +390,126 @@ layer whose distinct set exceeds 149 evicts while others sit under-filled. A
 usage-proportional slot split (from the profile) is the obvious follow-up if this
 ever matters - the miss cost is currently ~0.5%.
 
-**P10d - Device-side wait + async miss servicing.** Sections 3. The per-layer
-`sel_event.synchronize()` leaves the decode path entirely; `profile_record` moves
-to device counters folded into the profile **every token (N = 1)**. Measured cost on
-the real geometry (41 layers x 256 experts, 8 selected): `record` + `end_token` decay
-= **0.56 us/token**, a full 41-layer ranking rebuild = **61 us**, against a 23 ms token.
-Folding frequency is therefore a freshness choice, not a perf one. The rule that does
-matter: the fold rides the *existing* token-end sync (the counter buffer is 41 x 256 u32
-= 42 KB, ~13 us at GPU1's link rate) and never adds a second one.
-*Gate:* parity on both cards (this is where a silent ordering bug would show up),
-A/B, and a deliberate miss-injection test (tiny cache, force waits, confirm
-identical output and no timeout).
+**P10d - Device-side wait + async miss servicing. DONE.** The per-layer
+`sel_event.synchronize()` is gone: a decode token has **no host sync at all** until
+the token-complete marker. What replaced it:
+
+- `device.rs::MappedHost`: pinned host memory mapped into the device address space
+  (`cuMemHostAlloc` + `DEVICEMAP`). The kernels address it with system-scope
+  atomics, the decode thread with `AtomicU32` - so the host polls with a plain load
+  and the device sees a host word with no CUDA call, copy or event. This is the
+  observation channel: the routing log, the token-complete marker, and the
+  cooperative stop flag (which is the one thing that *needs* mapped memory: the
+  host has to write it while the compute stream is blocked in the very kernel
+  reading it, which a stream write cannot do).
+- Router (`moe_router_topk`): writes this layer's ids into the shared `sel_all`
+  array, reads the 8 doorbells to build the per-layer miss mask, writes the
+  host-visible log entry `(layer, mask, ids[..k])`, then `threadfence_system()`
+  and a release store of `head = base + layer + 1`. The host polls `head` with an
+  acquire load and drains entries as they appear.
+- `moe_wait`: a dedicated one-block kernel between the shared-expert gemvs and the
+  fused routed gemvs. Fast path is one load of the router's mask (93.9% of layers
+  are all-hit); slow path spins on the `DeviceAtomicU32` doorbells with
+  `nanosleep(200)`, polls the mapped stop flag every 64 spins, exits 1 (proceed) /
+  0 (budget, ~12 s) / 2 (stopped). `INFERRAM_NVIDIA_NOWAIT` skips the launch.
+- Doorbell: one device word per (layer, expert), rung by the upload worker with
+  `cuStreamWriteValue32_v2` (default flag = fence) after the copies and the entry
+  writes, cleared by an eviction before the slot is reused. A kernel that acquires
+  the bell sees the payload; no compute-stream wait is involved.
+- Eviction needs **no compute-stream fence**: `Pins` (from the token's drained log)
+  forbids evicting any id the layer selected, and forbids *any* eviction from a
+  layer whose router may still be running (`layer >= head`); earlier tokens have
+  completed and no later token has launched, so nothing can be reading the victim.
+- Service loop: the decode thread launches the token, then `service()` drains the
+  log (profile + demand uploads), publishes finished uploads (`take_ready`, only
+  once the copy event has cleared - a cache hit never needs cross-stream ordering)
+  and lets prefill top up free slots (paced 200 us). Misses are posted as soon as
+  their log entry is visible; the device spins in `moe_wait` until the upload lands.
+- Token end: logits + the per-layer wait status go to pinned staging on the compute
+  stream, then `mark_done` publishes the token sequence into mapped memory; the
+  decode thread waits for that word and reads the staging directly (no event query,
+  no blocking D2H). Any layer status != 1 is a hard error: the fused gemvs now skip
+  a null slot entry (Strata's `if (!slab) continue`), so a failed wait yields
+  skipped experts instead of a CUDA fault, and the logits are never returned.
+
+Deviation from the plan: `profile_record` did **not** move to device counters. The
+log entry already has to carry the 8 ids for the eviction pins, so the host records
+them as before (`record` + `end_token` measured 0.56 us/token); a 42 KB device
+counter fold plus its D2H would have cost more (~13 us) for nothing.
+
+Two bugs the gates caught, both worth keeping in mind:
+
+1. **Eager launch deadlocks against `moe_wait`.** The first version kept the whole
+   token queued up front. A token is ~1700 launches, the driver's command buffer
+   holds ~1000, so the decode thread parked inside `cuLaunchKernel` at layer 28 -
+   while the device sat in layer 1's `moe_wait` waiting for a miss that same
+   thread had to post. The symptom was a hung test with a busy-looking card and no
+   power draw (a spinning warp counts as 100% GPU utilisation in nvidia-smi).
+   Fix: `LOOKAHEAD_LAYERS = 8` - the host never launches a layer more than 8
+   layers ahead of what the device has routed (`layers_logged()`), and services the
+   cache in between. General rule: the decode thread must never be able to block
+   inside a launch while the device could be waiting.
+2. **`publish` evicted pinned experts when the logical cap was below the slab.**
+   Found by the miss-injection test (cap 12 vs 147 slab slots): the free list stays
+   large, so `post_expert` always took a free slot and `lru.insert` then evicted by
+   priority - ignoring the pins - which cleared a doorbell the token needed
+   (wrong logits, then a hang to the budget). Fix: `Layer::room()` (logical cap
+   minus `lru.len()` minus `inflight`) is what decides when to evict, plus a guard
+   in `publish`.
+
+Measured, same-session alternating A/B against P10c (`f951e44`):
+
+| case | P10c | P10d | delta |
+|---|---|---|---|
+| GPU0 warm 250-token | 43.13 / 42.87 / 43.29 | 42.97 / 42.74 / 42.94 | -0.4% |
+| GPU1 warm 250-token | 25.03 / 25.68 / 25.66 | 25.32 / 25.31 / 25.27 | neutral |
+| GPU0 cold 64-token | 39.29 / 41.04 | 40.77 / 41.15 | neutral |
+
+**Neutral, not the +10-20% this plan predicted.** `scripts/util.sh` explains it:
+GPU0 utilisation went 91.8% -> 94.8% (the spin counts as busy) while wall time
+stayed at ~23 ms/token. The host round-trip was never the cost. What is left is
+*exposed upload latency*: `INFERRAM_NVIDIA_NOWAIT=1` (skip `moe_wait`) runs the same
+250 tokens in **20.4 ms/token** instead of 23.0, i.e. **2.6 ms/token of explicit
+wait** for ~20 misses/token (93.9% hit rate) at ~150-250 us each (1.8 MiB pread
+from the page cache ~180 us + ~72 us PCIe). The old per-layer sync was hiding that
+wait behind launches; removing it just moved the same wait into `moe_wait`. So the
+next lever is not host serialisation - it is either fewer expose-worthy misses, a
+cheaper upload, or kernels that are faster than the wait (the kernel-efficiency
+pass), and the 41 extra launches + router publication cost ~0.3-0.4 ms/token that
+P10e's graph would reclaim.
+
+Side effects worth noting: the decode thread now busy-spins in the service loop
+(~1 core for the token; `user` time 6.8 s for a 7.3 s run). That is the price of
+sub-microsecond miss detection; a lower-power wait (`cuStreamWaitValue32` on the
+mapped head + stream sync, or a nanosleep cadence) is an option if a server ever
+cares. And the `sel_event`/`sel_pinned` async D2H machinery is gone entirely.
+
+*Gate:* `nvidia_kernels` (16 tests: `MappedHost` both directions, `moe_wait`'s
+four exits, router publication/mask), `nvidia_load`, `nvidia_forward` lockstep
+token-exact (max|dlogit| 2e-4), the new `tiny_cache_lockstep_matches_cpu`
+miss-injection test (cap 12: 1542 misses / 1062 evictions inside 9 tokens,
+token-exact), and `parity.sh` token-exact on GPU0 and GPU1.
 
 **P10e - Graph capture.** Section 4, whole token, prefill left eager.
 *Gate:* parity + lockstep (graphs must not change numerics - the kernels are
 identical), then A/B; keep it behind `INFERRAM_NVIDIA_GRAPH=1` if capture turns
 out fragile on one card.
 
-## Expected effect, stated as estimates
+## Expected effect (corrected twice by measurement)
 
 | | GPU0 | GPU1 |
 |---|---|---|
-| today (P9) | 43.0 tok/s, ~60% util | 21.2 tok/s |
-| after P10c | ~45-47 | ~21.5 (kernels dominate there) |
-| after P10d | ~50-55 | ~23-25 |
-| after P10e | ~55-65 | ~24-27 |
+| today (P9) | 43.0 tok/s, 91.8% busy | 25.7 |
+| P10c measured | 43.0 (+1.2%) | 25.7 |
+| P10d measured | 42.9 (-0.4%, neutral) | 25.3 (neutral) |
+| P10d with `INFERRAM_NVIDIA_NOWAIT` | 49.0 (the wait's share) | - |
 
-P10d/P10e mainly remove host time, so they help the card with the faster link
-more; GPU1's floor is kernels (29.8 ms/token measured) plus its 12 ms/token of
-inevitable first-touch streaming, which is a kernel-and-bytes problem, not this one.
+The P10d estimate (50-55) was wrong for the same reason the original 60%-busy
+premise was: P10a's attribution had already shown the host was not the bottleneck,
+so removing the host syncs only moves the exposed upload wait into `moe_wait`. What
+actually limits decode now is the exposed miss latency (~2.6 ms/token on GPU0) and
+the kernels' 30-36% of bandwidth. Host-side work left to reclaim is ~0.4 ms/token
+(41 `moe_wait` launches + publication), which P10e would take.
 
 ## Validation standard (unchanged, applies to every step)
 

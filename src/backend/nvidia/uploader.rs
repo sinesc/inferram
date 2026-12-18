@@ -19,22 +19,23 @@
 //! reserves a slot before submitting a job, so an upload never allocates: the
 //! buffer pool and the out-of-memory retry path are gone.
 //!
-//! The stream-ordering rules still apply, and they are why a result is not usable
-//! the moment it appears here:
+//! The stream-ordering rules (P10d):
 //!
-//! - The expert gemv kernels launch on `gpu.stream` but receive raw device
-//!   pointers through the slot table, bypassing cuda-core's lease tracking, so
-//!   the compute stream must wait on the completion event before a kernel reads
-//!   the bytes (see `ensure_resident`).
-//! - A job may only be published to the cache once [`CudaEvent::query`] reports
-//!   the copy and the table write complete (`service_prefetch`), so a cache hit
-//!   never needs cross-stream ordering.
-//! - Reusing a slot after an eviction is fenced by the caller: `weights.rs`
-//!   records an event on the compute stream and makes this stream wait on it
-//!   before clearing the old entry and submitting the new job.
+//! - A job's three copies, the slot-table entry and the doorbell all go on
+//!   `copy_stream` in that order. The doorbell's stream write carries the default
+//!   fence, so a kernel that observes the doorbell with an acquire load sees the
+//!   entry and the bytes - that is what lets `moe_wait` replace the old
+//!   compute-stream wait.
+//! - A finished job becomes a *cache entry* only once [`CudaEvent::query`] reports
+//!   its event complete (`weights.rs::publish_ready`), so a cache hit never needs
+//!   cross-stream ordering; the device already has the bytes via the doorbell.
+//! - Reusing a slot after an eviction needs no fence: `weights.rs`'s pin rule
+//!   guarantees the victim is not an expert the token in flight selected, earlier
+//!   tokens completed, and no later token has launched.
 //!
-//! Errors travel back per job instead of being logged: the demand path reports
-//! them to the caller, and prefill treats them as "stop being optimistic".
+//! Errors travel back per job instead of being logged: a failed demand upload
+//! stops the token and is reported to the caller, and prefill treats a failure as
+//! "stop being optimistic".
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -60,14 +61,17 @@ pub struct Job {
     pub dst: [u64; 3],
     /// device address of this expert's 24-byte slot-table entry
     pub entry: u64,
+    /// device address of this expert's doorbell word (one per (layer, expert)),
+    /// rung after the entry is written so a waiting kernel can proceed
+    pub doorbell: u64,
     /// a demand job jumps ahead of prefill work: a token is waiting on it
     pub urgent: bool,
 }
 
-/// A finished job. The event was recorded on the copy stream after the three
-/// copies *and* the slot-table publication, so waiting on it orders a kernel
-/// after both.
-pub type Outcome = (u32, u32, R<CudaEvent>);
+/// A finished job: `(layer, expert, was a demand job, result)`. The event was
+/// recorded on the copy stream after the three copies, the slot-table entry and
+/// the doorbell, so waiting on it orders a kernel after all of them.
+pub type Outcome = (u32, u32, bool, R<CudaEvent>);
 
 /// Everything a worker needs that outlives the job it is running.
 pub struct Ctx {
@@ -108,30 +112,28 @@ impl Ctx {
 /// stream copied before this write is visible to a later reader; the 64-bit split
 /// is invisible because the reader is ordered after the whole stream write (and
 /// P10d's doorbell is written after it too).
-pub fn write_entry(stream: &cuda_core::Stream, entry: u64, vals: Option<[u64; 3]>) -> R<()> {
+pub fn write_u32(stream: &cuda_core::Stream, addr: u64, val: u32) -> R<()> {
     use cuda_core::sys as cb;
-    let cs = stream.cu_stream();
+    let r = unsafe {
+        cb::cuStreamWriteValue32_v2(
+            stream.cu_stream(),
+            addr,
+            val,
+            cb::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
+        )
+    };
+    if r != cb::cudaError_enum_CUDA_SUCCESS {
+        return Err(ModelError(format!("stream write at {addr:#x}: {r}")));
+    }
+    Ok(())
+}
+
+pub fn write_entry(stream: &cuda_core::Stream, entry: u64, vals: Option<[u64; 3]>) -> R<()> {
     let v = vals.unwrap_or([0u64; 3]);
     for (i, &val) in v.iter().enumerate() {
         let addr = entry + (i * 8) as u64;
-        for half in 0u64..2 {
-            let word = if half == 0 {
-                (val & 0xffff_ffff) as u32
-            } else {
-                (val >> 32) as u32
-            };
-            let r = unsafe {
-                cb::cuStreamWriteValue32_v2(
-                    cs,
-                    addr + half * 4,
-                    word,
-                    cb::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
-                )
-            };
-            if r != cb::cudaError_enum_CUDA_SUCCESS {
-                return Err(ModelError(format!("slot table write at {addr:#x}: {r}")));
-            }
-        }
+        write_u32(stream, addr, (val & 0xffff_ffff) as u32)?;
+        write_u32(stream, addr + 4, (val >> 32) as u32)?;
     }
     Ok(())
 }
@@ -158,7 +160,7 @@ pub struct Uploader {
 /// Worker count. The reads and the copy issues are cheap and mostly wait on the
 /// link, so a few workers overlap them; the machine has 16 cores and decode needs
 /// one. More workers also shorten a layer's demand wait, since its misses are
-/// fetched in parallel (see `NvWeights::expert_blobs`).
+/// fetched in parallel (see `NvWeights::post_expert`).
 const WORKERS: usize = 4;
 /// Pinned ring slots per worker: 8 x ~896 KiB in flight per worker, which the x16
 /// link drains in a few hundred microseconds, so a worker rarely waits to recycle.
@@ -233,6 +235,12 @@ impl Uploader {
         self.st.lock().unwrap().jobs.len()
     }
 
+    /// Jobs the workers have finished so far (lock-free hint the decode thread
+    /// polls to decide whether an upload may need publishing).
+    pub fn finished(&self) -> u64 {
+        self.ctx.done.load(Ordering::Relaxed)
+    }
+
     /// How many blobs the queue has claimed. Those bytes are VRAM the moment a
     /// worker picks the job up, but the cache does not count them yet, so prefill
     /// pacing has to subtract them from the cap itself.
@@ -248,7 +256,7 @@ impl Uploader {
         let mut s = self.st.lock().unwrap();
         let mut i = 0;
         while i < s.done.len() {
-            let ready = match &s.done[i].2 {
+            let ready = match &s.done[i].3 {
                 Ok(ev) => ev.query().unwrap_or(true),
                 // failures carry no ordering requirement
                 Err(_) => true,
@@ -272,7 +280,7 @@ impl Uploader {
         let mut s = self.st.lock().unwrap();
         loop {
             if let Some(i) = s.done.iter().position(|o| (o.0, o.1) == key) {
-                let (_, _, res) = s.done.remove(i).expect("position");
+                let (_, _, _, res) = s.done.remove(i).expect("position");
                 s.promised.remove(&key);
                 return res;
             }
@@ -407,7 +415,7 @@ fn worker(
         st.lock()
             .unwrap()
             .done
-            .push_back((job.key.0, job.key.1, res));
+            .push_back((job.key.0, job.key.1, job.urgent, res));
         made.notify_all();
     }
 }
@@ -455,9 +463,12 @@ fn upload_one(ctx: &Ctx, ring: &mut [Slot], rr: &mut usize, job: &Job) -> R<Cuda
             .record(cs)
             .map_err(|e| ModelError(format!("upload slot record: {e:?}")))?;
     }
-    // publish the pointer entry on the same stream, so it is ordered behind the
-    // three copies above; the event recorded after it orders a reader after both
+    // publish the pointer entry, then ring the doorbell, both on the same stream
+    // so they are ordered behind the three copies above. The doorbell write's
+    // default flag carries a stream-scoped system fence, which is what lets a
+    // kernel that acquires the doorbell trust the entry and the bytes.
     write_entry(cs, job.entry, Some(job.dst))?;
+    write_u32(cs, job.doorbell, 1)?;
     cs.record_event(None)
         .map_err(|e| ModelError(format!("record_event: {e:?}")))
 }

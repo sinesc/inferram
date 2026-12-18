@@ -18,8 +18,9 @@
 //! (`__nv_*`), a few ULP off glibc - fine under that policy, never for
 //! bit-exact comparisons.
 
-use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32, SystemAtomicU32};
 use cuda_device::barrier::nanosleep;
+use cuda_device::fence::threadfence_system;
 use cuda_device::{SharedArray, device, kernel, thread, warp};
 
 // ---- P10b capability spikes ---------------------------------------------------
@@ -65,6 +66,43 @@ pub fn spike_read(flag: &[u32], out: &mut [u32]) {
     let gid = thread::index_1d().get();
     if gid % 256 == 0 && ((gid / 256) as usize) < out.len() {
         out[(gid / 256) as usize] = flag[0];
+    }
+}
+
+// ---- P10d capability spike: mapped pinned host memory -------------------------
+
+/// Thread 0 writes `val` and `val + 1` into mapped pinned host memory, fences for
+/// system observers, then publishes `head[0] = 1` with a system-scope release
+/// store. This is exactly how the router publishes a routing-log entry: plain
+/// stores the decode thread polls, ordered by one release store.
+#[kernel]
+pub fn spike_sys_write(log: &mut [u32], head: &[SystemAtomicU32], val: u32) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    log[0] = val;
+    log[1] = val.wrapping_add(1);
+    threadfence_system();
+    head[0].store(1, AtomicOrdering::Release);
+}
+
+/// Thread 0 reads a mapped pinned host word with a system-scope acquire load, so
+/// host -> device visibility through mapped memory can be checked without a copy.
+#[kernel]
+pub fn spike_sys_read(word: &[SystemAtomicU32], out: &mut [u32]) {
+    if thread::index_1d().get() == 0 {
+        out[0] = word[0].load(AtomicOrdering::Acquire);
+    }
+}
+
+/// Publish a token-complete marker into mapped pinned host memory. Launched on
+/// the compute stream after the logits D2H, so a decode thread that sees this
+/// value knows every kernel and copy of the token has completed - no CUDA event
+/// query per poll, just this word.
+#[kernel]
+pub fn mark_done(done: &[SystemAtomicU32], seq: u32) {
+    if thread::index_1d().get() == 0 {
+        done[0].store(seq, AtomicOrdering::Release);
     }
 }
 
@@ -1123,8 +1161,22 @@ fn beats(v: f32, id: u32, bv: f32, bi: u32) -> bool {
 /// renormalises in selection order so the fp accumulation matches the
 /// serial reference. n <= 256.
 #[kernel]
-pub fn moe_router_topk(logits: &[f32], sel: &mut [u32], weights: &mut [f32], n: u32, k: u32) {
+pub fn moe_router_topk(
+    logits: &[f32],
+    sel: &mut [u32],
+    weights: &mut [f32],
+    doorbell: &[DeviceAtomicU32],
+    mask_out: &mut [u32],
+    log_out: &mut [u32],
+    head_out: &[SystemAtomicU32],
+    layer: u32,
+    head_value: u32,
+    n: u32,
+    k: u32,
+) {
     let tid = thread::index_1d().get() % 256;
+    // this layer's slice of the per-layer selection array
+    let sbase = (layer * k) as usize;
     let lane = warp::lane_id();
     // each thread holds one candidate; id u32::MAX means "no candidate"
     let mut bv = f32::NEG_INFINITY;
@@ -1181,10 +1233,10 @@ pub fn moe_router_topk(logits: &[f32], sel: &mut [u32], weights: &mut [f32], n: 
                 }
                 w += 1;
             }
-            // SAFETY: single writer; s < k <= sel.len() (host checks shapes)
+            // SAFETY: single writer; s < k and sbase + s < sel.len() (host checks)
             unsafe {
                 WIN[0] = wi;
-                sel[s] = wi;
+                sel[sbase + s] = wi;
             }
         }
         thread::sync_threads();
@@ -1203,8 +1255,8 @@ pub fn moe_router_topk(logits: &[f32], sel: &mut [u32], weights: &mut [f32], n: 
         let mut wsum = 0.0f32;
         let mut q = 0;
         while q < n_sel {
-            // SAFETY: q < k <= sel.len(); sel entries are valid ids < n
-            wsum += unsafe { logits[sel[q] as usize] };
+            // SAFETY: q < k; sel entries are valid ids < n
+            wsum += unsafe { logits[sel[sbase + q] as usize] };
             q += 1;
         }
         let denom = if wsum > 6.103515625e-5 { wsum } else { 6.103515625e-5 };
@@ -1212,10 +1264,101 @@ pub fn moe_router_topk(logits: &[f32], sel: &mut [u32], weights: &mut [f32], n: 
         while q < n_sel {
             // SAFETY: q < k <= weights.len()
             unsafe {
-                weights[q] = logits[sel[q] as usize] / denom;
+                weights[q] = logits[sel[sbase + q] as usize] / denom;
             }
             q += 1;
         }
+
+        // Publish: which of the k selected experts are resident right now (`mask`,
+        // also read by `moe_wait` on the fast path) and the selection itself to
+        // the decode thread, which lives in mapped pinned host memory. The log
+        // entry is only valid once the release store of `head_out` is observed,
+        // which is why the system fence sits between the two.
+        let mut mask = 0u32;
+        let mut q = 0;
+        while q < n_sel {
+            // SAFETY: q < k
+            let eid = unsafe { sel[sbase + q] };
+            // SAFETY: q < k and log_out.len() >= 2 + k (host checks)
+            unsafe {
+                log_out[2 + q] = eid;
+            }
+            if doorbell[eid as usize].load(AtomicOrdering::Acquire) == 0 {
+                mask |= 1 << q;
+            }
+            q += 1;
+        }
+        log_out[0] = layer;
+        log_out[1] = mask;
+        mask_out[0] = mask;
+        // the release store alone orders the stores above per the PTX memory
+        // model; the explicit system fence is belt-and-braces for observers on
+        // the host CPU, and measured free (removing it changed nothing)
+        threadfence_system();
+        head_out[0].store(head_value, AtomicOrdering::Release);
+    }
+}
+
+/// Wait until every expert this layer selected has a published doorbell, i.e. its
+/// upload landed in a slab slot and `uploader::write_doorbell` rang the bell after
+/// the copies. One block, thread 0 only: it occupies one warp instead of every
+/// block of the fused gemvs, keeps the gemv kernels free of a polling path, and is
+/// a single node in a captured graph.
+///
+/// The router already computed which ids were missing at routing time (`mask`);
+/// when it says every id is resident this returns after one load. `mask == 0` is
+/// the overwhelmingly common case (93.9% hit rate), so the fast path is the one
+/// that must be cheap.
+///
+/// Exits: 1 = all published (proceed), 0 = spin budget expired (a lost job - the
+/// host reports the failure), 2 = cooperative stop (host cancelled the token).
+#[kernel]
+pub fn moe_wait(
+    doorbell: &[DeviceAtomicU32],
+    mask: &[u32],
+    sel: &[u32],
+    stop: &[SystemAtomicU32],
+    status: &mut [u32],
+    k: u32,
+    budget: u32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    let m = mask[0];
+    if m == 0 {
+        status[0] = 1;
+        return;
+    }
+    let mut spins = 0u32;
+    loop {
+        // poll the stop flag sparingly: it lives in host memory, so every read
+        // crosses PCIe
+        if (spins & 63) == 0 && stop[0].load(AtomicOrdering::Acquire) != 0 {
+            status[0] = 2;
+            return;
+        }
+        let mut missing = 0u32;
+        let mut q = 0u32;
+        while q < k {
+            if ((m >> q) & 1) != 0 {
+                let eid = sel[q as usize] as usize;
+                if doorbell[eid].load(AtomicOrdering::Acquire) == 0 {
+                    missing += 1;
+                }
+            }
+            q += 1;
+        }
+        if missing == 0 {
+            status[0] = 1;
+            return;
+        }
+        spins += 1;
+        if spins > budget {
+            status[0] = 0;
+            return;
+        }
+        unsafe { nanosleep(200) };
     }
 }
 
@@ -1383,11 +1526,18 @@ pub fn moe_gateup_silu_q4k(
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    // `sel` is this layer's selection (the host resolved it before the launch)
-    // and the slot table is indexed by *expert id*, not selection position:
-    // the kernel resolves the pointer itself, so a cache hit needs no host work
-    let eid = sel[expert] as usize;
+    // `sel` is the whole per-layer selection array; this layer's k ids start at
+    // `layer * 8`. The slot table is indexed by *expert id*, not selection
+    // position: the kernel resolves the pointer itself, so a cache hit needs no
+    // host work.
+    let eid = sel[layer as usize * 8 + expert] as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    // a zero entry means the host gave up on this layer (wait budget expired or
+    // the token was cancelled): contribute nothing and let the host report the
+    // failure instead of dereferencing a null address
+    if table[tbase] == 0 {
+        return;
+    }
     // SAFETY: the table holds valid device pointers to resident expert blobs;
     // BLOB is the exact Q4_K gate/up size for this geometry.
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
@@ -1429,11 +1579,15 @@ pub fn moe_gateup_silu_iq4xs(
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    // `sel` is this layer's selection (the host resolved it before the launch)
-    // and the slot table is indexed by *expert id*, not selection position:
-    // the kernel resolves the pointer itself, so a cache hit needs no host work
-    let eid = sel[expert] as usize;
+    // `sel` is the whole per-layer selection array; this layer's k ids start at
+    // `layer * 8`. The slot table is indexed by *expert id*, not selection
+    // position: the kernel resolves the pointer itself, so a cache hit needs no
+    // host work.
+    let eid = sel[layer as usize * 8 + expert] as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
     // SAFETY: table holds valid device pointers; BLOB is the IQ4_XS gate/up size
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
@@ -1473,11 +1627,15 @@ pub fn moe_gateup_silu_q5k(
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    // `sel` is this layer's selection (the host resolved it before the launch)
-    // and the slot table is indexed by *expert id*, not selection position:
-    // the kernel resolves the pointer itself, so a cache hit needs no host work
-    let eid = sel[expert] as usize;
+    // `sel` is the whole per-layer selection array; this layer's k ids start at
+    // `layer * 8`. The slot table is indexed by *expert id*, not selection
+    // position: the kernel resolves the pointer itself, so a cache hit needs no
+    // host work.
+    let eid = sel[layer as usize * 8 + expert] as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
     // SAFETY: table holds valid device pointers; BLOB is the Q5_K gate/up size
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
@@ -1522,11 +1680,15 @@ pub fn moe_down_q5k(
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    // `sel` is this layer's selection (the host resolved it before the launch)
-    // and the slot table is indexed by *expert id*, not selection position:
-    // the kernel resolves the pointer itself, so a cache hit needs no host work
-    let eid = sel[expert] as usize;
+    // `sel` is the whole per-layer selection array; this layer's k ids start at
+    // `layer * 8`. The slot table is indexed by *expert id*, not selection
+    // position: the kernel resolves the pointer itself, so a cache hit needs no
+    // host work.
+    let eid = sel[layer as usize * 8 + expert] as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
     // SAFETY: table holds a valid device pointer; BLOB is the Q5_K down size
     let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
     // SAFETY: the launcher guarantees act.len() >= 8 * 512
@@ -1564,11 +1726,15 @@ pub fn moe_down_q6k(
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    // `sel` is this layer's selection (the host resolved it before the launch)
-    // and the slot table is indexed by *expert id*, not selection position:
-    // the kernel resolves the pointer itself, so a cache hit needs no host work
-    let eid = sel[expert] as usize;
+    // `sel` is the whole per-layer selection array; this layer's k ids start at
+    // `layer * 8`. The slot table is indexed by *expert id*, not selection
+    // position: the kernel resolves the pointer itself, so a cache hit needs no
+    // host work.
+    let eid = sel[layer as usize * 8 + expert] as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
     // SAFETY: table holds a valid device pointer; BLOB is the Q6_K down size
     let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
     // SAFETY: the launcher guarantees act.len() >= 8 * 512

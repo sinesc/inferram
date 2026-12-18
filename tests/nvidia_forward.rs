@@ -15,6 +15,11 @@ const TRUNK: &str = "/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGU
 #[cfg(feature = "nvidia")]
 const ENGRAM: &str = "/media/dennis/storage/Models/LLMs/!shared/Qwen4-35B-A3B-engram-Q8_0.gguf";
 
+/// One model load per GPU at a time: a test binary runs its tests on parallel
+/// threads, and two backends sized to the free VRAM of the same card do not fit.
+#[cfg(feature = "nvidia")]
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(feature = "nvidia")]
 fn argmax(v: &[f32]) -> usize {
     v.iter()
@@ -40,6 +45,7 @@ fn forward_matches_cpu() {
     use inferram::backend::nvidia;
     use inferram::backend::{Backend, LoadOpts};
 
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let t0 = std::time::Instant::now();
     let cpu = CpuModel::open(Path::new(&trunk), Some(Path::new(&engram))).expect("cpu load");
     let nv = nvidia::open(
@@ -94,6 +100,76 @@ fn forward_matches_cpu() {
     );
 }
 
+/// P10d gate (the plan's miss-injection test): hold each layer's slab to one
+/// routing's worth of slots plus a little (12), so nearly every expert must be
+/// uploaded - and the previous token's experts evicted - *while the token is in
+/// flight*. That exercises the device-side wait and the eviction pin rule (an
+/// expert the token selected must never be the victim) on every layer. Output must
+/// still match the CPU token for token: a wrong victim or a premature wait exit
+/// would change the logits.
+#[cfg(feature = "nvidia")]
+#[test]
+fn tiny_cache_lockstep_matches_cpu() {
+    if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_NVIDIA_TEST=1 (needs a CUDA GPU)");
+        return;
+    }
+    let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+    let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+    assert!(Path::new(&trunk).exists(), "trunk GGUF missing");
+    assert!(Path::new(&engram).exists(), "engram GGUF missing");
+
+    use inferram::backend::cpu::model::{Model as CpuModel, Session as CpuSession};
+    use inferram::backend::nvidia;
+    use inferram::backend::{Backend, LoadOpts};
+
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let cpu = CpuModel::open(Path::new(&trunk), Some(Path::new(&engram))).expect("cpu load");
+    let nv = nvidia::open_backend(
+        Path::new(&trunk),
+        Some(Path::new(&engram)),
+        &LoadOpts::default(),
+    )
+    .expect("nvidia open");
+    let mut cs = CpuSession::new(cpu.arch(), 1024).expect("cpu session");
+    let mut ns = nv.new_session(1024).expect("nv session");
+    // one routing is 8 experts; 12 slots leaves 4 spare, so a token's selection
+    // fits while everything else in the layer is evictable
+    nv.weights().set_slot_capacity(12).expect("shrink cache");
+
+    let prompt: Vec<u32> = vec![1, 28745, 374, 279, 6722, 315];
+    let steps = 4;
+    let mut tok = prompt[0];
+    let mut max_delta = 0.0f32;
+    for i in 0..steps + prompt.len() - 1 {
+        let cpu_l = cpu.forward(&mut cs, &[tok]).expect("cpu fwd");
+        let gpu_l = nv.forward(&mut *ns, &[tok]).expect("nv fwd");
+        let delta = cpu_l
+            .iter()
+            .zip(gpu_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        max_delta = max_delta.max(delta);
+        let (cn, gn) = (argmax(&cpu_l) as u32, argmax(&gpu_l) as u32);
+        eprintln!("tiny-cache step {i}: tok {tok} -> cpu {cn} gpu {gn} (max|dlogit| {delta:.4})");
+        assert_eq!(cn, gn, "greedy token {i} diverges under a tiny cache");
+        tok = gn;
+    }
+    let s = nv.weights().cache_stats();
+    eprintln!(
+        "tiny-cache OK: {} steps agree, max|dlogit| {:.4}, hits {} misses {} evictions {}",
+        steps + prompt.len() - 1,
+        max_delta,
+        s.hits,
+        s.misses,
+        s.evictions
+    );
+    assert!(
+        s.evictions > 0,
+        "the shrunken cache never had to evict - the test did not force waits"
+    );
+}
+
 /// The 2051-cell crossover, CPU vs GPU: the QSA selection path against the dense
 /// one, on the same token stream. Gated separately because it is slow on both sides
 /// (a ~2100-token prompt has to be walked token by token on the GPU):
@@ -131,6 +207,7 @@ fn qsa_crossover_matches_cpu() {
         .collect();
     let cap = prompt.len() + gen + 32;
 
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let cpu = CpuModel::open(
         std::path::Path::new(&trunk),
         Some(std::path::Path::new(&engram)),

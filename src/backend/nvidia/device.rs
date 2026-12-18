@@ -5,6 +5,8 @@
 //! carries kernels (once they exist); H2D staging runs on a forked copy
 //! stream so expert uploads can overlap compute later.
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use cuda_core::{CudaContext, IntoResult, Stream};
@@ -35,6 +37,127 @@ const _: () = assert!(CACHE_OVERHEAD_BYTES >= SCRATCH_HEADROOM_BYTES);
 /// device: whatever the driver reports free, minus what we hold back.
 pub fn cache_capacity(free_bytes: usize, headroom_bytes: usize) -> usize {
     free_bytes.saturating_sub(headroom_bytes)
+}
+
+/// Page-locked host memory that is mapped into the device address space
+/// (`cuMemHostAlloc` with `CU_MEMHOSTALLOC_DEVICEMAP`).
+///
+/// This is the observation channel between the kernel side and the decode thread:
+/// the router publishes its routing log here, `moe_wait` its outcome, and the host
+/// stops a waiting kernel by writing one word. Both sides use atomics with the
+/// matching ordering (`.sys` scope on the device, `AtomicU32` on the host), so the
+/// host polls with a plain load - no CUDA API call, no copy, no event - and the
+/// device sees the host's word without a stream operation. `moe_wait`'s stop flag
+/// is the case that *needs* this: the host has to write it while the compute
+/// stream is blocked inside the very kernel that reads it, which a stream write
+/// could not do.
+///
+/// Mapped memory is also the reason the P10c worker's stream writes are not enough
+/// for the host side: those are device-memory writes, visible to a DtoH copy but
+/// not readable by the CPU without one.
+pub struct MappedHost {
+    host: *mut u32,
+    dev: u64,
+    len: usize,
+    /// held so `Drop` can bind the context before `cuMemFreeHost`
+    ctx: Arc<CudaContext>,
+}
+
+// SAFETY: the allocation is a plain pinned buffer; all accesses go through atomics
+// (`AtomicU32` here, `.sys`-scoped atomics on the device).
+unsafe impl Send for MappedHost {}
+unsafe impl Sync for MappedHost {}
+
+impl MappedHost {
+    /// Allocate `words` zeroed u32 words. Requires a current CUDA context.
+    pub fn zeroed(ctx: &Arc<CudaContext>, words: usize) -> R<Self> {
+        ctx.bind_to_thread()
+            .map_err(|e| ModelError(format!("cuda bind: {e:?}")))?;
+        use cuda_core::sys as cb;
+        let bytes = words.max(1) * 4;
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let r = unsafe {
+            cb::cuMemHostAlloc(
+                &mut p,
+                bytes,
+                cb::CU_MEMHOSTALLOC_PORTABLE | cb::CU_MEMHOSTALLOC_DEVICEMAP,
+            )
+        };
+        r.result()
+            .map_err(|e| ModelError(format!("mapped host alloc ({bytes} B): {e:?}")))?;
+        let mut dptr = 0u64;
+        let r = unsafe { cb::cuMemHostGetDevicePointer_v2(&mut dptr, p, 0) };
+        if let Err(e) = r.result() {
+            unsafe { cb::cuMemFreeHost(p) };
+            return Err(ModelError(format!("mapped host device ptr: {e:?}")));
+        }
+        unsafe { std::ptr::write_bytes(p as *mut u32, 0, words.max(1)) };
+        Ok(MappedHost {
+            host: p as *mut u32,
+            dev: dptr,
+            len: words,
+            ctx: ctx.clone(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Device base address (what the kernels address).
+    pub fn dev_ptr(&self) -> u64 {
+        self.dev
+    }
+    /// Device address of word `i`.
+    pub fn dev_word(&self, i: usize) -> u64 {
+        self.dev + (i * 4) as u64
+    }
+    /// `(device address, length in words)` for a kernel slice parameter.
+    pub fn dev_slice(&self, i: usize, n: usize) -> (u64, usize) {
+        assert!(
+            i + n <= self.len,
+            "mapped host slice {i}+{n} > {}",
+            self.len
+        );
+        (self.dev_word(i), n)
+    }
+
+    fn at(&self, i: usize) -> &AtomicU32 {
+        assert!(
+            i < self.len,
+            "mapped host word {i} out of range {}",
+            self.len
+        );
+        // SAFETY: `host` is a live, aligned allocation of `len` u32 words
+        unsafe { &*(self.host.add(i) as *const AtomicU32) }
+    }
+
+    /// Host load, acquire-ordered against a device release store.
+    pub fn load(&self, i: usize) -> u32 {
+        self.at(i).load(Ordering::Acquire)
+    }
+    /// Host store, release-ordered for a device acquire load.
+    pub fn store(&self, i: usize, v: u32) {
+        self.at(i).store(v, Ordering::Release)
+    }
+    /// Relaxed host load of a word already covered by the acquire load of its
+    /// publication flag.
+    pub fn get(&self, i: usize) -> u32 {
+        self.at(i).load(Ordering::Relaxed)
+    }
+    /// Relaxed host store.
+    pub fn set(&self, i: usize, v: u32) {
+        self.at(i).store(v, Ordering::Relaxed)
+    }
+}
+
+impl Drop for MappedHost {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        unsafe { cuda_core::sys::cuMemFreeHost(self.host as *mut c_void) };
+    }
 }
 
 pub struct Gpu {

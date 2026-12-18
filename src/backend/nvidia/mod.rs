@@ -50,6 +50,13 @@ pub struct NvidiaBackend {
 
 #[cfg(feature = "nvidia")]
 pub fn open(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<Box<dyn Backend>> {
+    Ok(Box::new(open_backend(trunk, engram, opts)?))
+}
+
+/// The concrete backend type, for callers that need its handles (tests shrink
+/// the expert cache to force evictions inside a token).
+#[cfg(feature = "nvidia")]
+pub fn open_backend(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<NvidiaBackend> {
     let weights = weights::NvWeights::load(trunk, engram, opts.vram_reserve_mib)?;
     weights.set_prefill_enabled(opts.expert_prefill);
     if let Some(p) = opts.expert_profile.as_deref() {
@@ -64,11 +71,19 @@ pub fn open(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<Box<dyn B
         }
     }
     let kernels = kernels::NvKernels::load(&weights.gpu)?;
-    Ok(Box::new(NvidiaBackend {
+    Ok(NvidiaBackend {
         weights,
         kernels,
         profile_path: opts.expert_profile.clone(),
-    }))
+    })
+}
+
+#[cfg(feature = "nvidia")]
+impl NvidiaBackend {
+    /// The loaded weights (expert cache, profile, device handles).
+    pub fn weights(&self) -> &weights::NvWeights {
+        &self.weights
+    }
 }
 
 #[cfg(feature = "nvidia")]
@@ -146,7 +161,7 @@ impl Backend for NvidiaBackend {
     fn stats_lines(&self) -> Option<Vec<String>> {
         let c = self.weights.cache_stats();
         let (resident_n, inflight_n) = self.weights.cache_entries();
-        let (up_ms, up_n, up_b, wait_ms, pre_ms, toks) = self.weights.host_timing();
+        let (up_ms, up_n, up_b, toks) = self.weights.host_timing();
         let toks = toks.max(1);
         let mib = 1024 * 1024;
         let lookups = c.hits + c.misses;
@@ -155,18 +170,17 @@ impl Backend for NvidiaBackend {
         } else {
             0.0
         };
-        let (ph_tok, ph_sel, ph_scores, ph_out) = self.weights.phase_timing();
+        let (ph_tok, ph_issue, ph_service, ph_wait, ph_qsa) = self.weights.phase_timing();
         let (pub_ms, fill_ms) = self.weights.prefill_split(toks);
         Some(vec![
             format!(
-                "expert io: upload threads {:.0} ms total for {} jobs / {} MiB staged / {} fails ({:.2} ms/token of worker time) | decode thread: demand wait {:.2} ms/token, prefill service {:.2} ms/token (publish {:.2} + queue-fill {:.2}), queue {} in {} ranks | {} tokens",
+                "expert io: upload threads {:.0} ms total for {} jobs / {} MiB staged / {} fails ({:.2} ms/token of worker time) | decode thread: log service {:.2} ms/token (publish {:.2} + queue-fill {:.2}), queue {} in {} ranks | {} tokens",
                 up_ms,
                 up_n,
                 up_b,
                 self.weights.up_fails_report(),
                 up_ms / toks as f64,
-                wait_ms / toks as f64,
-                pre_ms / toks as f64,
+                ph_service / toks as f64,
                 pub_ms,
                 fill_ms,
                 self.weights.upload_queued(),
@@ -174,14 +188,12 @@ impl Backend for NvidiaBackend {
                 toks
             ),
             format!(
-                "decode host: {:.2} ms/token total | sel sync {:.2} | qsa sync {:.2} | logits fetch {:.2} | upload wait {:.2} | prefill {:.2} | launch+issue ~{:.2}",
+                "decode host: {:.2} ms/token total | issue {:.2} | wait {:.2} (service {:.2}) | qsa sync {:.2}",
                 ph_tok / toks as f64,
-                ph_sel / toks as f64,
-                ph_scores / toks as f64,
-                ph_out / toks as f64,
-                wait_ms / toks as f64,
-                pre_ms / toks as f64,
-                (ph_tok - ph_sel - ph_scores - ph_out - wait_ms - pre_ms) / toks as f64,
+                ph_issue / toks as f64,
+                ph_wait / toks as f64,
+                ph_service / toks as f64,
+                ph_qsa / toks as f64,
             ),
             format!(
                 "vram: device {} MiB | free now {} MiB | resident {} MiB | held back for reserve+overhead {} MiB",
