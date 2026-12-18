@@ -52,117 +52,126 @@ fn nvidia_load_and_cache() {
         w.gpu.budget_bytes
     );
 
+    // No expert cache exists until a session sizes it: the per-layer slabs are
+    // carved out of what free VRAM is left after the session buffers.
+    assert_eq!(
+        w.cache_slots(),
+        0,
+        "slabs must not be allocated before a session"
+    );
+
+    let free_before = w.gpu.free_bytes().expect("free vram");
+    w.resize_cache(0).expect("resize_cache");
+    let slots = w.cache_slots();
+    assert!(slots > 0, "no expert slots fit on this card");
+    eprintln!(
+        "expert cache: {slots} slots per layer | cap {:.0} MiB of {:.0} MiB free",
+        w.cache_cap() as f64 / mib,
+        free_before as f64 / mib
+    );
+    assert!(
+        w.cache_cap() <= free_before,
+        "slab cap {} exceeds the free {} it was sized from",
+        w.cache_cap(),
+        free_before
+    );
+
     // expert blobs: fetch a few, sizes must match the artifact geometry
     let n_expert = w.arch.n_expert;
-    let mut first_size = 0usize;
-    for e in 0..4 {
-        let blob = w.expert_blob(0, e).expect("expert blob");
-        let sz = blob.gate.num_bytes() + blob.up.num_bytes() + blob.down.num_bytes();
-        if e == 0 {
-            first_size = sz;
-            eprintln!(
-                "expert blob: gate {} + up {} + down {} = {} bytes",
-                blob.gate.num_bytes(),
-                blob.up.num_bytes(),
-                blob.down.num_bytes(),
-                sz
-            );
-        }
-        assert_eq!(sz, first_size, "expert blob sizes differ");
+    let first_size;
+    {
+        let (g, u, d) = w.expert_bytes(0).expect("expert bytes");
+        first_size = g + u + d;
+        eprintln!("expert blob: gate {g} + up {u} + down {d} = {first_size} bytes");
+    }
+    for e in 0..4u32 {
+        w.expert_resident(0, &[e]).expect("expert resident");
     }
     let s = w.cache_stats();
     assert_eq!((s.hits, s.misses, s.evictions), (0, 4, 0));
-    // re-fetch: hits, no new allocations
-    for e in 0..4 {
-        let _ = w.expert_blob(0, e).expect("expert blob hit");
+    // re-fetch: hits, no new uploads
+    for e in 0..4u32 {
+        w.expert_resident(0, &[e]).expect("expert resident hit");
     }
     assert_eq!(w.cache_stats().hits, 4);
 
-    // session allocation shrinks the cache: the cap follows the memory the
-    // driver reports free, not an arithmetic budget off the card total
-    let before = w.cache_used();
-    let sess_bytes = inferram::backend::nvidia::session::session_bytes(&w.arch, 16384);
-    let free = w.gpu.free_bytes().expect("free vram");
-    eprintln!(
-        "session(16384) needs {:.0} MiB | cache used {:.0} MiB, cap {:.0} MiB, free {:.0} MiB",
-        sess_bytes as f64 / mib,
-        before as f64 / mib,
-        w.cache_cap() as f64 / mib,
-        free as f64 / mib
-    );
-    assert!(
-        w.cache_cap() <= free,
-        "cap {} exceeds the free {} the cache was sized from",
-        w.cache_cap(),
-        free
-    );
-    assert!(
-        free > w.gpu.reserve_bytes,
-        "nothing left for the cache on a card with {} free",
-        free
-    );
-    w.resize_cache(sess_bytes, false);
-    assert!(
-        w.cache_used() <= w.cache_cap(),
-        "cache {} over shrunk cap {}",
-        w.cache_used(),
-        w.cache_cap()
-    );
+    // the slot table is the kernels' view: every resident expert has its entry,
+    // every upload is published with it, and the entry is live (non-zero)
+    // slot-table writes (publication *and* invalidation) live on the copy stream,
+    // so a reader has to sync that stream - the compute stream is ordered behind a
+    // given expert's event, not behind every copy-stream op
+    w.gpu.copy_stream.synchronize().expect("sync copy stream");
+    let table_now = w
+        .slot_table()
+        .to_host_vec(&w.gpu.stream)
+        .expect("d2h table");
+    let entry = |t: &[u64], layer: usize, e: usize| t[(layer * n_expert + e) * 3];
+    for e in 0..4usize {
+        assert!(
+            entry(&table_now, 0, e) != 0,
+            "resident expert {e} has no slot-table entry"
+        );
+    }
+    assert_eq!(entry(&table_now, 0, 5), 0, "unfetched expert has an entry");
 
     // out-of-range expert is a clean error
-    assert!(w.expert_blob(0, n_expert as u32).is_err());
+    assert!(w.expert_resident(0, &[n_expert as u32]).is_err());
 
-    // First the degenerate cap: a reservation larger than the card must saturate
-    // to zero and still serve blobs. Nothing can be pooled here - `insert` evicts
-    // the blob it was just given, and that blob is still borrowed by its consumer,
-    // so recycling it would free memory that is in use. Correct behaviour, but it
-    // proves nothing about the pool, which is why the real check follows.
-    w.resize_cache(usize::MAX / 4, false);
-    assert_eq!(w.cache_cap(), 0, "a huge reservation must saturate the cap");
-    let _ = w.expert_blob(1, 0).expect("expert blob with a zero cap");
-
-    // recycling: hold the cache to a couple of blobs and stream 48 experts through
-    // it, so every load evicts the *previous* blob - which by then has no other
-    // reference. Upload buffers must come back off the free list instead of being
-    // allocated per upload; that allocator churn is what the pool exists to remove.
-    let one = first_size;
-    // measure the unreserved capacity, then reserve all but two blobs of it
-    w.resize_cache(0, false);
-    let open_cap = w.cache_cap();
-    w.resize_cache(open_cap.saturating_sub(2 * one), false);
+    // eviction pressure: hold each layer to two slots and stream 48 experts
+    // through layer 1, so every load evicts the previous entry's neighbour. The
+    // evicted expert's slot-table entry must be cleared, and the table must agree
+    // with the cache (one live entry per resident expert, no stale ones).
+    let full_cap = w.cache_cap();
+    w.set_slot_capacity(2).expect("shrink");
     let cap = w.cache_cap();
     assert!(
-        cap >= one && cap < 12 * one,
-        "expected a cap of a few blobs, got {cap} (blob {one})"
+        cap > 0 && cap < full_cap / 10,
+        "expected a cap of a couple of slots per layer, got {cap} of {full_cap}"
     );
-    for e in 0..48 {
-        let _ = w.expert_blob(1, e).expect("expert blob under pressure");
+    for e in 0..48u32 {
+        w.expert_resident(1, &[e]).expect("expert under pressure");
     }
-    let ps = w.pool_stats();
     let cs = w.cache_stats();
+    let (resident_n, inflight_n) = w.cache_entries();
     eprintln!(
-        "pool after {} evictions: {} reuses, {} allocs, {} refused, {:.0} MiB held",
-        cs.evictions,
-        ps.reuses,
-        ps.allocs,
-        ps.drops,
-        ps.held_bytes as f64 / mib
+        "after {} evictions: {resident_n} resident entries, {inflight_n} in flight",
+        cs.evictions
     );
     assert!(cs.evictions > 0, "expected evictions under the tiny cap");
-    // every evicted blob hands back 3 buffers, so at least half of the 144 uploads
-    // should have been served from the pool rather than the allocator
-    assert!(
-        ps.reuses >= 3 * 24,
-        "pool recycled only {} of {} uploads",
-        ps.reuses,
-        48 * 3
+    assert_eq!(inflight_n, 0, "no upload may be left reserved");
+
+    w.gpu.copy_stream.synchronize().expect("sync copy stream");
+    let table = w
+        .slot_table()
+        .to_host_vec(&w.gpu.stream)
+        .expect("d2h table");
+    let mut live = 0usize;
+    for l in 0..w.arch.n_layer {
+        for e in 0..n_expert {
+            if entry(&table, l, e) != 0 {
+                live += 1;
+            }
+        }
+    }
+    let mut live_list = String::new();
+    for l in 0..w.arch.n_layer {
+        let row: Vec<usize> = (0..n_expert)
+            .filter(|&e| entry(&table, l, e) != 0)
+            .collect();
+        if !row.is_empty() {
+            live_list.push_str(&format!(" L{l}:{row:?}"));
+        }
+    }
+    eprintln!("slot table: {live} live entries, {resident_n} resident experts:{live_list}");
+    assert_eq!(
+        live, resident_n,
+        "slot table and cache disagree: {live} live entries vs {resident_n} resident:{live_list}"
     );
-    assert!(
-        ps.allocs < 48 * 3 / 2,
-        "allocator churn survived pooling ({} of {})",
-        ps.allocs,
-        48 * 3
-    );
+    // the two most recent layer-1 experts are still there
+    for e in [46u32, 47] {
+        assert!(entry(&table, 1, e as usize) != 0);
+    }
+    assert_eq!(entry(&table, 1, 0), 0, "evicted entry was not cleared");
 
     eprintln!("PASS nvidia_load_and_cache");
 }

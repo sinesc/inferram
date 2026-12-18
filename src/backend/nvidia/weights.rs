@@ -18,177 +18,107 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use cuda_core::{CudaEvent, DeviceBuffer};
+use cuda_core::DeviceBuffer;
 
 use crate::backend::nvidia::uploader;
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::layout;
-use crate::backend::nvidia::device::{self, Gpu};
+use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::expert_cache::{CacheStats, LruCache};
 use crate::backend::nvidia::forward;
 use crate::backend::nvidia::profile::ExpertProfile;
 use crate::backend::R;
 use crate::gguf::GgufFile;
 
-/// One routed expert's quantized bytes: gate + up (IQ4_XS in UD-Q4_K_M) and
-/// down (Q5_K), each a contiguous slice of its stacked tensor. Kept in an
-/// `Arc` so cache hits are cheap to hand out.
-pub struct ExpertBlob {
-    pub gate: DeviceBuffer<u8>,
-    pub up: DeviceBuffer<u8>,
-    pub down: DeviceBuffer<u8>,
-}
-
-fn blob_bytes(b: &ExpertBlob) -> usize {
-    b.gate.num_bytes() + b.up.num_bytes() + b.down.num_bytes()
-}
-
-fn blob_bytes_arc(b: &Arc<ExpertBlob>) -> usize {
-    blob_bytes(b)
-}
-
-/// Reusable VRAM buffers for expert uploads, bucketed by byte length.
+/// One MoE layer's expert storage: three contiguous slabs, `slots + 1` slots each.
 ///
-/// Uploading a blob through `DeviceBuffer::from_host_async_*` allocates one
-/// buffer per tensor (~120 allocations/token with this cache's miss rate) and
-/// frees them again on eviction. Measured on a 1.81 MiB blob, taking the
-/// allocation out of the path costs 0.91 -> 0.65 ms per blob on a x2 PCIe
-/// link and 0.42 -> 0.12 ms on a x16 link, so the churn sits directly on the
-/// copy stream's critical path.
+/// Slot 0 is reserved and never handed out, so a zero slot-table entry (what an
+/// unpublished or invalidated expert has) never aliases a real expert's bytes: it
+/// stays a null pointer and fails loudly instead of silently reading a neighbour's
+/// weights.
 ///
-/// An evicted blob is not necessarily idle: the expert pointer table holds raw
-/// device pointers, so kernels queued on the compute stream can still read
-/// the bytes after the cache drops them. Each pooled buffer therefore carries
-/// an event recorded on the compute stream at recycle time, and the copy
-/// stream waits on it before the buffer is refilled.
-/// An expert uploaded ahead of demand, not yet visible to the cache: it is
-/// published once its copy has completed, which is what keeps the compute
-/// stream from ever waiting on a prefetch.
+/// Per-layer stride (not one stride for all layers) is forced by Unsloth Dynamic:
+/// in this artifact the expert format varies by layer (Q4_K 144 B and Q5_K 176 B
+/// per 256 elements, Q6_K 210 B, IQ4_XS 136 B), so a shared stride would waste
+/// ~21% of the cache on padding.
+struct LayerSlab {
+    gate: DeviceBuffer<u8>,
+    up: DeviceBuffer<u8>,
+    down: DeviceBuffer<u8>,
+    strides: [usize; 3],
+    /// usable slots (the buffers hold `slots + 1`: slot 0 is the reserved one)
+    slots: usize,
+}
+
+impl LayerSlab {
+    /// Device addresses of one slot's gate/up/down slices.
+    fn addr(&self, slot: usize) -> [u64; 3] {
+        [
+            self.gate.cu_deviceptr() + (slot * self.strides[0]) as u64,
+            self.up.cu_deviceptr() + (slot * self.strides[1]) as u64,
+            self.down.cu_deviceptr() + (slot * self.strides[2]) as u64,
+        ]
+    }
+}
+
+/// Per-layer cache bookkeeping. Keys are expert ids and values are slab slot
+/// indices: a layer's slab makes every entry the same size, so the capacity is a
+/// count of slots rather than a byte budget.
+struct Layer {
+    slab: LayerSlab,
+    lru: LruCache<u32, u32>,
+    /// slab slots not assigned to a resident entry or an in-flight upload
+    free: Vec<u32>,
+    /// expert -> slot reserved by an upload whose outcome has not been published
+    inflight: HashMap<u32, u32>,
+}
+
+impl Layer {
+    /// Same question as `LruCache::admits`, with the slab's free slots spent first.
+    /// A prefetch that cannot survive eviction would only displace something hotter.
+    fn admits(&self, prio: u64) -> bool {
+        if !self.free.is_empty() && self.lru.len() < self.lru.cap_bytes() {
+            return true;
+        }
+        match self.lru.coldest() {
+            Some(c) => prio > c,
+            None => !self.free.is_empty(),
+        }
+    }
+}
+
+/// The whole expert cache: one slab + LRU per MoE layer, plus the uniform slot
+/// count they were sized to.
+struct CacheState {
+    layers: Vec<Option<Layer>>,
+    /// usable slots per layer (0 until `resize_cache` allocates the slabs)
+    slots: usize,
+}
+
+fn slot_unit(_: &u32) -> usize {
+    1
+}
+
 /// Routing score -> eviction priority bucket. Coarse (4 units per use) so
 /// ordinary EMA wobble does not reshuffle the eviction order every token.
 fn prio_of(score: f32) -> u64 {
     (score.clamp(0.0, 1e6) * 4.0) as u64
 }
 
-/// A recycled upload buffer plus the compute-stream event its reuse must
-/// wait for (`None` for a buffer that nothing has read yet).
-pub type PooledBuf = (DeviceBuffer<u8>, Option<Arc<CudaEvent>>);
-
-pub struct BlobPool {
-    free: HashMap<usize, Vec<PooledBuf>>,
-    held_bytes: usize,
-    reuses: u64,
-    pub(crate) allocs: u64,
-    drops: u64,
+/// One `u64` per (layer, expert, part) in the device slot table: the gate, up and
+/// down base addresses of the slot that expert currently lives in. The fused MoE
+/// kernels dereference it directly, so a cache hit needs no host work at all.
+fn blob_bytes_geom(g: &ExpertGeom) -> usize {
+    g.gate.1 + g.up.1 + g.down.1
 }
 
-/// Pool counters for diagnostics: buffers reused from the pool, freshly
-/// allocated, and refused by a full pool (freed instead).
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolStats {
-    pub reuses: u64,
-    pub allocs: u64,
-    pub drops: u64,
-    pub held_bytes: usize,
-}
-
-/// Per-length cap and total VRAM cap for recycled buffers, so pooling cannot
-/// silently grow the footprint (the expert cache's byte budget stays the
-/// accounting authority; this is a small bounded reserve on top of it).
-const POOL_PER_LEN: usize = 12;
-pub const POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
-
-/// Attempts to make room for one expert upload before the request fails.
-const ALLOC_RETRIES: usize = 3;
-/// Blobs released per attempt. One blob is ~1.8 MiB, so a round frees ~14 MiB
-/// against the ~1.8 MiB the upload needs: the retry is meant to succeed on the
-/// first attempt, the extra rounds only cover a card that is already tight.
-const EVICT_PER_RETRY: usize = 8;
-/// Largest expert blob in this artifact family: Q5_K gate + Q5_K up + Q6_K down
-/// for a [512, 2048] expert (2.19 MiB).
-const MAX_BLOB_BYTES: usize = 720_896 * 2 + 860_160;
 /// Bytes one `warm_up` call may queue: enough to cover the queue depth the headroom
 /// allows, so a run starts with the workers already streaming at link speed.
 const PREFILL_QUEUE_MAX_BUDGET: usize = 128 * 1024 * 1024;
 /// Tokens between ranked-target rebuilds (see `service_prefetch_inner`).
 const RANK_REFRESH_TOKENS: u64 = 32;
-/// Ceiling on background prefill uploads in flight, derived from the headroom the
-/// cache leaves for them. Their VRAM is not in the cache's accounting until they
-/// are published, so an unbounded queue would be an unaccounted footprint.
-const PENDING_MAX_BLOBS: usize =
-    crate::backend::nvidia::device::PENDING_HEADROOM_BYTES / MAX_BLOB_BYTES;
-
-/// The headroom the expert cache leaves behind must really cover what the upload
-/// pool and the in-flight prefill queue can hold. If it does not, the accounting
-/// lies and the card runs dry mid-generation - which is exactly how long GPU
-/// answers used to get cut off with CUDA_ERROR_OUT_OF_MEMORY. Checked at compile
-/// time so the invariant cannot rot with the constants.
-const _: () = assert!(POOL_MAX_BYTES <= crate::backend::nvidia::device::POOL_HEADROOM_BYTES);
-const _: () = assert!(
-    PENDING_MAX_BLOBS * MAX_BLOB_BYTES <= crate::backend::nvidia::device::PENDING_HEADROOM_BYTES
-);
-// the derived queue size must not silently collapse to something useless
-const _: () = assert!(PENDING_MAX_BLOBS >= 8);
-
-/// Did this error come from the driver being out of memory (worth making room
-/// and retrying) rather than from a bug?
-fn is_out_of_memory(e: &ModelError) -> bool {
-    let s = e.0.to_lowercase();
-    s.contains("out of memory") || s.contains("out_of_memory") || s.contains("insufficient")
-}
-
-impl BlobPool {
-    fn new() -> Self {
-        BlobPool {
-            free: HashMap::new(),
-            held_bytes: 0,
-            reuses: 0,
-            allocs: 0,
-            drops: 0,
-        }
-    }
-
-    /// Reuse a buffer of exactly `len` bytes, if one is free.
-    pub fn take(&mut self, len: usize) -> Option<PooledBuf> {
-        let hit = self.free.get_mut(&len)?.pop()?;
-        self.held_bytes -= len;
-        self.reuses += 1;
-        Some(hit)
-    }
-
-    /// Hand every recycled upload buffer back to the driver. Only the pressure
-    /// path calls this: pooling exists to avoid re-allocating, but under an
-    /// out-of-memory the held bytes are the cheapest room to make.
-    fn drain(&mut self) -> Vec<PooledBuf> {
-        let mut out = Vec::new();
-        for v in self.free.values_mut() {
-            out.append(v);
-        }
-        self.held_bytes = 0;
-        self.drops += out.len() as u64;
-        out
-    }
-
-    /// Return a buffer; `false` means the pool is full and the caller should
-    /// let it free.
-    fn give(&mut self, buf: DeviceBuffer<u8>, ev: Option<Arc<CudaEvent>>) -> bool {
-        let len = buf.len();
-        if len == 0 || self.held_bytes + len > POOL_MAX_BYTES {
-            self.drops += 1;
-            return false;
-        }
-        let v = self.free.entry(len).or_default();
-        if v.len() >= POOL_PER_LEN {
-            self.drops += 1;
-            return false;
-        }
-        v.push((buf, ev));
-        self.held_bytes += len;
-        true
-    }
-}
 
 /// Per-layer byte geometry of the stacked expert tensors: (slice base, bytes
 /// per expert). Bases are 0 - each expert's slice starts at its index within
@@ -238,9 +168,11 @@ pub struct NvWeights {
     pub resident_bytes: usize,
     /// per-layer expert slice geometry, parallel to arch layers
     expert_geom: Vec<Option<ExpertGeom>>,
-    cache: Mutex<LruCache<(u32, u32), Arc<ExpertBlob>>>,
-    /// recycled expert upload buffers (see `BlobPool`)
-    pool: Arc<Mutex<BlobPool>>,
+    /// per-layer slabs + residency bookkeeping (allocated by `resize_cache`)
+    cache: Mutex<CacheState>,
+    /// device slot table: [n_layer][n_expert][3] base addresses, published on the
+    /// copy stream when an expert lands in a slot and cleared when it leaves
+    slot_table: DeviceBuffer<u64>,
     /// decayed routing frequencies: what the cache should be holding
     profile: Mutex<ExpertProfile>,
     /// background expert prefill on/off (--expert-prefill)
@@ -402,18 +334,17 @@ impl NvWeights {
         }
 
         let prof_dims = (arch.n_layer, arch.n_expert);
-        // Size the expert cache from the memory the driver reports free AFTER
-        // the context exists and the resident weights are uploaded. Sizing it
-        // from `total - reserve` (the old rule) double-spent the ~700 MiB of
-        // CUDA context/module overhead, so the cache grew past the card and the
-        // first upload after that failed with CUDA_ERROR_OUT_OF_MEMORY - which
-        // killed the running request and every one that followed.
-        let cache_cap = match gpu.cache_capacity_bytes() {
-            Ok(c) => c,
-            Err(_) => gpu.budget_bytes.saturating_sub(resident_bytes),
-        };
-        let cache = Mutex::new(LruCache::new(cache_cap, blob_bytes_arc));
-        let pool = Arc::new(Mutex::new(BlobPool::new()));
+        // The expert cache is not sized here: the per-layer slabs are allocated by
+        // `resize_cache` once a session exists and the driver can say how much VRAM
+        // is actually left (a session costs ~0.5 GiB, which has to come out of the
+        // cache budget before the slabs are carved). Until then the cache has no
+        // slots and only the slot table exists.
+        let slot_table = DeviceBuffer::<u64>::zeroed(&gpu.stream, prof_dims.0 * prof_dims.1 * 3)
+            .map_err(|e| ModelError(format!("slot table alloc: {e:?}")))?;
+        let cache = Mutex::new(CacheState {
+            layers: (0..prof_dims.0).map(|_| None).collect(),
+            slots: 0,
+        });
         // The pinned ring slot has to hold the largest single expert tensor of any
         // layer, so size it from the geometry rather than a constant: Unsloth
         // Dynamic varies the expert format per layer (Q4_K/Q5_K/Q6_K/IQ4_XS).
@@ -426,7 +357,7 @@ impl NvWeights {
             .div_ceil(64 * 1024)
             * (64 * 1024);
         let up = uploader::Uploader::start(
-            Arc::new(uploader::Ctx::new(gpu.clone(), pool.clone(), trunk.path())?),
+            Arc::new(uploader::Ctx::new(gpu.clone(), trunk.path())?),
             slot.max(64 * 1024),
         )?;
 
@@ -442,7 +373,7 @@ impl NvWeights {
             resident_bytes,
             expert_geom,
             cache,
-            pool,
+            slot_table,
             profile: Mutex::new(ExpertProfile::new(prof_dims.0, prof_dims.1)),
             prefetch: std::sync::atomic::AtomicBool::new(true),
             prefetch_fails: std::sync::atomic::AtomicU64::new(0),
@@ -463,99 +394,89 @@ impl NvWeights {
         })
     }
 
-    /// Fetch one expert's blob into the VRAM cache (H2D on the copy stream,
-    /// compute stream waits on an event so later kernels see the data).
-    pub fn expert_blob(&self, layer: u32, expert: u32) -> R<Arc<ExpertBlob>> {
+    /// Address of the 24-byte slot-table entry for one (layer, expert).
+    fn table_entry(&self, layer: u32, expert: u32) -> u64 {
+        self.slot_table.cu_deviceptr()
+            + (((layer as usize * self.arch.n_expert + expert as usize) * 3) * 8) as u64
+    }
+
+    /// The device slot table the fused MoE kernels dereference: one `u64` base
+    /// address per (layer, expert, part). It lives in the weights, not in the
+    /// per-forward scratch, so its addresses are constant for the life of the
+    /// model - which is also what a captured graph needs.
+    pub fn slot_table(&self) -> &DeviceBuffer<u64> {
+        &self.slot_table
+    }
+
+    /// Bytes one slot costs across every MoE layer at once (Unsloth Dynamic makes
+    /// this differ per layer, so the slab count is sized from the sum).
+    fn per_slot_bytes(&self) -> usize {
+        self.expert_geom
+            .iter()
+            .flatten()
+            .map(blob_bytes_geom)
+            .sum::<usize>()
+            .max(1)
+    }
+
+    /// Is this expert resident right now (no upload, no counters, no recency)?
+    fn is_resident(&self, layer: u32, expert: u32) -> bool {
+        self.cache
+            .lock()
+            .unwrap()
+            .layers
+            .get(layer as usize)
+            .and_then(|l| l.as_ref())
+            .is_some_and(|l| l.lru.peek(&expert).is_some())
+    }
+
+    /// Give a reserved slot back after a failed upload.
+    fn release_inflight(&self, layer: u32, expert: u32) {
+        let mut st = self.cache.lock().unwrap();
+        if let Some(l) = st.layers.get_mut(layer as usize).and_then(|l| l.as_mut()) {
+            if let Some(slot) = l.inflight.remove(&expert) {
+                l.free.push(slot);
+            }
+        }
+    }
+
+    /// Clear one expert's slot-table entry and fence the copy stream behind the
+    /// compute stream, so the slot's bytes cannot be overwritten while a kernel
+    /// that was queued earlier is still reading them. Everything this thread does
+    /// on the copy stream afterwards is ordered behind both writes.
+    fn invalidate(&self, layer: u32, expert: u32) -> R<()> {
+        let ev = self
+            .gpu
+            .stream
+            .record_event(None)
+            .map_err(|e| ModelError(format!("evict fence: {e:?}")))?;
+        self.gpu
+            .copy_stream
+            .wait(&ev)
+            .map_err(|e| ModelError(format!("evict fence wait: {e:?}")))?;
+        uploader::write_entry(&self.gpu.copy_stream, self.table_entry(layer, expert), None)
+    }
+
+    /// Reserve a slab slot for one expert and queue its upload, unless it is
+    /// already resident or already on its way. `urgent` is the demand path (a token
+    /// is waiting, so it may evict anything and jumps the queue); otherwise the
+    /// prefetch rule applies and an entry that cannot out-rank the coldest resident
+    /// is not worth a slot.
+    ///
+    /// The slot is reserved *here*, before the job is posted, so an upload never
+    /// allocates and no two uploads can target the same slot.
+    fn post_expert(&self, layer: u32, expert: u32, urgent: bool) -> R<bool> {
+        let li = layer as usize;
         let geom = self
             .expert_geom
-            .get(layer as usize)
+            .get(li)
             .and_then(|g| g.as_ref())
             .ok_or_else(|| ModelError(format!("layer {layer}: no expert geometry")))?;
         if expert as usize >= self.arch.n_expert {
             return Err(ModelError(format!("expert {expert} out of range")));
         }
-        let key = (layer, expert);
-        let prio = self.profile_prio(layer as usize, expert as usize);
-        if let Some(blob) = self.cache.lock().unwrap().get(&key, prio) {
-            return Ok(blob.clone());
-        }
-        let blob = self.load_expert(layer, expert, geom)?;
-        let evicted = {
-            let mut cache = self.cache.lock().unwrap();
-            // another caller may have loaded it while our H2D was in flight
-            if let Some(existing) = cache.peek(&key) {
-                let existing = existing.clone();
-                drop(cache);
-                // our upload is redundant; the buffers go back to the pool
-                self.recycle(vec![blob])?;
-                return Ok(existing);
-            }
-            cache.insert(key, blob.clone(), prio)
-        };
-        self.recycle(evicted)?;
-        Ok(blob)
-    }
-
-    /// Cache hit only: no upload, no wait. Lets a caller decide what to post in bulk.
-    /// Uses `peek`, not `get`, so it neither reorders the cache nor double-counts a
-    /// lookup - `expert_blob` does the real access right after.
-    fn cache_hit(&self, layer: u32, expert: u32) -> Option<Arc<ExpertBlob>> {
-        self.cache.lock().unwrap().peek(&(layer, expert)).cloned()
-    }
-
-    /// Resolve a whole layer's selected experts. Every miss is posted to the upload
-    /// threads *first*, so they are fetched in parallel, and only then does the
-    /// decode thread collect them one by one. Resolving them one at a time made each
-    /// MoE layer eight sequential ~250 us waits on the thread that also has to launch
-    /// the kernels; the second pass is a no-op for anything prefill already brought in
-    /// (`submit` refuses a key that is already promised, `load_expert` adopts whatever
-    /// arrives).
-    pub fn expert_blobs(&self, layer: u32, experts: &[u32]) -> R<Vec<Arc<ExpertBlob>>> {
-        let Some(geom) = self
-            .expert_geom
-            .get(layer as usize)
-            .and_then(|g| g.as_ref())
-        else {
-            return Err(ModelError(format!("layer {layer}: no expert geometry")));
-        };
-        if experts.len() > 1 {
-            for &e in experts {
-                if self.cache_hit(layer, e).is_some() {
-                    continue;
-                }
-                if let Ok(job) = self.expert_job(layer, e, geom, true) {
-                    self.up.submit(job);
-                }
-            }
-        }
-        let mut out = Vec::with_capacity(experts.len());
-        for &e in experts {
-            out.push(self.expert_blob(layer, e)?);
-        }
-        Ok(out)
-    }
-
-    /// (gate, up, down) GGUF dtype ids for a layer's expert tensors.
-    pub fn expert_dtypes(&self, layer: u32) -> R<(u32, u32, u32)> {
-        let g = self
-            .expert_geom
-            .get(layer as usize)
-            .and_then(|g| g.as_ref())
-            .ok_or_else(|| ModelError(format!("layer {layer}: no expert geometry")))?;
-        Ok((g.gate_dtype, g.up_dtype, g.down_dtype))
-    }
-
-    /// Describe one expert's three tensors as file ranges for the upload threads.
-    /// The offsets come from the mmap index (bounds-checked there), but the worker
-    /// reads them with `pread` on its own descriptor so no mmap pointer has to
-    /// outlive a thread it was handed to.
-    fn expert_job(
-        &self,
-        layer: u32,
-        expert: u32,
-        geom: &ExpertGeom,
-        urgent: bool,
-    ) -> R<uploader::Job> {
+        // File ranges for the worker; computed before the lock so the cache
+        // critical section stays tiny.
         let per = [geom.gate.1, geom.up.1, geom.down.1];
         let mut parts: [(u64, usize); 3] = [(0, 0); 3];
         for i in 0..3 {
@@ -568,174 +489,169 @@ impl NvWeights {
             // fixed stride from a precomputed base (bounds were checked at load)
             parts[i] = (geom.off[i] + expert as u64 * per[i] as u64, per[i]);
         }
-        Ok(uploader::Job {
+        let prio = self.profile_prio(li, expert as usize);
+
+        let mut st = self.cache.lock().unwrap();
+        let Some(l) = st.layers[li].as_mut() else {
+            return Err(ModelError(format!(
+                "layer {layer}: expert cache is not allocated (no session?)"
+            )));
+        };
+        if l.lru.peek(&expert).is_some() {
+            return Ok(false);
+        }
+        if l.inflight.contains_key(&expert) {
+            drop(st);
+            if urgent {
+                self.up.promote((layer, expert));
+            }
+            return Ok(false);
+        }
+        if !urgent && !l.admits(prio) {
+            return Ok(false);
+        }
+        let slot = match l.free.pop() {
+            Some(slip) => slip,
+            None => {
+                let evicted = l.lru.evict_coldest(1);
+                match evicted.into_iter().next() {
+                    Some((old_expert, old_slot)) => {
+                        // the old entry's bytes are still readable by kernels
+                        // queued earlier: fence, clear its table entry, then reuse
+                        self.invalidate(layer, old_expert)?;
+                        old_slot
+                    }
+                    None => {
+                        return Err(ModelError(format!(
+                            "layer {layer}: no free expert slot (all {} reserved by uploads)",
+                            l.slab.slots
+                        )))
+                    }
+                }
+            }
+        };
+        let dst = l.slab.addr(slot as usize);
+        l.inflight.insert(expert, slot);
+        drop(st);
+        self.up.submit(uploader::Job {
             key: (layer, expert),
             parts,
+            dst,
+            entry: self.table_entry(layer, expert),
             urgent,
-        })
+        });
+        Ok(true)
     }
 
-    /// Demand fetch: upload, then make the compute stream wait for the bytes.
-    /// The expert gemv kernels launch on gpu.stream and read these buffers via
-    /// raw cuLaunchKernel, which bypasses cuda-core's lease tracking, so the
-    /// wait must be explicit or they race the copy-stream uploads.
-    ///
-    /// An upload can still fail when the cache already occupies the card,
-    /// because `LruCache::insert` only evicts a value that exists: the bytes for
-    /// the new blob have to come from somewhere. So release the coldest blobs and
-    /// retry, and hold the cap to the size that demonstrably fits - otherwise one
-    /// out-of-memory turns into a permanently broken backend (every later request
-    /// fails at its first miss with no way back).
-    fn load_expert(&self, layer: u32, expert: u32, geom: &ExpertGeom) -> R<Arc<ExpertBlob>> {
-        let mut last: Option<ModelError> = None;
-        for attempt in 0..ALLOC_RETRIES.max(1) {
-            // Posting costs a mutex push and a condvar signal. The pageable copy
-            // that used to happen here (~250 us per blob, on the thread that also
-            // has to launch ~1700 kernels) now runs on an upload thread, so this
-            // wait only covers bytes nothing queued earlier - a genuine demand
-            // miss - and a prefill that is already in flight is simply adopted.
-            let _sent = self.up.submit(self.expert_job(layer, expert, geom, true)?);
-            let t0 = Instant::now();
-            let got = self.up.wait_for((layer, expert));
-            self.t_wait
-                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            match got {
-                Ok((blob, ev)) => {
-                    self.gpu
-                        .stream
-                        .wait(&ev)
-                        .map_err(|e| ModelError(format!("stream wait: {e:?}")))?;
-                    return Ok(blob);
-                }
-                Err(e) => {
-                    if attempt + 1 >= ALLOC_RETRIES || !is_out_of_memory(&e) {
-                        return Err(e);
-                    }
-                    let freed = self.make_room(EVICT_PER_RETRY * (attempt + 1));
-                    if freed == 0 {
-                        return Err(e);
-                    }
-                    // the configured cap proved unreachable; keep it where the
-                    // cache actually stands instead of re-growing into the wall
-                    let used = self.cache_used();
-                    self.cache.lock().unwrap().set_capacity(used);
-                    eprintln!(
-                        "nvidia: expert upload out of memory, released {} MiB of cold experts (cache cap now {} MiB)",
-                        freed / (1024 * 1024),
-                        used / (1024 * 1024)
-                    );
-                    last = Some(e);
-                }
-            }
-        }
-        Err(last.expect("the retry loop sets an error before falling out"))
-    }
-
-    /// Force `n` coldest blobs out of the cache and hand their bytes to the
-    /// driver, starting with the recycled upload buffers (they cost nothing to
-    /// give up). Returns the bytes released (0 when nothing was left to evict).
-    fn make_room(&self, n: usize) -> usize {
-        let mut bytes = 0usize;
-        let drained = { self.pool.lock().unwrap().drain() };
-        for (buf, ev) in drained {
-            let len = buf.num_bytes();
-            if !self.release_buf(buf, ev) {
-                continue;
-            }
-            bytes += len;
-        }
-        let evicted = self.cache.lock().unwrap().evict_coldest(n);
-        bytes + self.release(evicted)
-    }
-
-    /// Release one recycled buffer, honouring the event that fences the compute
-    /// work still reading it.
-    fn release_buf(&self, buf: DeviceBuffer<u8>, ev: Option<Arc<CudaEvent>>) -> bool {
-        if let Some(ev) = ev {
-            if self.gpu.copy_stream.wait(&ev).is_err() {
-                return false;
-            }
-        }
-        // SAFETY: the pooled event was recorded on the compute stream after every
-        // kernel this thread had queued, so waiting on it orders the pending raw
-        // launches before the free that `drop_async` puts on the copy stream.
-        unsafe { buf.drop_async(&self.gpu.copy_stream) }.is_ok()
-    }
-
-    /// Give evicted blobs back to the driver instead of pooling them - under
-    /// memory pressure a free list is the opposite of what is needed.
-    ///
-    /// Ordering matches the pool's rule (see the module docs): the expert pointer
-    /// table holds raw device pointers, so compute already queued on the compute
-    /// stream may still be reading these bytes. Fence it with an event, make the
-    /// copy stream wait on that event, then enqueue stream-ordered frees.
-    fn release(&self, evicted: Vec<Arc<ExpertBlob>>) -> usize {
-        if evicted.is_empty() {
-            return 0;
-        }
-        let Ok(ev) = self.gpu.stream.record_event(None) else {
-            return 0;
-        };
-        if self.gpu.copy_stream.wait(&ev).is_err() {
-            return 0;
-        }
-        let mut bytes = 0usize;
-        for blob in evicted {
-            let Ok(blob) = Arc::try_unwrap(blob) else {
-                continue;
-            };
-            let n = blob_bytes(&blob);
-            // SAFETY: the event wait above orders every pending compute read
-            // before the copy stream, which is the stream these frees go on; the
-            // buffers were allocated on it (see `take_buf`).
-            let mut ok = true;
-            ok &= unsafe { blob.gate.drop_async(&self.gpu.copy_stream) }.is_ok();
-            ok &= unsafe { blob.up.drop_async(&self.gpu.copy_stream) }.is_ok();
-            ok &= unsafe { blob.down.drop_async(&self.gpu.copy_stream) }.is_ok();
-            if ok {
-                bytes += n;
-            }
-        }
-        bytes
-    }
-
-    /// Hand evicted blobs' buffers back to the pool. `Arc::try_unwrap` only
-    /// succeeds when the cache held the last host reference, so anything
-    /// still borrowed is left to free on its own.
-    fn recycle(&self, evicted: Vec<Arc<ExpertBlob>>) -> R<()> {
-        if evicted.is_empty() {
+    /// Move a finished upload from `inflight` into the resident set.
+    fn publish(&self, layer: u32, expert: u32, prio: u64) -> R<()> {
+        let mut st = self.cache.lock().unwrap();
+        let Some(l) = st.layers.get_mut(layer as usize).and_then(|l| l.as_mut()) else {
             return Ok(());
-        }
-        // One event covers the batch: recording it on the compute stream
-        // after every kernel this thread has queued captures exactly the
-        // work that could still be reading the evicted bytes.
-        let ev = Arc::new(
-            self.gpu
-                .stream
-                .record_event(None)
-                .map_err(|e| ModelError(format!("recycle event: {e:?}")))?,
-        );
-        let mut pool = self.pool.lock().unwrap();
-        for blob in evicted {
-            let Ok(blob) = Arc::try_unwrap(blob) else {
-                continue;
-            };
-            for buf in [blob.gate, blob.up, blob.down] {
-                // buffers the pool is full for simply drop and free
-                let _ = pool.give(buf, Some(ev.clone()));
-            }
+        };
+        let Some(slot) = l.inflight.remove(&expert) else {
+            return Ok(());
+        };
+        // the slot was reserved for this expert, so this insert does not evict
+        // unless the logical capacity was shrunk while the upload was running
+        let evicted = l.lru.insert(expert, slot, prio);
+        for (old_expert, old_slot) in evicted {
+            l.free.push(old_slot);
+            self.invalidate(layer, old_expert)?;
         }
         Ok(())
     }
 
-    /// Re-measure free VRAM and re-size the expert cache to what is left after
-    /// the reserve, the pool/scratch allowance and `extra_reserved` (bytes the
-    /// caller wants held back for something else). Called after anything large is
-    /// allocated - the resident upload, then the device session - and by the
-    /// out-of-memory path in `load_expert`. `release` says what to do with the
-    /// blobs that no longer fit: pool them (normal shrink) or hand the bytes to
-    /// the driver (pressure).
-    pub fn resize_cache(&self, extra_reserved: usize, release: bool) {
+    /// Wait for one expert to be resident and published, uploading it if the
+    /// prefetch has not already brought it in.
+    fn wait_expert(&self, layer: u32, expert: u32) -> R<()> {
+        let prio = self.profile_prio(layer as usize, expert as usize);
+        {
+            let mut st = self.cache.lock().unwrap();
+            let li = layer as usize;
+            let Some(l) = st.layers[li].as_mut() else {
+                return Err(ModelError(format!(
+                    "layer {layer}: expert cache is not allocated (no session?)"
+                )));
+            };
+            // one lookup per selection: hit refreshes recency, miss counts once
+            if l.lru.get(&expert, prio).is_some() {
+                return Ok(());
+            }
+            if !l.inflight.contains_key(&expert) {
+                drop(st);
+                self.post_expert(layer, expert, true)?;
+            }
+        }
+        let t0 = Instant::now();
+        let got = self.up.wait_for((layer, expert));
+        self.t_wait
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ev = match got {
+            Ok(ev) => ev,
+            Err(e) => {
+                self.release_inflight(layer, expert);
+                return Err(e);
+            }
+        };
+        // the kernels get raw device pointers out of the table (bypassing
+        // cuda-core's lease tracking), so the compute stream must be ordered
+        // after the copies *and* their slot-table publication
+        self.gpu
+            .stream
+            .wait(&ev)
+            .map_err(|e| ModelError(format!("stream wait: {e:?}")))?;
+        self.publish(layer, expert, prio)
+    }
+
+    /// Make one layer's selected experts resident and published in the slot table.
+    ///
+    /// Every miss is posted first, so the upload threads fetch a layer's misses in
+    /// parallel; only then does the decode thread wait for each of them. With the
+    /// slab in place, a hit costs nothing at all: the expert's slot-table entry is
+    /// already populated and its address is in the kernel's table, so the token
+    /// writes no pointers and issues no table H2D.
+    pub fn expert_resident(&self, layer: u32, experts: &[u32]) -> R<()> {
+        for &e in experts {
+            self.post_expert(layer, e, true)?;
+        }
+        for &e in experts {
+            self.wait_expert(layer, e)?;
+        }
+        Ok(())
+    }
+
+    /// (gate, up, down) GGUF dtype ids for a layer's expert tensors.
+    pub fn expert_dtypes(&self, layer: u32) -> R<(u32, u32, u32)> {
+        let g = self
+            .expert_geom
+            .get(layer as usize)
+            .and_then(|g| g.as_ref())
+            .ok_or_else(|| ModelError(format!("layer {layer}: no expert geometry")))?;
+        Ok((g.gate_dtype, g.up_dtype, g.down_dtype))
+    }
+
+    /// (gate, up, down) byte sizes of one expert of a layer.
+    pub fn expert_bytes(&self, layer: u32) -> R<(usize, usize, usize)> {
+        let g = self
+            .expert_geom
+            .get(layer as usize)
+            .and_then(|g| g.as_ref())
+            .ok_or_else(|| ModelError(format!("layer {layer}: no expert geometry")))?;
+        Ok((g.gate.1, g.up.1, g.down.1))
+    }
+
+    /// Allocate the per-layer expert slabs against the VRAM that is free right now
+    /// (free minus the reserve and the scratch allowance, minus `extra_reserved`)
+    /// and size the per-layer caches to the slots that fit.
+    ///
+    /// Called from `new_session`, after the session buffers exist, so the
+    /// measurement includes them - the same rule the old byte-budgeted cache used,
+    /// except that the budget now has to be turned into a *fixed* allocation.
+    ///
+    /// The slabs are allocated once for the life of the process; a later call is a
+    /// no-op. Use `set_slot_capacity` to shrink the logical capacity explicitly.
+    pub fn resize_cache(&self, extra_reserved: usize) -> R<()> {
         let cap = match self.gpu.cache_capacity_bytes() {
             Ok(c) => crate::backend::nvidia::device::cache_capacity(c, extra_reserved),
             Err(_) => self
@@ -743,18 +659,79 @@ impl NvWeights {
                 .budget_bytes
                 .saturating_sub(self.resident_bytes + extra_reserved),
         };
-        // in-flight prefetches were sized against the old budget; dropping them
-        // keeps the reservation honest (the demand path reloads if needed)
-        self.clear_prefetch();
-        let evicted = self.cache.lock().unwrap().set_capacity(cap);
-        if evicted.is_empty() {
-            return;
+        let per_slot = self.per_slot_bytes();
+        // one extra slot per layer is the reserved slot 0 (never handed out)
+        let want = (cap / per_slot).saturating_sub(1);
+        // The slabs are one fixed allocation for the life of the process, and they
+        // were sized *around* the session. A later call must not re-measure: free
+        // VRAM now excludes our own slab, so it would conclude the budget collapsed
+        // and shrink the cache to nothing.
+        if self.cache.lock().unwrap().slots > 0 {
+            return Ok(());
         }
-        if release {
-            self.release(evicted);
-        } else if let Err(e) = self.recycle(evicted) {
-            eprintln!("nvidia: cache shrink recycle: {e}");
+        if want == 0 {
+            return Err(ModelError(format!(
+                "expert cache: {cap} bytes of VRAM free for a slot of {per_slot} bytes across {} layers - nothing to allocate (raise --vram-reserve-mib headroom by lowering it, or free VRAM)",
+                self.expert_geom.iter().flatten().count()
+            )));
         }
+        let mut layers: Vec<Option<Layer>> = Vec::with_capacity(self.expert_geom.len());
+        for (li, g) in self.expert_geom.iter().enumerate() {
+            let Some(g) = g else {
+                layers.push(None);
+                continue;
+            };
+            let strides = [g.gate.1, g.up.1, g.down.1];
+            let n = want + 1; // slot 0 is reserved
+            let alloc = |bytes: usize| -> R<DeviceBuffer<u8>> {
+                // SAFETY: a slab slot is read only after a slot-table entry points
+                // at it and the copy that published it has completed (the
+                // publication write and the copies share the copy stream); nothing
+                // reads it before. Stream-ordered on the copy stream, which is
+                // where every upload writes.
+                unsafe { DeviceBuffer::uninitialized_async(&self.gpu.copy_stream, bytes) }
+                    .map_err(|e| ModelError(format!("expert slab layer {li}: {e:?}")))
+            };
+            let slab = LayerSlab {
+                gate: alloc(n * strides[0])?,
+                up: alloc(n * strides[1])?,
+                down: alloc(n * strides[2])?,
+                strides,
+                slots: want,
+            };
+            layers.push(Some(Layer {
+                slab,
+                lru: LruCache::new(want, slot_unit),
+                free: (1..=want as u32).rev().collect(),
+                inflight: HashMap::new(),
+            }));
+        }
+        let mut st = self.cache.lock().unwrap();
+        st.layers = layers;
+        st.slots = want;
+        Ok(())
+    }
+
+    /// Shrink the per-layer logical capacity to `want` slots (the slab allocation
+    /// itself is fixed). Evicted experts lose their slot-table entry, which is
+    /// cleared on the copy stream behind a compute-stream fence.
+    pub fn set_slot_capacity(&self, want: usize) -> R<()> {
+        let mut evicted: Vec<(u32, u32)> = Vec::new();
+        {
+            let mut st = self.cache.lock().unwrap();
+            let cap = want.min(st.slots);
+            for (li, l) in st.layers.iter_mut().enumerate() {
+                let Some(l) = l.as_mut() else { continue };
+                for (e, slot) in l.lru.set_capacity(cap) {
+                    l.free.push(slot);
+                    evicted.push((li as u32, e));
+                }
+            }
+        }
+        for (li, e) in evicted {
+            self.invalidate(li, e)?;
+        }
+        Ok(())
     }
 
     /// Record one token's routed experts for a layer (batched so the lock is
@@ -801,9 +778,8 @@ impl NvWeights {
     /// is known yet (a cold start must not spend the link guessing).
     fn rank_targets(&self) -> VecDeque<(u32, u32)> {
         let mut out = VecDeque::new();
-        let blob = self.avg_blob_bytes();
-        let cap_slots = self.cache.lock().unwrap().cap_bytes() / blob;
-        let per_layer = (cap_slots / self.arch.n_layer.max(1)).max(1);
+        // the slab gives every layer the same number of slots
+        let per_layer = self.cache.lock().unwrap().slots.max(1);
         let p = self.profile.lock().unwrap();
         if p.uses() == 0 {
             return out;
@@ -822,13 +798,7 @@ impl NvWeights {
                 // the queueing loop is the point: a list of mostly-resident experts
                 // drains without queueing anything, which made every later token
                 // re-rank the profile from scratch.
-                if self
-                    .cache
-                    .lock()
-                    .unwrap()
-                    .peek(&(l as u32, e as u32))
-                    .is_some()
-                {
+                if self.is_resident(l as u32, e as u32) {
                     continue;
                 }
                 out.push_back((l as u32, e as u32));
@@ -858,19 +828,22 @@ impl NvWeights {
 
     fn service_prefetch_inner(&self, budget: usize) -> R<()> {
         let _tp = Instant::now();
-        // 1. publish uploads whose copy has completed
-        // Completed uploads, taken only once the driver reports the copy done: a
-        // cache hit must never need cross-stream ordering. Outcomes the demand path
-        // abandoned (it timed out, or two callers raced) land here too, which is
-        // free - those bytes are real and resident.
+        // 1. publish uploads whose copy has completed. `take_ready` only returns
+        // outcomes whose event has cleared, which is what keeps a cache hit free of
+        // cross-stream ordering: the bytes and the slot-table entry are both in place
+        // before the expert becomes a resident cache entry.
         for (l, e, res) in self.up.take_ready() {
-            let key = (l, e);
-            let (blob, _ev) = match res {
-                Ok(pair) => pair,
+            match res {
+                Ok(_ev) => {
+                    let prio = self.profile_prio(l as usize, e as usize);
+                    self.publish(l, e, prio)?;
+                }
                 Err(err) => {
-                    // A prefill upload that fails is not worth a token: count it, and
-                    // on the first failure stop being optimistic so the demand path
-                    // (which has to report its misses) is the only one allocating.
+                    // A prefill upload that fails is not worth a token: give the
+                    // reserved slot back, count it, and on the first failure stop
+                    // being optimistic so the demand path (which has to report its
+                    // misses) is the only one queueing.
+                    self.release_inflight(l, e);
                     let n = self.prefetch_fails.fetch_add(1, Ordering::Relaxed);
                     if n == 0 {
                         eprintln!(
@@ -878,26 +851,15 @@ impl NvWeights {
                         );
                         self.set_prefill_enabled(false);
                     }
-                    continue;
                 }
-            };
-            let prio = self.profile_prio(l as usize, e as usize);
-            if !self.cache.lock().unwrap().admits(blob_bytes(&blob), prio) {
-                // the cap moved under this upload (a session shrank it); hand the
-                // buffers back to the pool instead of inserting over the cap
-                self.recycle(vec![blob])?;
-                continue;
             }
-            let evicted = self.cache.lock().unwrap().insert(key, blob, prio);
-            self.recycle(evicted)?;
         }
         self.t_publish
             .fetch_add(_tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let _tf = Instant::now();
         // 2. refresh the target list when it drains. Rebuilding it ranks every
         // layer's experts, so it is throttled: the profile decays per token but its
-        // *order* barely moves, and re-sorting 41 x 256 scores every token was the
-        // 8.3 ms/token the queue-fill phase used to cost.
+        // *order* barely moves.
         let toks = self.tokens.load(Ordering::Relaxed);
         if self.targets.lock().unwrap().is_empty()
             && toks - self.rank_epoch.load(Ordering::Relaxed) >= RANK_REFRESH_TOKENS
@@ -907,42 +869,29 @@ impl NvWeights {
             let t = self.rank_targets();
             *self.targets.lock().unwrap() = t;
         }
-        // 3. queue ranked targets within this call's byte budget
+        // 3. queue ranked targets within this call's byte budget. Queueing is cheap
+        // on this thread - a mutex push and a signal - so the budget bounds how much
+        // work one call takes on, not how long it blocks: the workers do the reads
+        // and the copies.
         let blob = self.avg_blob_bytes();
         let mut issued = 0usize;
         while issued + blob <= budget {
-            // the queue is VRAM the cache does not count yet, and its depth is what
-            // `PENDING_HEADROOM_BYTES` reserves in `device.rs` (compile-time checked)
-            if self.up.promised_n() >= PENDING_MAX_BLOBS {
-                break;
-            }
             let Some(key) = self.targets.lock().unwrap().pop_front() else {
                 break;
             };
-            let geom = match self
-                .expert_geom
-                .get(key.0 as usize)
-                .and_then(|g| g.as_ref())
-            {
-                Some(g) => g,
-                None => continue,
-            };
-            // skip work already done, in flight, or not worth a slot: checking
-            // `admits` here is what stops a prefetch from being uploaded twice
-            // (once now, once when the token actually asks for it)
             let prio = self.profile_prio(key.0 as usize, key.1 as usize);
-            let (resident, fits) = {
-                let cache = self.cache.lock().unwrap();
-                (
-                    cache.peek(&key).is_some(),
-                    // `admits` alone cannot see the queue, and a promise already
-                    // held (by prefill or by a demand path that has not collected
-                    // its outcome yet) is bytes the driver has already handed out
-                    cache.admits(blob, prio)
-                        && self.up.promised_n() * blob + blob <= device::PENDING_HEADROOM_BYTES / 2,
-                )
+            let (resident, inflight, fits) = {
+                let st = self.cache.lock().unwrap();
+                match st.layers.get(key.0 as usize).and_then(|l| l.as_ref()) {
+                    Some(l) => (
+                        l.lru.peek(&key.1).is_some(),
+                        l.inflight.contains_key(&key.1),
+                        l.admits(prio),
+                    ),
+                    None => (true, false, false),
+                }
             };
-            if resident {
+            if resident || inflight {
                 continue;
             }
             if !fits {
@@ -950,13 +899,7 @@ impl NvWeights {
                 // list either; stop rather than chew through the target queue
                 break;
             }
-            // Queueing is now cheap on this thread - a mutex push and a signal -
-            // so the budget bounds how much work one call takes on, not how long it
-            // blocks. The worker does the read and the pinned copy.
-            let Ok(job) = self.expert_job(key.0, key.1, geom, false) else {
-                continue;
-            };
-            if self.up.submit(job) {
+            if self.post_expert(key.0, key.1, false)? {
                 issued += blob;
             }
         }
@@ -968,9 +911,21 @@ impl NvWeights {
     /// Drop every queued prefetch (used when the pool/cache is about to be
     /// re-sized, e.g. a new session shrinking the cache budget).
     pub fn clear_prefetch(&self) {
-        // demand jobs stay (a token is waiting on them); their outcomes are adopted
-        // by the next `service_prefetch` if they arrive after the shrink
-        self.up.cancel_prefill();
+        // Demand jobs stay (a token is waiting on them); their outcomes are adopted
+        // by the next `service_prefetch` if they arrive after the shrink. Dropped
+        // *queued* jobs were never started, so their reserved slots go back to the
+        // free list (a running job keeps its slot until its outcome arrives).
+        let dropped = self.up.cancel_prefill();
+        if !dropped.is_empty() {
+            let mut st = self.cache.lock().unwrap();
+            for (l, e) in dropped {
+                if let Some(layer) = st.layers.get_mut(l as usize).and_then(|x| x.as_mut()) {
+                    if let Some(slot) = layer.inflight.remove(&e) {
+                        layer.free.push(slot);
+                    }
+                }
+            }
+        }
         self.targets.lock().unwrap().clear();
     }
 
@@ -1004,9 +959,8 @@ impl NvWeights {
     /// prefill/prefetch sizing decisions are read from.
     pub fn profile_report(&self) -> String {
         let p = self.profile.lock().unwrap();
-        let avg = self.avg_blob_bytes();
-        let slots = (self.cache.lock().unwrap().cap_bytes() / avg).max(1);
-        let per_layer = (slots / p.n_layer().max(1)).max(1);
+        let per_layer = self.cache.lock().unwrap().slots.max(1);
+        let slots = per_layer * p.n_layer().max(1);
         let used = p.used_experts();
         let cov = p.mean_coverage(per_layer);
         let cov_full = p.mean_coverage(p.n_expert());
@@ -1101,27 +1055,59 @@ impl NvWeights {
         self.up_fails.load(Ordering::Relaxed)
     }
 
-    pub fn pool_stats(&self) -> PoolStats {
-        let p = self.pool.lock().unwrap();
-        PoolStats {
-            reuses: p.reuses,
-            allocs: p.allocs,
-            drops: p.drops,
-            held_bytes: p.held_bytes,
-        }
-    }
-
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.lock().unwrap().stats()
+        let st = self.cache.lock().unwrap();
+        let mut out = CacheStats::default();
+        for l in st.layers.iter().flatten() {
+            let s = l.lru.stats();
+            out.hits += s.hits;
+            out.misses += s.misses;
+            out.evictions += s.evictions;
+            out.evicted_bytes += s.evicted_bytes;
+        }
+        out
     }
 
+    /// Bytes held by resident experts.
     pub fn cache_used(&self) -> usize {
-        self.cache.lock().unwrap().used_bytes()
+        let st = self.cache.lock().unwrap();
+        let mut used = 0usize;
+        for (li, l) in st.layers.iter().enumerate() {
+            if let (Some(l), Some(g)) = (l, self.expert_geom.get(li).and_then(|g| g.as_ref())) {
+                used += l.lru.len() * blob_bytes_geom(g);
+            }
+        }
+        used
     }
 
-    /// Byte ceiling the expert cache is currently allowed to occupy.
+    /// Byte ceiling the expert cache is currently allowed to occupy: the logical
+    /// per-layer slot count times what a slot costs in every layer.
     pub fn cache_cap(&self) -> usize {
-        self.cache.lock().unwrap().cap_bytes()
+        let st = self.cache.lock().unwrap();
+        let mut cap = 0usize;
+        for (li, l) in st.layers.iter().enumerate() {
+            if let (Some(l), Some(g)) = (l, self.expert_geom.get(li).and_then(|g| g.as_ref())) {
+                cap += l.lru.cap_bytes() * blob_bytes_geom(g);
+            }
+        }
+        cap
+    }
+
+    /// Usable slots per layer (0 until the slabs are allocated).
+    pub fn cache_slots(&self) -> usize {
+        self.cache.lock().unwrap().slots
+    }
+
+    /// Entries currently resident or reserved for an upload, for diagnostics.
+    pub fn cache_entries(&self) -> (usize, usize) {
+        let st = self.cache.lock().unwrap();
+        let mut resident = 0usize;
+        let mut inflight = 0usize;
+        for l in st.layers.iter().flatten() {
+            resident += l.lru.len();
+            inflight += l.inflight.len();
+        }
+        (resident, inflight)
     }
 
     /// Uploads the background prefill abandoned (it never fails a token).

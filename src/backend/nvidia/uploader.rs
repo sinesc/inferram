@@ -12,25 +12,29 @@
 //! Here the compute thread only posts jobs. A worker `pread`s the file into a
 //! pinned ring slot (page-cache hits, and any fault happens off the critical
 //! path), issues a *pinned* copy that returns in single-digit microseconds, and
-//! hands the blob back with a completion event.
+//! publishes the expert's slot-table entry on the same stream.
 //!
-//! The stream-ordering rules from `weights.rs` still apply, and they are why a
-//! result is not usable the moment it appears here:
+//! Destinations are **slab slots**: each MoE layer owns three contiguous slabs
+//! (`LayerSlab` in `weights.rs`) and a slot is a fixed slice of each. The host
+//! reserves a slot before submitting a job, so an upload never allocates: the
+//! buffer pool and the out-of-memory retry path are gone.
+//!
+//! The stream-ordering rules still apply, and they are why a result is not usable
+//! the moment it appears here:
 //!
 //! - The expert gemv kernels launch on `gpu.stream` but receive raw device
-//!   pointers through the expert table, bypassing cuda-core's lease tracking, so
+//!   pointers through the slot table, bypassing cuda-core's lease tracking, so
 //!   the compute stream must wait on the completion event before a kernel reads
-//!   the bytes (see `load_expert`).
-//! - A blob may only be published to the cache once [`CudaEvent::query`] reports
-//!   the copy complete (`service_prefetch`), so a cache hit never needs
-//!   cross-stream ordering.
-//! - Reused pool buffers are fenced as before: [`Ctx::take_buf`] makes the copy
-//!   stream wait on the event that was recorded on the compute stream when the
-//!   buffer was recycled.
+//!   the bytes (see `ensure_resident`).
+//! - A job may only be published to the cache once [`CudaEvent::query`] reports
+//!   the copy and the table write complete (`service_prefetch`), so a cache hit
+//!   never needs cross-stream ordering.
+//! - Reusing a slot after an eviction is fenced by the caller: `weights.rs`
+//!   records an event on the compute stream and makes this stream wait on it
+//!   before clearing the old entry and submitting the new job.
 //!
-//! Errors travel back per job instead of being logged: an out-of-memory here is
-//! the demand path's problem to solve (evict and retry), and prefill treats it as
-//! "stop being optimistic this round".
+//! Errors travel back per job instead of being logged: the demand path reports
+//! them to the caller, and prefill treats them as "stop being optimistic".
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -41,32 +45,33 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cuda_core::{CudaEvent, DeviceBuffer, PinnedHostBuffer};
+use cuda_core::{CudaEvent, PinnedHostBuffer};
 
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
-use crate::backend::nvidia::weights::{BlobPool, ExpertBlob};
 use crate::backend::R;
 
-/// One expert's three quantized tensors, as absolute file ranges. The worker reads
-/// them through its own descriptor, so no mmap pointer leaves the thread that owns
-/// the mapping.
+/// One expert upload: where its bytes come from and where they go.
 pub struct Job {
     pub key: (u32, u32),
     /// `(file offset, length)` in `EXPERT_TENSORS` order: gate, up, down
     pub parts: [(u64, usize); 3],
+    /// device addresses of the three slab slots this expert was given
+    pub dst: [u64; 3],
+    /// device address of this expert's 24-byte slot-table entry
+    pub entry: u64,
     /// a demand job jumps ahead of prefill work: a token is waiting on it
     pub urgent: bool,
 }
 
-/// A finished job. The event was recorded on the copy stream after all three
-/// copies, so it orders the whole blob.
-pub type Outcome = (u32, u32, R<(Arc<ExpertBlob>, CudaEvent)>);
+/// A finished job. The event was recorded on the copy stream after the three
+/// copies *and* the slot-table publication, so waiting on it orders a kernel
+/// after both.
+pub type Outcome = (u32, u32, R<CudaEvent>);
 
 /// Everything a worker needs that outlives the job it is running.
 pub struct Ctx {
     pub gpu: Arc<Gpu>,
-    pub pool: Arc<Mutex<BlobPool>>,
     pub file: Arc<File>,
     /// bytes read from the file into pinned staging (diagnostics)
     pub staged: AtomicU64,
@@ -78,12 +83,11 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    pub fn new(gpu: Arc<Gpu>, pool: Arc<Mutex<BlobPool>>, path: &std::path::Path) -> R<Self> {
+    pub fn new(gpu: Arc<Gpu>, path: &std::path::Path) -> R<Self> {
         let file = std::fs::File::open(path)
             .map_err(|e| ModelError(format!("open {}: {e}", path.display())))?;
         Ok(Ctx {
             gpu,
-            pool,
             file: Arc::new(file),
             staged: AtomicU64::new(0),
             busy_ns: AtomicU64::new(0),
@@ -91,30 +95,45 @@ impl Ctx {
             fails: AtomicU64::new(0),
         })
     }
+}
 
-    /// Recycled upload buffer of exactly `len` bytes, or a fresh stream-ordered
-    /// allocation on the copy stream.
-    pub fn take_buf(&self, len: usize) -> R<DeviceBuffer<u8>> {
-        let reused = self.pool.lock().unwrap().take(len);
-        match reused {
-            Some((buf, ev)) => {
-                if let Some(ev) = ev {
-                    self.gpu
-                        .copy_stream
-                        .wait(&ev)
-                        .map_err(|e| ModelError(format!("pool reuse wait: {e:?}")))?;
-                }
-                Ok(buf)
-            }
-            None => {
-                self.pool.lock().unwrap().allocs += 1;
-                // stream-ordered: the driver may reuse a just-freed block on this
-                // stream, which is what made P5e's upload path fast
-                unsafe { DeviceBuffer::uninitialized_async(&self.gpu.copy_stream, len) }
-                    .map_err(|e| ModelError(format!("expert alloc ({len} B): {e:?}")))
+/// Write (or with `None`, clear) one slot-table entry on `stream`.
+///
+/// The entry is three `u64` device addresses; there is no 24-byte stream write
+/// primitive, so each address is two 32-bit `cuStreamWriteValue32_v2` operations.
+/// This has to be a **copy-engine** operation and never a kernel: a publishing
+/// kernel would need SMs that kernels waiting on this entry are holding.
+///
+/// The default flag includes a stream-scoped memory barrier, so whatever the same
+/// stream copied before this write is visible to a later reader; the 64-bit split
+/// is invisible because the reader is ordered after the whole stream write (and
+/// P10d's doorbell is written after it too).
+pub fn write_entry(stream: &cuda_core::Stream, entry: u64, vals: Option<[u64; 3]>) -> R<()> {
+    use cuda_core::sys as cb;
+    let cs = stream.cu_stream();
+    let v = vals.unwrap_or([0u64; 3]);
+    for (i, &val) in v.iter().enumerate() {
+        let addr = entry + (i * 8) as u64;
+        for half in 0u64..2 {
+            let word = if half == 0 {
+                (val & 0xffff_ffff) as u32
+            } else {
+                (val >> 32) as u32
+            };
+            let r = unsafe {
+                cb::cuStreamWriteValue32_v2(
+                    cs,
+                    addr + half * 4,
+                    word,
+                    cb::CUstreamWriteValue_flags_enum_CU_STREAM_WRITE_VALUE_DEFAULT,
+                )
+            };
+            if r != cb::cudaError_enum_CUDA_SUCCESS {
+                return Err(ModelError(format!("slot table write at {addr:#x}: {r}")));
             }
         }
     }
+    Ok(())
 }
 
 struct State {
@@ -230,7 +249,7 @@ impl Uploader {
         let mut i = 0;
         while i < s.done.len() {
             let ready = match &s.done[i].2 {
-                Ok((_, ev)) => ev.query().unwrap_or(true),
+                Ok(ev) => ev.query().unwrap_or(true),
                 // failures carry no ordering requirement
                 Err(_) => true,
             };
@@ -248,7 +267,7 @@ impl Uploader {
     /// Block until this exact key has been uploaded, or the worker failed. Only the
     /// demand path may do this: it is the one place where a token cannot continue
     /// without the bytes.
-    pub fn wait_for(&self, key: (u32, u32)) -> R<(Arc<ExpertBlob>, CudaEvent)> {
+    pub fn wait_for(&self, key: (u32, u32)) -> R<CudaEvent> {
         let t0 = Instant::now();
         let mut s = self.st.lock().unwrap();
         loop {
@@ -272,22 +291,34 @@ impl Uploader {
     }
 
     /// Abandon queued prefill work; demand jobs stay because a token is waiting on
-    /// them. Used when a session shrinks the cache, so the queue cannot hold VRAM
-    /// that the new cap no longer covers.
-    pub fn cancel_prefill(&self) -> usize {
+    /// them. Returns the keys that were dropped, so the caller can release the
+    /// slab slots it had reserved for them (a job that is already running is kept:
+    /// its slot must stay reserved until its outcome is collected).
+    pub fn cancel_prefill(&self) -> Vec<(u32, u32)> {
         let mut s = self.st.lock().unwrap();
         let mut keep = VecDeque::new();
-        let mut dropped = 0usize;
+        let mut dropped = Vec::new();
         while let Some(j) = s.jobs.pop_front() {
             if j.urgent {
                 keep.push_back(j);
             } else {
                 s.promised.remove(&j.key);
-                dropped += 1;
+                dropped.push(j.key);
             }
         }
         s.jobs = keep;
         dropped
+    }
+
+    /// Raise a queued job to the front (a token is now waiting on it).
+    pub fn promote(&self, key: (u32, u32)) {
+        let mut s = self.st.lock().unwrap();
+        if let Some(i) = s.jobs.iter().position(|j| j.key == key) {
+            if let Some(mut j) = s.jobs.remove(i) {
+                j.urgent = true;
+                s.jobs.push_front(j);
+            }
+        }
     }
 
     /// Stop the workers and join them. Safe to call more than once.
@@ -381,15 +412,9 @@ fn worker(
     }
 }
 
-/// read -> pinned -> device for one expert blob.
-fn upload_one(
-    ctx: &Ctx,
-    ring: &mut [Slot],
-    rr: &mut usize,
-    job: &Job,
-) -> R<(Arc<ExpertBlob>, CudaEvent)> {
+/// read -> pinned -> slab slot, then publish the slot-table entry.
+fn upload_one(ctx: &Ctx, ring: &mut [Slot], rr: &mut usize, job: &Job) -> R<CudaEvent> {
     let cs = &ctx.gpu.copy_stream;
-    let mut parts: [Option<DeviceBuffer<u8>>; 3] = [None, None, None];
     for (i, (off, len)) in job.parts.iter().enumerate() {
         if *len == 0 || *len > ring[0].buf.len() {
             return Err(ModelError(format!(
@@ -413,13 +438,13 @@ fn upload_one(
                 };
                 ModelError(format!("upload read {why} at {off}: {e}"))
             })?;
-        let dst = ctx.take_buf(*len)?;
-        // SAFETY: `slot.buf` is pinned host memory that is not written again until
-        // `slot.ev` completes, and `dst` stays owned by this job until the blob is
-        // published to the cache.
+        // SAFETY: `slot.buf` is pinned host memory that is not written again
+        // until `slot.ev` completes, and `job.dst[i]` is the slab slot the host
+        // reserved for this job and will not hand out again until the outcome is
+        // collected.
         unsafe {
             cuda_core::memory::memcpy_htod_async(
-                dst.cu_deviceptr(),
+                job.dst[i],
                 slot.buf.as_ptr(),
                 *len,
                 cs.cu_stream(),
@@ -429,21 +454,12 @@ fn upload_one(
         slot.ev
             .record(cs)
             .map_err(|e| ModelError(format!("upload slot record: {e:?}")))?;
-        parts[i] = Some(dst);
     }
-    // one event for the blob: the three copies share a stream, so ordering the
-    // last one orders all of them
-    let ev = cs
-        .record_event(None)
-        .map_err(|e| ModelError(format!("record_event: {e:?}")))?;
-    Ok((
-        Arc::new(ExpertBlob {
-            gate: parts[0].take().expect("gate uploaded"),
-            up: parts[1].take().expect("up uploaded"),
-            down: parts[2].take().expect("down uploaded"),
-        }),
-        ev,
-    ))
+    // publish the pointer entry on the same stream, so it is ordered behind the
+    // three copies above; the event recorded after it orders a reader after both
+    write_entry(cs, job.entry, Some(job.dst))?;
+    cs.record_event(None)
+        .map_err(|e| ModelError(format!("record_event: {e:?}")))
 }
 
 impl Drop for Uploader {

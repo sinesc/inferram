@@ -85,14 +85,15 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
 
     /// Insert, evicting the coldest entries (including a just-inserted one if
     /// it alone exceeds capacity, or if it is colder than everything else and
-    /// the cache is full) until it fits. Returns the evicted values so the
-    /// owner can recycle (or explicitly release) them instead of letting them
-    /// drop unseen.
-    pub fn insert(&mut self, k: K, v: V, prio: u64) -> Vec<V> {
+    /// the cache is full) until it fits. Returns the evicted `(key, value)`
+    /// pairs: the key is what the owner must invalidate (the device-side slot
+    /// table is indexed by expert id, so an eviction has to clear that entry),
+    /// the value is the slab slot it frees.
+    pub fn insert(&mut self, k: K, v: V, prio: u64) -> Vec<(K, V)> {
         let mut evicted = Vec::new();
         // drop an existing entry for the key first
         if let Some(old) = self.remove(&k) {
-            evicted.push(old);
+            evicted.push((k.clone(), old));
         }
         let sz = (self.size_of)(&v);
         self.tick += 1;
@@ -118,14 +119,14 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
     }
 
     /// Evict the lowest-priority entry, oldest first within a priority class.
-    fn evict_lru(&mut self) -> Option<V> {
+    fn evict_lru(&mut self) -> Option<(K, V)> {
         let (prio, t, key) = self.order.iter().next().cloned()?;
         if let Some((v, sz, _, _)) = self.entries.remove(&key) {
             self.used_bytes -= sz;
             self.order.remove(&(prio, t, key.clone()));
             self.stats.evictions += 1;
             self.stats.evicted_bytes += sz as u64;
-            return Some(v);
+            return Some((key, v));
         }
         None
     }
@@ -143,26 +144,26 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
 
     /// Shrink the capacity (e.g. when a session allocation eats the budget),
     /// evicting the coldest entries until the cache fits. Returns them.
-    pub fn set_capacity(&mut self, cap_bytes: usize) -> Vec<V> {
+    pub fn set_capacity(&mut self, cap_bytes: usize) -> Vec<(K, V)> {
         self.cap_bytes = cap_bytes;
         let mut evicted = Vec::new();
         while self.used_bytes > self.cap_bytes {
             match self.evict_lru() {
-                Some(v) => evicted.push(v),
+                Some(kv) => evicted.push(kv),
                 None => break,
             }
         }
         evicted
     }
 
-    /// Evict up to `n` coldest entries regardless of the byte cap. For the
-    /// out-of-memory path: `insert` can only evict once the new value exists,
-    /// so a cache that already fills the device needs room made first.
-    pub fn evict_coldest(&mut self, n: usize) -> Vec<V> {
+    /// Evict up to `n` coldest entries regardless of the byte cap, returning
+    /// `(key, value)` so the caller knows both what to invalidate and which
+    /// slot it just freed.
+    pub fn evict_coldest(&mut self, n: usize) -> Vec<(K, V)> {
         let mut out = Vec::with_capacity(n.min(self.entries.len()));
         for _ in 0..n {
             match self.evict_lru() {
-                Some(v) => out.push(v),
+                Some(kv) => out.push(kv),
                 None => break,
             }
         }
@@ -204,6 +205,7 @@ mod tests {
         assert!(c.get(&1, 1).is_some());
         let ev = c.insert(4, vec![0; 10], 1); // must evict 2
         assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, 2, "the evicted key is reported");
         assert!(c.get(&2, 1).is_none());
         assert!(c.get(&1, 1).is_some());
         assert!(c.get(&3, 1).is_some());
@@ -231,7 +233,7 @@ mod tests {
         assert!(c.admits(1, 101));
         // a cold insert evicts itself, not a hot resident
         let ev = c.insert(4, vec![9; 10], 5);
-        assert_eq!(ev, vec![vec![9; 10]]);
+        assert_eq!(ev, vec![(4, vec![9; 10])]);
         assert!(c.peek(&1).is_some() && c.peek(&2).is_some() && c.peek(&3).is_some());
         assert!(c.peek(&4).is_none());
         // and raising a resident entry's priority protects it
@@ -279,7 +281,7 @@ mod tests {
         let mut c = LruCache::<u32, Vec<u8>>::new(100, |v| v.len());
         c.insert(1, vec![0; 30], 1);
         let ev = c.insert(1, vec![0; 20], 7);
-        assert_eq!(ev, vec![vec![0; 30]]);
+        assert_eq!(ev, vec![(1, vec![0; 30])]);
         assert_eq!(c.used_bytes(), 20);
         assert_eq!(c.len(), 1);
         assert_eq!(c.coldest(), Some(7));
@@ -378,10 +380,10 @@ mod tests {
         // inserting a 4th must evict key 1 (LRU) and hand the value back
         let out = c.insert(4, vec![0; 10], 1);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0], vec![7; 10]);
+        assert_eq!(out[0], (1, vec![7; 10]));
         // replacing a live key hands back the old value
         let out = c.insert(2, vec![42; 5], 1);
-        assert_eq!(out, vec![vec![8; 10]]);
+        assert_eq!(out, vec![(2, vec![8; 10])]);
         // shrinking hands back everything it evicts
         let mut c = LruCache::<u32, Vec<u8>>::new(200, |v| v.len());
         c.insert(1, vec![1; 50], 1);
@@ -389,8 +391,8 @@ mod tests {
         c.insert(3, vec![3; 50], 1);
         c.insert(4, vec![4; 50], 1);
         let mut out = c.set_capacity(100);
-        out.sort_by_key(|v| v[0]);
-        assert_eq!(out, vec![vec![1; 50], vec![2; 50]]);
+        out.sort_by_key(|kv| kv.0);
+        assert_eq!(out, vec![(1, vec![1; 50]), (2, vec![2; 50])]);
         assert_eq!(c.used_bytes(), 100);
     }
 
@@ -404,7 +406,7 @@ mod tests {
         c.insert(3, vec![3; 10], 9);
         // coldest priority first (key 2), then key 1; the hot key 3 survives
         let out = c.evict_coldest(2);
-        assert_eq!(out, vec![vec![2; 10], vec![1; 10]]);
+        assert_eq!(out, vec![(2, vec![2; 10]), (1, vec![1; 10])]);
         assert_eq!(c.used_bytes(), 10);
         assert!(c.peek(&3).is_some());
         // asking for more than exists is not an error

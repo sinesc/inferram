@@ -1244,34 +1244,48 @@ impl NvKernels {
     /// Fused gate+up+silu for all 8 experts of one MoE layer (Q4_K variant).
     /// Fixed geometry (qwen4exp): n_embd = 2048, n_ff_exp = 512, 8 experts.
     /// `table` holds the per-slot gate/up base pointers at
-    /// `[(layer * 8 + e) * 3 + {0,1}]`; see the kernel doc for the layout.
+    /// Fused gate+up+silu for all 8 experts of one MoE layer (moe_gateup_silu_q4k). The kernel
+    /// resolves each expert's slot through the device slot table, so the arguments
+    /// are the same every token and the host writes no pointers before the launch.
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
     pub fn moe_gateup_silu_q4k(
         &self,
         gpu: &Gpu,
         table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
         layer: u32,
+        n_expert: u32,
         x: &DeviceBuffer<f32>,
         act: &mut DeviceBuffer<f32>,
     ) -> R<()> {
         const NEXP: usize = 8;
         const ROWS: usize = 512;
         const NIN: usize = 2048;
-        if x.len() < NIN || act.len() < NEXP * ROWS || table.len() < (layer as usize + 1) * NEXP * 3
+        if x.len() < NIN
+            || act.len() < NEXP * ROWS
+            || sel.len() < NEXP
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q4k: bad shapes".into()));
         }
         let blocks = ((NEXP * ROWS) / 8) as u32; // 8 rows per block
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
+        let mut p_sp = sel.cu_deviceptr();
+        let mut p_sn = sel.len();
         let mut p_layer = layer;
+        let mut p_nexp = n_expert;
         let mut p_xp = x.cu_deviceptr();
         let mut p_xn = x.len();
         let mut p_ap = act.cu_deviceptr();
         let mut p_an = act.len();
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 10] = [
             (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tn as *mut usize).cast(),
+            (&mut p_sp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sn as *mut usize).cast(),
             (&mut p_layer as *mut u32).cast(),
+            (&mut p_nexp as *mut u32).cast(),
             (&mut p_xp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_xn as *mut usize).cast(),
             (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1280,35 +1294,48 @@ impl NvKernels {
         self.launch(gpu, &self.moe_gateup_silu_q4k, blocks, &mut params)
     }
 
-    /// Fused gate+up+silu for all 8 experts of one MoE layer (IQ4_XS variant).
-    /// Same fixed geometry and table layout as `moe_gateup_silu_q4k`.
+    /// Fused gate+up+silu for all 8 experts of one MoE layer (moe_gateup_silu_iq4xs). The kernel
+    /// resolves each expert's slot through the device slot table, so the arguments
+    /// are the same every token and the host writes no pointers before the launch.
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
     pub fn moe_gateup_silu_iq4xs(
         &self,
         gpu: &Gpu,
         table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
         layer: u32,
+        n_expert: u32,
         x: &DeviceBuffer<f32>,
         act: &mut DeviceBuffer<f32>,
     ) -> R<()> {
         const NEXP: usize = 8;
         const ROWS: usize = 512;
         const NIN: usize = 2048;
-        if x.len() < NIN || act.len() < NEXP * ROWS || table.len() < (layer as usize + 1) * NEXP * 3
+        if x.len() < NIN
+            || act.len() < NEXP * ROWS
+            || sel.len() < NEXP
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_iq4xs: bad shapes".into()));
         }
-        let blocks = ((NEXP * ROWS) / 8) as u32;
+        let blocks = ((NEXP * ROWS) / 8) as u32; // 8 rows per block
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
+        let mut p_sp = sel.cu_deviceptr();
+        let mut p_sn = sel.len();
         let mut p_layer = layer;
+        let mut p_nexp = n_expert;
         let mut p_xp = x.cu_deviceptr();
         let mut p_xn = x.len();
         let mut p_ap = act.cu_deviceptr();
         let mut p_an = act.len();
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 10] = [
             (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tn as *mut usize).cast(),
+            (&mut p_sp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sn as *mut usize).cast(),
             (&mut p_layer as *mut u32).cast(),
+            (&mut p_nexp as *mut u32).cast(),
             (&mut p_xp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_xn as *mut usize).cast(),
             (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1317,35 +1344,48 @@ impl NvKernels {
         self.launch(gpu, &self.moe_gateup_silu_iq4xs, blocks, &mut params)
     }
 
-    /// Fused gate+up+silu for all 8 experts of one MoE layer (Q5_K variant).
-    /// Same fixed geometry and table layout as `moe_gateup_silu_q4k`.
+    /// Fused gate+up+silu for all 8 experts of one MoE layer (moe_gateup_silu_q5k). The kernel
+    /// resolves each expert's slot through the device slot table, so the arguments
+    /// are the same every token and the host writes no pointers before the launch.
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
     pub fn moe_gateup_silu_q5k(
         &self,
         gpu: &Gpu,
         table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
         layer: u32,
+        n_expert: u32,
         x: &DeviceBuffer<f32>,
         act: &mut DeviceBuffer<f32>,
     ) -> R<()> {
         const NEXP: usize = 8;
         const ROWS: usize = 512;
         const NIN: usize = 2048;
-        if x.len() < NIN || act.len() < NEXP * ROWS || table.len() < (layer as usize + 1) * NEXP * 3
+        if x.len() < NIN
+            || act.len() < NEXP * ROWS
+            || sel.len() < NEXP
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q5k: bad shapes".into()));
         }
-        let blocks = ((NEXP * ROWS) / 8) as u32;
+        let blocks = ((NEXP * ROWS) / 8) as u32; // 8 rows per block
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
+        let mut p_sp = sel.cu_deviceptr();
+        let mut p_sn = sel.len();
         let mut p_layer = layer;
+        let mut p_nexp = n_expert;
         let mut p_xp = x.cu_deviceptr();
         let mut p_xn = x.len();
         let mut p_ap = act.cu_deviceptr();
         let mut p_an = act.len();
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 10] = [
             (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tn as *mut usize).cast(),
+            (&mut p_sp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sn as *mut usize).cast(),
             (&mut p_layer as *mut u32).cast(),
+            (&mut p_nexp as *mut u32).cast(),
             (&mut p_xp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_xn as *mut usize).cast(),
             (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1354,14 +1394,15 @@ impl NvKernels {
         self.launch(gpu, &self.moe_gateup_silu_q5k, blocks, &mut params)
     }
 
-    /// Fused down-proj for all 8 experts of one MoE layer (Q5_K variant),
-    /// writing straight into the contribs slots. Fixed geometry: `act` is
-    /// [8 * 512] (n_ff_exp), `contribs` is [8 * 2048] (n_embd).
+    /// Fused down projection for all 8 experts of one MoE layer (moe_down_q5k).
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
     pub fn moe_down_q5k(
         &self,
         gpu: &Gpu,
         table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
         layer: u32,
+        n_expert: u32,
         act: &DeviceBuffer<f32>,
         contribs: &mut DeviceBuffer<f32>,
     ) -> R<()> {
@@ -1370,22 +1411,29 @@ impl NvKernels {
         const NOUT: usize = 2048;
         if act.len() < NEXP * NIN
             || contribs.len() < NEXP * NOUT
-            || table.len() < (layer as usize + 1) * NEXP * 3
+            || sel.len() < NEXP
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q5k: bad shapes".into()));
         }
         let blocks = ((NEXP * NOUT) / 8) as u32;
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
+        let mut p_sp = sel.cu_deviceptr();
+        let mut p_sn = sel.len();
         let mut p_layer = layer;
+        let mut p_nexp = n_expert;
         let mut p_ap = act.cu_deviceptr();
         let mut p_an = act.len();
         let mut p_cp = contribs.cu_deviceptr();
         let mut p_cn = contribs.len();
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 10] = [
             (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tn as *mut usize).cast(),
+            (&mut p_sp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sn as *mut usize).cast(),
             (&mut p_layer as *mut u32).cast(),
+            (&mut p_nexp as *mut u32).cast(),
             (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_an as *mut usize).cast(),
             (&mut p_cp as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1394,13 +1442,15 @@ impl NvKernels {
         self.launch(gpu, &self.moe_down_q5k, blocks, &mut params)
     }
 
-    /// Fused down-proj for all 8 experts of one MoE layer (Q6_K variant).
-    /// Same geometry as `moe_down_q5k`.
+    /// Fused down projection for all 8 experts of one MoE layer (moe_down_q6k).
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
     pub fn moe_down_q6k(
         &self,
         gpu: &Gpu,
         table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
         layer: u32,
+        n_expert: u32,
         act: &DeviceBuffer<f32>,
         contribs: &mut DeviceBuffer<f32>,
     ) -> R<()> {
@@ -1409,22 +1459,29 @@ impl NvKernels {
         const NOUT: usize = 2048;
         if act.len() < NEXP * NIN
             || contribs.len() < NEXP * NOUT
-            || table.len() < (layer as usize + 1) * NEXP * 3
+            || sel.len() < NEXP
+            || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q6k: bad shapes".into()));
         }
         let blocks = ((NEXP * NOUT) / 8) as u32;
         let mut p_tp = table.cu_deviceptr();
         let mut p_tn = table.len();
+        let mut p_sp = sel.cu_deviceptr();
+        let mut p_sn = sel.len();
         let mut p_layer = layer;
+        let mut p_nexp = n_expert;
         let mut p_ap = act.cu_deviceptr();
         let mut p_an = act.len();
         let mut p_cp = contribs.cu_deviceptr();
         let mut p_cn = contribs.len();
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 10] = [
             (&mut p_tp as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tn as *mut usize).cast(),
+            (&mut p_sp as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sn as *mut usize).cast(),
             (&mut p_layer as *mut u32).cast(),
+            (&mut p_nexp as *mut u32).cast(),
             (&mut p_ap as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_an as *mut usize).cast(),
             (&mut p_cp as *mut cuda_core::sys::CUdeviceptr).cast(),

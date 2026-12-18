@@ -1583,8 +1583,10 @@ fn moe_gateup_silu_q4k_matches_reference() {
         }
     }
 
-    // Expert table for layer 0: per selection slot, the gate/up base pointers
-    // (down is unused by this kernel).
+    // Slot table for layer 0, indexed by expert id (down is unused by this
+    // kernel). `sel` is a permutation of the ids, so a kernel that assumed
+    // "selection position == expert id" would produce the wrong output: this is
+    // the indirection the slab design depends on.
     let mut table_vals: Vec<u64> = Vec::with_capacity(NEXP * 3);
     for e in 0..NEXP {
         table_vals.push(gate_dev[e].cu_deviceptr());
@@ -1592,6 +1594,8 @@ fn moe_gateup_silu_q4k_matches_reference() {
         table_vals.push(0);
     }
     let table = DeviceBuffer::from_host(&gpu.stream, &table_vals).expect("h2d table");
+    let sel_ids: Vec<u32> = vec![5, 2, 7, 0, 4, 1, 6, 3];
+    let sel = DeviceBuffer::from_host(&gpu.stream, &sel_ids).expect("h2d sel");
 
     let x: Vec<f32> = (0..NIN)
         .map(|i| (hash((i as u64) ^ 0x5151) % 2000) as f32 / 1000.0 - 1.0)
@@ -1600,13 +1604,16 @@ fn moe_gateup_silu_q4k_matches_reference() {
 
     let mut act = DeviceBuffer::<f32>::zeroed(&gpu.stream, NEXP * ROWS).expect("alloc act");
     kernels
-        .moe_gateup_silu_q4k(&gpu, &table, 0, &x_dev, &mut act)
+        .moe_gateup_silu_q4k(&gpu, &table, &sel, 0, NEXP as u32, &x_dev, &mut act)
         .expect("gateup");
     let act_gpu = act.to_host_vec(&gpu.stream).expect("d2h act");
 
     // Reference: per-expert q4k_gemv (exact same dequant), then host silu(g)*u.
+    // The fused kernel writes `act[selection_position * ROWS + row]` for the expert
+    // that `sel[selection_position]` names.
     let mut act_ref = vec![0.0f32; NEXP * ROWS];
-    for e in 0..NEXP {
+    for p in 0..NEXP {
+        let e = sel_ids[p] as usize;
         let mut g = DeviceBuffer::<f32>::zeroed(&gpu.stream, ROWS).expect("alloc g");
         let mut u = DeviceBuffer::<f32>::zeroed(&gpu.stream, ROWS).expect("alloc u");
         kernels
@@ -1619,7 +1626,7 @@ fn moe_gateup_silu_q4k_matches_reference() {
         let u_ref = u.to_host_vec(&gpu.stream).expect("d2h u");
         for r in 0..ROWS {
             let gv = g_ref[r];
-            act_ref[e * ROWS + r] = gv * (1.0 / (1.0 + (-gv).exp())) * u_ref[r];
+            act_ref[p * ROWS + r] = gv * (1.0 / (1.0 + (-gv).exp())) * u_ref[r];
         }
     }
 

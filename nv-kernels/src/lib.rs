@@ -1361,7 +1361,14 @@ fn iq4xs_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
 /// Block = 256 threads = 8 rows, one warp per row; grid = 8 * 512 / 8 = 512.
 /// Output `act[e * 512 + row] = silu(gate) * up`.
 #[kernel]
-pub fn moe_gateup_silu_q4k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]) {
+pub fn moe_gateup_silu_q4k(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    x: &[f32],
+    act: &mut [f32],
+) {
     const SB: usize = 8;
     const ROWS: usize = 512;
     const RPB: usize = 8;
@@ -1376,7 +1383,11 @@ pub fn moe_gateup_silu_q4k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    let tbase = (layer as usize * 8 + expert) * 3;
+    // `sel` is this layer's selection (the host resolved it before the launch)
+    // and the slot table is indexed by *expert id*, not selection position:
+    // the kernel resolves the pointer itself, so a cache hit needs no host work
+    let eid = sel[expert] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
     // SAFETY: the table holds valid device pointers to resident expert blobs;
     // BLOB is the exact Q4_K gate/up size for this geometry.
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
@@ -1396,7 +1407,14 @@ pub fn moe_gateup_silu_q4k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
 /// Fused gate+up+silu, IQ4_XS variant (layers 0-7). Geometry as in
 /// `moe_gateup_silu_q4k`; super-blocks are 136 bytes.
 #[kernel]
-pub fn moe_gateup_silu_iq4xs(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]) {
+pub fn moe_gateup_silu_iq4xs(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    x: &[f32],
+    act: &mut [f32],
+) {
     const SB: usize = 8;
     const ROWS: usize = 512;
     const RPB: usize = 8;
@@ -1411,7 +1429,11 @@ pub fn moe_gateup_silu_iq4xs(table: &[u64], layer: u32, x: &[f32], act: &mut [f3
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    let tbase = (layer as usize * 8 + expert) * 3;
+    // `sel` is this layer's selection (the host resolved it before the launch)
+    // and the slot table is indexed by *expert id*, not selection position:
+    // the kernel resolves the pointer itself, so a cache hit needs no host work
+    let eid = sel[expert] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
     // SAFETY: table holds valid device pointers; BLOB is the IQ4_XS gate/up size
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
@@ -1429,7 +1451,14 @@ pub fn moe_gateup_silu_iq4xs(table: &[u64], layer: u32, x: &[f32], act: &mut [f3
 /// Fused gate+up+silu, Q5_K variant (layers 32-39). Geometry as in
 /// `moe_gateup_silu_q4k`; super-blocks are 176 bytes.
 #[kernel]
-pub fn moe_gateup_silu_q5k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]) {
+pub fn moe_gateup_silu_q5k(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    x: &[f32],
+    act: &mut [f32],
+) {
     const SB: usize = 8;
     const ROWS: usize = 512;
     const RPB: usize = 8;
@@ -1444,7 +1473,11 @@ pub fn moe_gateup_silu_q5k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    let tbase = (layer as usize * 8 + expert) * 3;
+    // `sel` is this layer's selection (the host resolved it before the launch)
+    // and the slot table is indexed by *expert id*, not selection position:
+    // the kernel resolves the pointer itself, so a cache hit needs no host work
+    let eid = sel[expert] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
     // SAFETY: table holds valid device pointers; BLOB is the Q5_K gate/up size
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
@@ -1466,7 +1499,14 @@ pub fn moe_gateup_silu_q5k(table: &[u64], layer: u32, x: &[f32], act: &mut [f32]
 /// `act` holds all experts' activations ([8 * 512]); expert `e` reads
 /// `act[e * 512 ..]` and writes `contribs[e * 2048 + row]`.
 #[kernel]
-pub fn moe_down_q5k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]) {
+pub fn moe_down_q5k(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    act: &[f32],
+    contribs: &mut [f32],
+) {
     const SB: usize = 2;
     const ROWS: usize = 2048;
     const RPB: usize = 8;
@@ -1482,7 +1522,11 @@ pub fn moe_down_q5k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    let tbase = (layer as usize * 8 + expert) * 3;
+    // `sel` is this layer's selection (the host resolved it before the launch)
+    // and the slot table is indexed by *expert id*, not selection position:
+    // the kernel resolves the pointer itself, so a cache hit needs no host work
+    let eid = sel[expert] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
     // SAFETY: table holds a valid device pointer; BLOB is the Q5_K down size
     let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
     // SAFETY: the launcher guarantees act.len() >= 8 * 512
@@ -1497,7 +1541,14 @@ pub fn moe_down_q5k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]
 /// Fused down-proj for all experts of one MoE layer (Q6_K variant, layers
 /// 32-39). Geometry as in `moe_down_q5k`; super-blocks are 210 bytes.
 #[kernel]
-pub fn moe_down_q6k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]) {
+pub fn moe_down_q6k(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    act: &[f32],
+    contribs: &mut [f32],
+) {
     const SB: usize = 2;
     const ROWS: usize = 2048;
     const RPB: usize = 8;
@@ -1513,7 +1564,11 @@ pub fn moe_down_q6k(table: &[u64], layer: u32, act: &[f32], contribs: &mut [f32]
     let expert = blk / BPE;
     let row = (blk % BPE) * RPB + tid / 32;
 
-    let tbase = (layer as usize * 8 + expert) * 3;
+    // `sel` is this layer's selection (the host resolved it before the launch)
+    // and the slot table is indexed by *expert id*, not selection position:
+    // the kernel resolves the pointer itself, so a cache hit needs no host work
+    let eid = sel[expert] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
     // SAFETY: table holds a valid device pointer; BLOB is the Q6_K down size
     let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
     // SAFETY: the launcher guarantees act.len() >= 8 * 512

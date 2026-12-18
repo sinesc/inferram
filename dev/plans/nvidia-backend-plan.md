@@ -412,7 +412,11 @@ overflow), and
 Between them sits P7, QSA device selection (see its section below). Planned next is
 `expert-slot-graphs-plan.md` (P10: per-layer expert slabs plus a device-resolved
 pointer table, so residency stops being decided inside a layer, which is the
-prerequisite for graph capture and for removing the 41 per-layer host syncs).
+prerequisite for graph capture and for removing the 41 per-layer host syncs; P10a
+added phase attribution and corrected the idle premise, P10b verified the atomic
+wait / stream memops / graph capture spikes, **P10c implemented the slabs and the
+slot table**: GPU0 +1.2% warm / +1.0% cold, cache bookkeeping simplified, the pool
+and OOM retry deleted).
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,

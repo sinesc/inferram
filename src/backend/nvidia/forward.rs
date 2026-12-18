@@ -174,10 +174,6 @@ struct Scratch {
     /// [n_expert_used * n_ff_exp] fused gateup output / down input
     act: DeviceBuffer<f32>,
     contribs: DeviceBuffer<f32>,
-    /// per-(layer, expert-slot) gate/up/down base pointers for the fused kernels
-    expert_table: DeviceBuffer<u64>,
-    /// pinned H2D staging for the per-layer expert-table slice
-    table_pinned: PinnedHostBuffer<u64>,
     g_sh: DeviceBuffer<f32>,
     u_sh: DeviceBuffer<f32>,
     sh: DeviceBuffer<f32>,
@@ -276,10 +272,6 @@ impl<'a> Forward<'a> {
             weights_m: alloc_f(gpu, a.n_expert_used)?,
             act: alloc_f(gpu, a.n_expert_used * a.n_ff_exp)?,
             contribs: alloc_f(gpu, a.n_expert_used * a.n_embd)?,
-            expert_table: DeviceBuffer::<u64>::zeroed(&gpu.stream, a.n_layer * a.n_expert_used * 3)
-                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
-            table_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, a.n_layer * a.n_expert_used * 3)
-                .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
             g_sh: alloc_f(gpu, a.n_ff_shexp)?,
             u_sh: alloc_f(gpu, a.n_ff_shexp)?,
             sh: alloc_f(gpu, a.n_embd)?,
@@ -1019,51 +1011,59 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
     assert!(a.n_expert_used <= sel_ids.len());
     sel_ids[..a.n_expert_used].copy_from_slice(&s.sel_pinned.as_slice()[..a.n_expert_used]);
 
-    // Resolve the selected experts (LRU; each miss uploads and stream-waits
-    // internally), then publish their base pointers into the per-layer slice
-    // of the expert table so the fused kernels indirection through it. The
-    // small H2D is stream-ordered ahead of the kernel launches below. The
-    // fused kernels hardcode 8 experts (qwen4exp n_expert_used).
+    // Make the selected experts resident. With the slab in place this is the only
+    // host work per layer: a hit costs nothing (the slot-table entry is already
+    // published and its address is constant), a miss uploads into a reserved slab
+    // slot and publishes the entry on the copy stream, and the compute stream is
+    // ordered after that event. The kernels then resolve expert id -> pointer
+    // themselves through the persistent table, so nothing is written per token.
     let (gd, _, dd) = w.expert_dtypes(il as u32)?;
     let nused = a.n_expert_used;
-    let stride = nused * 3;
-    let off = il * stride;
     // Feed the residency profile with what this token actually routes to here.
     // This is a hint only - an expert that is not resident is fetched and used
     // identically - so it cannot change results, only miss rates.
     w.profile_record(il, &sel_ids[..nused]);
-    let mut tvals = [0u64; 24];
-    let blobs = w.expert_blobs(il as u32, &sel_ids[..nused])?;
-    for (ei, blob) in blobs.iter().enumerate() {
-        tvals[ei * 3] = blob.gate.cu_deviceptr();
-        tvals[ei * 3 + 1] = blob.up.cu_deviceptr();
-        tvals[ei * 3 + 2] = blob.down.cu_deviceptr();
-    }
-    s.table_pinned.as_mut_slice()[off..off + stride].copy_from_slice(&tvals[..stride]);
-    unsafe {
-        cuda_core::memory::memcpy_htod_async(
-            s.expert_table.cu_deviceptr() + (off * 8) as u64,
-            s.table_pinned.as_slice()[off..].as_ptr(),
-            stride * 8,
-            gpu.stream.cu_stream(),
-        )
-    }
-    .map_err(|e| ModelError(format!("table h2d: {e:?}")))?;
+    w.expert_resident(il as u32, &sel_ids[..nused])?;
 
     // dtype ids in this artifact family: 12 = Q4_K, 13 = Q5_K, 14 = Q6_K,
     // 23 = IQ4_XS. gate/up share a dtype per layer (Unsloth Dynamic); the
     // fused gateup writes act[expert * n_ff_exp + row] and down writes the
     // contribs slot directly (weighted_add applies the top-k weights in
-    // selection order, matching the CPU's sequential accumulation).
+    // selection order, matching the CPU's sequential accumulation). The fused
+    // kernels hardcode 8 experts (qwen4exp n_expert_used).
+    let table = w.slot_table();
+    let n_expert = a.n_expert as u32;
     match gd {
-        23 => k.moe_gateup_silu_iq4xs(gpu, &s.expert_table, il as u32, &s.mixed, &mut s.act)?,
-        12 => k.moe_gateup_silu_q4k(gpu, &s.expert_table, il as u32, &s.mixed, &mut s.act)?,
-        13 => k.moe_gateup_silu_q5k(gpu, &s.expert_table, il as u32, &s.mixed, &mut s.act)?,
+        23 => k.moe_gateup_silu_iq4xs(
+            gpu, table, &s.sel, il as u32, n_expert, &s.mixed, &mut s.act,
+        )?,
+        12 => k.moe_gateup_silu_q4k(
+            gpu, table, &s.sel, il as u32, n_expert, &s.mixed, &mut s.act,
+        )?,
+        13 => k.moe_gateup_silu_q5k(
+            gpu, table, &s.sel, il as u32, n_expert, &s.mixed, &mut s.act,
+        )?,
         d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
     }
     match dd {
-        13 => k.moe_down_q5k(gpu, &s.expert_table, il as u32, &s.act, &mut s.contribs)?,
-        14 => k.moe_down_q6k(gpu, &s.expert_table, il as u32, &s.act, &mut s.contribs)?,
+        13 => k.moe_down_q5k(
+            gpu,
+            table,
+            &s.sel,
+            il as u32,
+            n_expert,
+            &s.act,
+            &mut s.contribs,
+        )?,
+        14 => k.moe_down_q6k(
+            gpu,
+            table,
+            &s.sel,
+            il as u32,
+            n_expert,
+            &s.act,
+            &mut s.contribs,
+        )?,
         d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
     }
     k.weighted_add(

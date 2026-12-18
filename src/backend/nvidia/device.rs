@@ -12,31 +12,24 @@ use cuda_core::{CudaContext, IntoResult, Stream};
 use crate::backend::cpu::model::ModelError;
 use crate::backend::R;
 
-/// Headroom for recycled upload buffers: mirrors `POOL_MAX_BYTES` in
-/// `weights.rs` (a compile-time test there keeps the two in step).
-pub const POOL_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
-/// Headroom for background prefill uploads: a blob that is in flight is not in
-/// the cache's accounting yet, so the bounded queue (`PENDING_MAX_BLOBS` in
-/// `weights.rs`, ~1.8 MiB each) has to be paid for up front.
-pub const PENDING_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 /// Headroom for the per-forward scratch (~45 separate small allocations, so
-/// driver rounding costs more than the ~2 MiB of bytes) plus one blob that has
-/// to be allocated before `insert` can evict.
+/// driver rounding costs more than the ~2 MiB of bytes) and for driver-side
+/// allocation rounding. The P9/earlier pool and in-flight-prefetch reserves are
+/// gone: expert blobs no longer allocate per upload at all, they land in slots
+/// cut out of the slab that the cache budget *is*.
 pub const SCRATCH_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 
 /// VRAM that stays out of the expert cache even though the driver reports it
 /// free. Measured on an RTX 5070 Ti: the driver hands out 15842 MiB of the
 /// 16303 nvidia-smi shows (about 460 MiB reserved before any context exists), a
 /// context costs ~230 MiB, and a full-size expert cache can only be reached if
-/// the pool, the in-flight prefetches and the per-forward scratch are excluded
-/// as well. Sizing the cache off `total - reserve` instead (the old rule) claimed
-/// all of that as available, so the cache grew past the card and the first upload
-/// that could not be served failed with CUDA_ERROR_OUT_OF_MEMORY - which killed
-/// the running request and every request after it.
-pub const CACHE_OVERHEAD_BYTES: usize =
-    POOL_HEADROOM_BYTES + PENDING_HEADROOM_BYTES + SCRATCH_HEADROOM_BYTES;
-/// The parts must stay named separately so a change to one is visible in the total.
-const _: () = assert!(CACHE_OVERHEAD_BYTES >= 128 * 1024 * 1024);
+/// the per-forward scratch is excluded as well. Sizing the cache off
+/// `total - reserve` instead (the old rule) claimed all of that as available, so
+/// the cache grew past the card and the first upload that could not be served
+/// failed with CUDA_ERROR_OUT_OF_MEMORY - which killed the running request and
+/// every request after it.
+pub const CACHE_OVERHEAD_BYTES: usize = SCRATCH_HEADROOM_BYTES;
+const _: () = assert!(CACHE_OVERHEAD_BYTES >= SCRATCH_HEADROOM_BYTES);
 
 /// The expert-cache capacity rule, split out so it is testable without a
 /// device: whatever the driver reports free, minus what we hold back.

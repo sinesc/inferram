@@ -343,6 +343,53 @@ staging work removed), and the code becomes simpler (`make_room`,
 `recycle`, `BlobPool`, the OOM retry and `PENDING_HEADROOM_BYTES` all go away).
 *Gate:* lockstep token-exact, `parity.sh` on both cards, then A/B.
 
+**P10c result (implemented).** What changed and what it measured:
+
+- `weights.rs`: `BlobPool`, `make_room`, `release`, `release_buf`, `recycle`,
+  `load_expert`/`ALLOC_RETRIES`, `PENDING_MAX_BLOBS`, `ExpertBlob` are all gone.
+  A `LayerSlab` per MoE layer holds `slots + 1` slots of exact per-layer stride
+  (slot 0 reserved), `Layer { slab, lru: LruCache<u32, u32>, free, inflight }` does
+  the bookkeeping, and `slot_table: DeviceBuffer<u64>` (41 x 256 x 3, allocated
+  once at load) is the device-resolved array the kernels read.
+- `uploader.rs`: a `Job` carries `dst: [u64; 3]` slab addresses plus the entry
+  address; the worker copies straight into the slab slot and then publishes the
+  entry with six `cuStreamWriteValue32_v2` ops (a 24-byte stream write does not
+  exist; the default flag carries the ordering fence). `Outcome` is just the
+  completion event; there is no owned buffer any more.
+- `forward.rs`: `expert_resident(layer, &sel_ids)` replaces `expert_blobs`; the
+  per-layer table H2D and `table_pinned` staging are gone, and the five fused
+  kernels take `sel` + `n_expert` and resolve the expert id themselves.
+- eviction: `post_expert` reserves a slot (free list, else `evict_coldest`), fences
+  the compute stream, clears the old expert's table entry and only then lets the
+  copy stream reuse the bytes. `LruCache` evictions now return `(key, value)` so
+  the key can be invalidated. `set_slot_capacity` shrinks the logical count.
+- `device.rs`: `POOL_HEADROOM_BYTES` / `PENDING_HEADROOM_BYTES` are gone;
+  `CACHE_OVERHEAD_BYTES` is just the scratch headroom.
+
+Measured, same-session alternating A/B against `12dace0`:
+
+| case | before | after | gain |
+|---|---|---|---|
+| GPU0 warm 250-token | 42.54 / 42.95 / 42.38 | 43.06 / 43.20 / 42.69 | **+1.2%** |
+| GPU0 cold 64-token | 41.42 / 41.36 / 41.24 | 42.01 / 41.80 / 41.27 | **+1.0%** |
+| GPU1 warm 250-token | 25.72 / 25.73 / 25.70 | 25.74 / 25.73 / 25.71 | neutral |
+
+The +5-8% this step was estimated at was optimistic: the 41 per-layer table H2Ds
+were only 192 bytes each and the publish path never dominated. What did move is the
+decode host split (GPU0, per token): upload wait 2.56 -> 2.43 ms and launch+issue
+2.59 -> 2.43 ms, i.e. ~0.3 ms of 23 ms. The real payoffs are structural: the cache
+is now 149 slots/layer on GPU0, a hit writes nothing at all, the code lost ~120
+lines of OOM/retry/pool machinery, and the kernels' arguments no longer change per
+token - which is what P10e needs.
+
+Two side notes from the run. `free now` right after the allocation reads ~584 MiB
+because the slab now takes essentially all the headroom in one go, which is
+expected. And evictions are no longer zero on the benchmark (122 over 250 tokens):
+a uniform 149 slots per layer is less adaptable than a global byte budget, since a
+layer whose distinct set exceeds 149 evicts while others sit under-filled. A
+usage-proportional slot split (from the profile) is the obvious follow-up if this
+ever matters - the miss cost is currently ~0.5%.
+
 **P10d - Device-side wait + async miss servicing.** Sections 3. The per-layer
 `sel_event.synchronize()` leaves the decode path entirely; `profile_record` moves
 to device counters folded into the profile **every token (N = 1)**. Measured cost on

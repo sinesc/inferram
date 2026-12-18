@@ -92,7 +92,7 @@ impl Backend for NvidiaBackend {
         // derived the cap from `total - reserve` and overcommitted the card, and
         // the first upload that could not be served ended the request (and every
         // one after it) with CUDA_ERROR_OUT_OF_MEMORY.
-        self.weights.resize_cache(0, false);
+        self.weights.resize_cache(0)?;
         // Warm the expert cache from the routing profile right here, on the upload
         // threads: without it the first tokens of a run each pay for ~85 cold demand
         // misses and the GPU sits idle while the decode thread copies bytes (the P9
@@ -145,7 +145,7 @@ impl Backend for NvidiaBackend {
     }
     fn stats_lines(&self) -> Option<Vec<String>> {
         let c = self.weights.cache_stats();
-        let p = self.weights.pool_stats();
+        let (resident_n, inflight_n) = self.weights.cache_entries();
         let (up_ms, up_n, up_b, wait_ms, pre_ms, toks) = self.weights.host_timing();
         let toks = toks.max(1);
         let mib = 1024 * 1024;
@@ -200,11 +200,10 @@ impl Backend for NvidiaBackend {
                 self.weights.cache_cap() / mib
             ),
             format!(
-                "upload pool: reuses {} allocs {} refused {} held {} MiB | prefill upload failures {}",
-                p.reuses,
-                p.allocs,
-                p.drops,
-                p.held_bytes / mib,
+                "expert slabs: {} slots/layer ({} entries resident, {} uploading) | prefill upload failures {}",
+                self.weights.cache_slots(),
+                resident_n,
+                inflight_n,
                 self.weights.prefetch_failures()
             ),
             {
