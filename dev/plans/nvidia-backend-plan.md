@@ -446,7 +446,11 @@ synchronous alloc + memset + `cuStreamSynchronize`) per token, and the deferred
 driver context lock while the device sat in `moe_wait` for a demand upload the
 blocked decode thread still had to post. The scratch now lives in `NvSession`.
 GPU0 +5.6% warm / +4% cold, GPU1 +2%; 240 hang-soak runs clean. See
-`upload-thread-plan.md` P13b.
+`upload-thread-plan.md` P13b. **Decode boundary** (`decode-boundary-plan.md`):
+the sampler's greedy path was the ~450 us host bubble between tokens; a single
+unrolled argmax scan plus a rewritten sampled path cut the boundary gap to
+125 us mean (103 us p50), GPU0 greedy +4.0%, GPU1 ~+1%, and sampled decode
+(`temp > 0, top-k 40, top-p 0.95`) ~1.5-1.8x faster.
 P5d (CUDA graphs)
 was ruled out by profiling and never implemented; the expert *prefetch* idea in
 the list above was also measured and rejected - the steady state is GPU-busy,

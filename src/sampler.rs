@@ -41,8 +41,31 @@ impl SplitMix64 {
     }
 }
 
+thread_local! {
+    /// Candidate scratch reused across tokens: `(scaled logit, id)`. Keeping it
+    /// here avoids the ~2 MB candidate vector the sampler used to allocate per
+    /// token (and the 4 MB sorted-pair vector before it).
+    static SCRATCH: std::cell::RefCell<Vec<(f32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Ceiling of the ordered prefix: top-p walks a pre-sorted prefix of this many
+/// candidates before falling back to sorting the remaining tail.
+const TOP_M: usize = 1024;
+
+/// Total order used for every selection and sort: scaled logit descending, then
+/// id ascending. Ties therefore go to the lower id, exactly like the old stable
+/// sort over ascending-id candidates. Scores are finite for realistic inputs, so
+/// `partial_cmp` is a total order.
+fn by_score(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
+    b.0.partial_cmp(&a.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.1.cmp(&b.1))
+}
+
 /// Sample one token id from `logits` (length == vocab).
-/// Returns None only if every entry is -inf (caller treats it as a hard stop).
+/// Returns None only if every entry is -inf / NaN (caller treats it as a hard
+/// stop). `temp <= 0` is greedy and never draws from `rng`.
 pub fn sample(
     logits: &[f32],
     temp: f32,
@@ -50,119 +73,168 @@ pub fn sample(
     top_p: f32,
     rng: &mut SplitMix64,
 ) -> Option<u32> {
-    let n = logits.len();
-    if n == 0 {
+    if logits.is_empty() {
         return None;
     }
-
-    // 1. candidates: everything the model left a finite logit for. Ids are not
-    //    filtered here - stop tokens must stay samplable (see the module docs),
-    //    and llama.cpp-style engines ban nothing by default.
-    let mut cand: Vec<usize> = Vec::with_capacity(n);
-    for (i, &l) in logits.iter().enumerate() {
-        if l == f32::NEG_INFINITY {
-            continue;
-        }
-        cand.push(i);
-    }
-    if cand.is_empty() {
-        return None;
+    if temp <= 0.0 {
+        return argmax(logits);
     }
 
-    // 2. temperature
-    let t = if temp > 0.0 { temp } else { f32::MAX }; // <= 0 -> greedy shortcut below
-    let greedy = temp <= 0.0;
+    SCRATCH.with(|cell| {
+        let mut pairs = cell.borrow_mut();
+        pairs.clear();
+        pairs.reserve(logits.len());
 
-    // 3. top-k
-    if !greedy && top_k > 0 && top_k < cand.len() {
-        // keep exactly the k highest scores. The sort is stable and cand is in
-        // ascending id order, so ties go to the lower id (the same rule the
-        // greedy branch uses); a threshold-based cut would keep the whole tied
-        // block and make top-k a no-op on flat distributions.
-        cand.sort_by(|&a, &b| {
-            let ka = logits[a] / t;
-            let kb = logits[b] / t;
-            kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        cand.truncate(top_k);
-    }
-
-    if greedy {
-        // argmax over candidates, ties by lower id
-        let mut best = cand[0];
-        for &i in &cand {
-            if logits[i] > logits[best] {
-                best = i;
+        // 1. candidates: everything the model left a finite logit for (-inf is
+        //    the prohibition mask; NaN is dropped too). Ids are not filtered
+        //    here - stop tokens must stay samplable (see the module docs).
+        let mut max = f32::NEG_INFINITY;
+        for (i, &l) in logits.iter().enumerate() {
+            if !l.is_finite() {
+                continue;
             }
+            // division, not reciprocal-multiply, to keep the scaling bit-identical
+            let s = l / temp;
+            if s > max {
+                max = s;
+            }
+            pairs.push((s, i as u32));
         }
-        return Some(best as u32);
-    }
-
-    // 4. softmax over candidates, then top-p truncation
-    let mut pairs: Vec<(usize, f32)> = cand.iter().map(|&i| (i, logits[i] / t)).collect();
-    pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut max = f32::NEG_INFINITY;
-    for &(_, s) in &pairs {
-        if s > max {
-            max = s;
+        if pairs.is_empty() {
+            return None;
         }
-    }
-    for p in &mut pairs {
-        p.1 = (p.1 - max).exp();
-    }
 
-    // top-p cuts on cumulative PROBABILITY, so it needs the whole mass first:
-    // these exponentials are unnormalised (the top one is exactly 1.0), and
-    // comparing them against a fraction of 1 truncated every request to a
-    // single candidate - i.e. sampling silently degraded to greedy and
-    // temperature / top-k / top-p never did anything.
-    let total: f64 = pairs.iter().map(|(_, p)| *p as f64).sum();
-    let target = if top_p > 0.0 && top_p < 1.0 {
-        top_p as f64 * total
-    } else {
-        total
-    };
-    let mut keep = pairs.len();
-    let mut cum = 0.0f64;
-    for (i, (_, p)) in pairs.iter().enumerate() {
-        cum += *p as f64;
-        if cum >= target {
-            keep = i + 1;
-            break;
-        }
-    }
-    pairs.truncate(keep.max(1));
-    let kept: f64 = pairs.iter().map(|(_, p)| *p as f64).sum();
+        // 2. normaliser: the whole mass is needed before any truncation, summed
+        //    in id order. exp() is never stored - recomputing it for the kept
+        //    candidates is cheaper than writing 1 MB of exponentials per token.
+        let total: f64 = pairs.iter().map(|&(s, _)| (s - max).exp() as f64).sum();
 
-    // 5. sample from the kept prefix
-    let mut r = rng.next_f64() * kept;
-    for &(id, p) in &pairs {
-        r -= p as f64;
-        if r <= 0.0 {
-            return Some(id as u32);
-        }
-    }
-    // floating point: fall through to the last kept candidate
-    Some(pairs[pairs.len() - 1].0 as u32)
-}
-
-/// Highest logit, ties to the lower id (the same rule the greedy branch of
-/// `sample` uses). NaN logits lose to any number, so they cannot panic.
-pub fn argmax(logits: &[f32]) -> Option<u32> {
-    let mut best: Option<(u32, f32)> = None;
-    for (i, &l) in logits.iter().enumerate() {
-        match best {
-            None => best = Some((i as u32, l)),
-            Some((_, b)) => {
-                // strict Greater: ties keep the lower id, NaN never wins
-                if matches!(l.partial_cmp(&b), Some(std::cmp::Ordering::Greater)) {
-                    best = Some((i as u32, l));
+        // 3. no truncation: no ordering required, walk the candidates in id order
+        let cut_k = top_k > 0 && top_k < pairs.len();
+        let cut_p = top_p > 0.0 && top_p < 1.0;
+        if !cut_k && !cut_p {
+            let mut r = rng.next_f64() * total;
+            for &(s, id) in pairs.iter() {
+                r -= (s - max).exp() as f64;
+                if r <= 0.0 {
+                    return Some(id);
                 }
             }
+            // floating point: fall through to the last candidate
+            return pairs.last().map(|&(_, id)| id);
+        }
+
+        // 4. ordered path (top-k and/or top-p active)
+        let cap = if cut_k { top_k } else { pairs.len() };
+        if cap < pairs.len() {
+            pairs.select_nth_unstable_by(cap, by_score);
+            pairs.truncate(cap);
+        }
+        let m = cap.min(TOP_M);
+        if m < cap {
+            pairs[..cap].select_nth_unstable_by(m, by_score);
+            pairs[..m].sort_unstable_by(by_score);
+        } else {
+            pairs.sort_unstable_by(by_score);
+        }
+
+        // top-p cut on cumulative PROBABILITY from the sorted prefix; only if
+        // the nucleus exceeds TOP_M candidates is the unsorted tail ordered
+        let keep = if cut_p {
+            let target = top_p as f64 * total;
+            let mut cum = 0.0f64;
+            let mut keep = cap;
+            let mut reached = false;
+            for i in 0..m {
+                cum += (pairs[i].0 - max).exp() as f64;
+                if cum >= target {
+                    keep = i + 1;
+                    reached = true;
+                    break;
+                }
+            }
+            if !reached && cap > m {
+                pairs[m..cap].sort_unstable_by(by_score);
+                for i in m..cap {
+                    cum += (pairs[i].0 - max).exp() as f64;
+                    if cum >= target {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+            }
+            keep.max(1)
+        } else {
+            cap
+        };
+
+        // 5. sample from the kept set
+        let kept: f64 = pairs[..keep]
+            .iter()
+            .map(|&(s, _)| (s - max).exp() as f64)
+            .sum();
+        let mut r = rng.next_f64() * kept;
+        for &(s, id) in &pairs[..keep] {
+            r -= (s - max).exp() as f64;
+            if r <= 0.0 {
+                return Some(id);
+            }
+        }
+        // floating point: fall through to the last kept candidate
+        Some(pairs[keep - 1].1)
+    })
+}
+
+/// Highest logit, ties to the lower id. NaN and -inf entries are not candidates
+/// (so a leading NaN no longer wins), and a slice with no finite entry returns
+/// None. Four independent lanes break the compare dependency chain that made
+/// the scalar loop take 127-200 us over the 248 320-entry vocabulary.
+pub fn argmax(logits: &[f32]) -> Option<u32> {
+    // Four independent (value, index) lanes, unrolled by hand so the compares
+    // do not chain: ~50 us over the 248 320-entry vocabulary vs ~140 us for a
+    // serial loop and ~200 us for the original match-based version.
+    let mut v = [f32::NEG_INFINITY; 4];
+    let mut id = [u32::MAX; 4];
+    let mut base = 0usize;
+    let (chunks, tail) = logits.as_chunks::<4>();
+    for c in chunks {
+        let [l0, l1, l2, l3] = *c;
+        if l0 > v[0] {
+            v[0] = l0;
+            id[0] = base as u32;
+        }
+        if l1 > v[1] {
+            v[1] = l1;
+            id[1] = (base + 1) as u32;
+        }
+        if l2 > v[2] {
+            v[2] = l2;
+            id[2] = (base + 2) as u32;
+        }
+        if l3 > v[3] {
+            v[3] = l3;
+            id[3] = (base + 3) as u32;
+        }
+        base += 4;
+    }
+    for (k, &l) in tail.iter().enumerate() {
+        if l > v[0] {
+            v[0] = l;
+            id[0] = (base + k) as u32;
         }
     }
-    best.map(|(i, _)| i)
+    let mut best_v = f32::NEG_INFINITY;
+    let mut best_i = u32::MAX;
+    for j in 0..4 {
+        if id[j] == u32::MAX {
+            continue;
+        }
+        if v[j] > best_v || (v[j] == best_v && id[j] < best_i) {
+            best_v = v[j];
+            best_i = id[j];
+        }
+    }
+    (best_i != u32::MAX).then_some(best_i)
 }
 
 /// One generation step: sample, then apply the stop rule.
@@ -184,12 +256,13 @@ pub fn sample_step(
     stop_ids: &[u32],
 ) -> Option<u32> {
     if temp <= 0.0 {
-        // greedy: the argmax decides, so a stop token is seen before sampling
-        if let Some(a) = argmax(logits) {
-            if stop_ids.contains(&a) {
-                return None;
-            }
-        }
+        // greedy: one scan decides the token; a stop token ends the turn
+        let id = argmax(logits)?;
+        return if stop_ids.contains(&id) {
+            None
+        } else {
+            Some(id)
+        };
     }
     let next = sample(logits, temp, top_k, top_p, rng)?;
     if stop_ids.contains(&next) {
@@ -214,6 +287,53 @@ mod tests {
         let mut with_nan = vec![1.0f32; 4];
         with_nan[2] = f32::NAN;
         assert_eq!(argmax(&with_nan), Some(0));
+    }
+
+    #[test]
+    fn argmax_skips_non_finite_and_handles_tail() {
+        // leading NaN no longer wins
+        assert_eq!(argmax(&[f32::NAN, 1.0, 2.0, 2.0]), Some(2));
+        // all NaN / all -inf / empty -> None
+        assert_eq!(argmax(&[f32::NAN; 5]), None);
+        assert_eq!(argmax(&[f32::NEG_INFINITY; 5]), None);
+        assert_eq!(argmax(&[]), None);
+        // ties spanning lanes keep the lower id
+        let mut tied = vec![1.0f32; 16];
+        tied[0] = 5.0;
+        tied[4] = 5.0;
+        tied[8] = 5.0;
+        assert_eq!(argmax(&tied), Some(0));
+        // non-multiple-of-4 length still finds the tail maximum
+        let mut tail = vec![0.0f32; 11];
+        tail[10] = 3.5;
+        assert_eq!(argmax(&tail), Some(10));
+        // -inf and NaN mixed with a finite maximum
+        assert_eq!(
+            argmax(&[f32::NEG_INFINITY, f32::NAN, -3.0, f32::NEG_INFINITY]),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn sample_greedy_equals_argmax() {
+        let mut logits = vec![0.3f32; 101];
+        logits[57] = 4.0;
+        logits[3] = f32::NAN;
+        let mut rng = SplitMix64::new(11);
+        for temp in [0.0f32, -0.5] {
+            assert_eq!(sample(&logits, temp, 0, 1.0, &mut rng), argmax(&logits));
+            assert_eq!(sample(&logits, temp, 5, 0.5, &mut rng), argmax(&logits));
+        }
+        // empty and all-prohibited
+        assert_eq!(sample(&[], 1.0, 0, 1.0, &mut rng), None);
+        assert_eq!(
+            sample(&[f32::NEG_INFINITY; 100], 1.0, 0, 1.0, &mut rng),
+            None
+        );
+        assert_eq!(
+            sample(&[f32::NEG_INFINITY; 100], 0.0, 0, 1.0, &mut rng),
+            None
+        );
     }
 
     #[test]
@@ -396,5 +516,161 @@ mod nucleus_tests {
             }
         }
         assert_eq!(top, 300, "top_k 2 must confine the pick to the best two");
+    }
+}
+
+#[cfg(test)]
+mod ordered_path_tests {
+    use super::*;
+
+    /// The pre-rewrite sampler: full-vocab sort, sorted-order softmax and
+    /// sorted-order draw. The new ordered path must reproduce its picks for the
+    /// same seed whenever ordering is exercised (top-k / top-p active).
+    fn reference_sample(
+        logits: &[f32],
+        temp: f32,
+        top_k: usize,
+        top_p: f32,
+        rng: &mut SplitMix64,
+    ) -> Option<u32> {
+        let n = logits.len();
+        if n == 0 || temp <= 0.0 {
+            return argmax(logits);
+        }
+        let mut cand: Vec<usize> = Vec::with_capacity(n);
+        for (i, &l) in logits.iter().enumerate() {
+            if !l.is_finite() {
+                continue;
+            }
+            cand.push(i);
+        }
+        if cand.is_empty() {
+            return None;
+        }
+        let t = temp;
+        if top_k > 0 && top_k < cand.len() {
+            cand.sort_by(|&a, &b| {
+                let ka = logits[a] / t;
+                let kb = logits[b] / t;
+                kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            cand.truncate(top_k);
+        }
+        let mut pairs: Vec<(usize, f32)> = cand.iter().map(|&i| (i, logits[i] / t)).collect();
+        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut max = f32::NEG_INFINITY;
+        for &(_, s) in &pairs {
+            if s > max {
+                max = s;
+            }
+        }
+        for p in &mut pairs {
+            p.1 = (p.1 - max).exp();
+        }
+        let total: f64 = pairs.iter().map(|(_, p)| *p as f64).sum();
+        let target = if top_p > 0.0 && top_p < 1.0 {
+            top_p as f64 * total
+        } else {
+            total
+        };
+        let mut keep = pairs.len();
+        let mut cum = 0.0f64;
+        for (i, (_, p)) in pairs.iter().enumerate() {
+            cum += *p as f64;
+            if cum >= target {
+                keep = i + 1;
+                break;
+            }
+        }
+        pairs.truncate(keep.max(1));
+        let kept: f64 = pairs.iter().map(|(_, p)| *p as f64).sum();
+        let mut r = rng.next_f64() * kept;
+        for &(id, p) in &pairs {
+            r -= p as f64;
+            if r <= 0.0 {
+                return Some(id as u32);
+            }
+        }
+        Some(pairs[pairs.len() - 1].0 as u32)
+    }
+
+    #[test]
+    fn top_p_cut_inside_prefix_matches_reference() {
+        // sharp-enough distribution that the nucleus finishes well inside the
+        // TOP_M ordered prefix
+        let logits: Vec<f32> = (0..2000).map(|i| -0.01 * i as f32).collect();
+        for seed in 0..50u64 {
+            let mut a = SplitMix64::new(seed);
+            let mut b = SplitMix64::new(seed);
+            let got = sample(&logits, 1.0, 0, 0.9, &mut a);
+            let want = reference_sample(&logits, 1.0, 0, 0.9, &mut b);
+            assert_eq!(got, want, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn top_p_tail_fallback_matches_reference() {
+        // uniform over 5000: 99% of the mass needs 4950 candidates, far beyond
+        // TOP_M, so the tail-sort fallback is the only way to get the set right
+        let logits = vec![1.0f32; 5000];
+        for seed in 0..50u64 {
+            let mut a = SplitMix64::new(seed);
+            let mut b = SplitMix64::new(seed);
+            let got = sample(&logits, 1.0, 0, 0.99, &mut a);
+            let want = reference_sample(&logits, 1.0, 0, 0.99, &mut b);
+            assert_eq!(got, want, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn top_k_above_top_m_keeps_the_right_set() {
+        // strictly descending scores: the top 2000 by score is ids 0..2000
+        let logits: Vec<f32> = (0..5000).map(|i| (5000 - i) as f32 * 0.001).collect();
+        for seed in 0..200u64 {
+            let id = sample(&logits, 1.0, 2000, 1.0, &mut SplitMix64::new(seed)).unwrap();
+            assert!(id < 2000, "seed {seed} picked {id} outside the top 2000");
+        }
+        // top_k with a top-p cut on top must still stay inside the kept set
+        for seed in 0..100u64 {
+            let id = sample(&logits, 1.0, 2000, 0.5, &mut SplitMix64::new(seed)).unwrap();
+            assert!(id < 2000, "seed {seed} picked {id} outside the top 2000");
+        }
+    }
+
+    #[test]
+    fn ties_at_truncation_boundary_go_to_lower_id() {
+        // flat logits: top_k = 10 must keep ids 0..10, never an arbitrary tie
+        let logits = vec![1.0f32; 100];
+        for seed in 0..200u64 {
+            let id = sample(&logits, 1.0, 10, 1.0, &mut SplitMix64::new(seed)).unwrap();
+            assert!(id < 10, "seed {seed} picked tied id {id} beyond top_k");
+        }
+        // top-p on a flat distribution keeps a prefix by id order too
+        for seed in 0..200u64 {
+            let id = sample(&logits, 1.0, 0, 0.5, &mut SplitMix64::new(seed)).unwrap();
+            assert!(
+                id <= 50,
+                "seed {seed} picked tied id {id} beyond the nucleus"
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_stop_token_is_a_candidate() {
+        // a stop token must remain reachable and end the turn when sampled
+        let stop = [7u32];
+        let mut logits = vec![-40.0f32; 100];
+        logits[7] = 5.0;
+        logits[9] = 3.0;
+        let mut ended = 0;
+        for seed in 0..100u64 {
+            let mut rng = SplitMix64::new(seed);
+            match sample_step(&logits, 1.0, 0, 1.0, &mut rng, &stop) {
+                None => ended += 1,
+                Some(id) => assert_eq!(id, 9, "seed {seed}"),
+            }
+        }
+        // p(stop) = e^0 / (e^0 + e^-2 + ...) ~ 0.88
+        assert!(ended >= 60, "stop token only sampled {ended}/100 times");
     }
 }
