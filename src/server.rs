@@ -1324,6 +1324,9 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
                     eprintln!("stats: {line}");
                 }
             }
+            if let Err(e) = model.persist() {
+                eprintln!("nvidia: could not save expert profile: {e}");
+            }
         }
     });
 

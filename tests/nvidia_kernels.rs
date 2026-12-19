@@ -2418,7 +2418,7 @@ fn state_indexer_kernels_match_scalar() {
     let hash = |i: u32, seed: u32| -> u32 {
         (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
     };
-    let keys_v: Vec<f32> = (0..POSITIONS * DIM)
+    let keys_v: Vec<f32> = (0..RATIO * DIM)
         .map(|i| ((hash(i as u32, 91) % 2000) as f32 / 1000.0) - 1.0)
         .collect();
     let knorm_v: Vec<f32> = (0..DIM)
@@ -2448,11 +2448,19 @@ fn state_indexer_kernels_match_scalar() {
     for pos in 0..POSITIONS {
         let state = state_dev(&gpu, 0, pos as u32, 0);
         kernels
-            .indexer_key_store_state(&gpu, &mut keys, &idx_k, &state, DIM as u32)
+            .indexer_key_store_state(
+                &gpu,
+                &mut keys,
+                &idx_k,
+                &state,
+                RATIO as u32,
+                DIM as u32,
+            )
             .expect("key store");
         let got_keys = keys.to_host_vec(&gpu.stream).expect("d2h keys");
         let mut want_keys = prev_keys.clone();
-        want_keys[pos * DIM..(pos + 1) * DIM].fill(0.25);
+        let slot = pos % RATIO;
+        want_keys[slot * DIM..(slot + 1) * DIM].fill(0.25);
         assert_eq!(got_keys, want_keys, "key store at pos {pos}");
         prev_keys = want_keys;
 
@@ -2485,8 +2493,8 @@ fn state_indexer_kernels_match_scalar() {
                     &knorm,
                     scalar_out.cu_deviceptr(),
                     DIM,
-                    start as u32,
-                    (start + RATIO) as u32,
+                    0,
+                    RATIO as u32,
                     DIM as u32,
                     eps,
                     ts,
@@ -2526,6 +2534,7 @@ fn state_indexer_kernels_match_scalar() {
         if n > WIDTH && n % RATIO != 0 {
             let n_full = n / RATIO;
             let start = n_full * RATIO;
+            let rows = (n - start) as u32;
             kernels
                 .indexer_pool(
                     &gpu,
@@ -2533,8 +2542,8 @@ fn state_indexer_kernels_match_scalar() {
                     &knorm,
                     scalar_out.cu_deviceptr(),
                     DIM,
-                    start as u32,
-                    n as u32,
+                    0,
+                    rows,
                     DIM as u32,
                     eps,
                     ts,

@@ -30,6 +30,8 @@ const DS_TOK: usize = 0;
 const DS_POS: usize = 1;
 const DS_SEQ: usize = 2;
 const DS_HEAD_BASE: usize = 3;
+const DS_KV_RING_START: usize = 4;
+const DS_KV_RING_END: usize = 5;
 
 // ---- P10b capability spikes ---------------------------------------------------
 //
@@ -691,15 +693,22 @@ pub fn indexer_pool(
 /// the dense decode graph has no position-dependent device pointer in a kernel
 /// argument.
 #[kernel]
-pub fn indexer_key_store_state(keys: &mut [f32], idx_k: &[f32], state: &[u32], dim: u32) {
-    let pos = state[DS_POS] as usize;
+pub fn indexer_key_store_state(
+    keys: &mut [f32],
+    idx_k: &[f32],
+    state: &[u32],
+    ratio: u32,
+    dim: u32,
+) {
     let d = dim as usize;
-    if d == 0 || pos >= keys.len() / d || idx_k.len() < d {
+    let r = ratio as usize;
+    if d == 0 || r == 0 || r * d > keys.len() || idx_k.len() < d {
         return;
     }
+    let slot = state[DS_POS] as usize % r;
     let tid = thread::index_1d().get();
     if tid < d {
-        keys[pos * d + tid] = idx_k[tid];
+        keys[slot * d + tid] = idx_k[tid];
     }
 }
 
@@ -744,19 +753,20 @@ pub fn indexer_pool_state(
         let start = blk * ratio as usize;
         (blk, start, n as usize)
     };
-    if end <= start || end > keys.len() / d || (blk + 1) * d > blocks.len() {
+    let rows = end.saturating_sub(start);
+    if end <= start || rows > ratio as usize || rows * d > keys.len() || (blk + 1) * d > blocks.len()
+    {
         return;
     }
     let out_base = blk * d;
     let tid = thread::index_1d().get() % 256;
-    let rows = end - start;
     static mut X: SharedArray<f32, 128> = SharedArray::UNINIT;
     static mut SCALE: SharedArray<f32, 1> = SharedArray::UNINIT;
     if tid < d {
         let mut sum = 0.0f32;
         let mut m = 0;
         while m < rows {
-            sum += keys[(start + m) * d + tid];
+            sum += keys[m as usize * d + tid];
             m += 1;
         }
         unsafe { X[tid] = sum / rows as f32 };
@@ -5182,6 +5192,562 @@ pub fn attend_batch(
         };
         let vb = unsafe { kv_v[cc * n_kv as usize * HD + kvh as usize * HD + tid] };
         let vf = cuda_device::convert::cvt_f32_f16x2_lo(vb as u32);
+        acc += p * vf;
+        c += 1;
+    }
+    let gate = unsafe { qg[qbase + HD + tid] };
+    unsafe { out[obase + tid] = acc * (1.0 / (1.0 + (-gate).exp())) };
+}
+
+
+// ---- host-backed KV cache ---------------------------------------------------
+//
+// Full-context KV rows live in pinned, device-mapped host memory; VRAM keeps
+// a sliding ring of the most recent `kv_resident` cells. A row is either:
+//   fp16 (format=0): K u16[elems] | V u16[elems]                       (2048 B)
+//   int8 (format=1): K i8[elems] | V i8[elems] | K scales | V scales   (1056 B)
+// where scales are one f16 per 64 values, K scales first then V scales.
+// Attention reads the ring when the cell is in the valid ring range, otherwise
+// the mapped host row (correctness fallback for old/evicted cells).
+
+#[inline]
+fn kv_read_u16(row: *const u8, off: usize) -> u16 {
+    // SAFETY: callers bound `off` inside the row
+    let lo = unsafe { *row.add(off) } as u32;
+    let hi = unsafe { *row.add(off + 1) } as u32;
+    (lo | (hi << 8)) as u16
+}
+
+#[inline]
+fn kv_write_u16(row: *mut u8, off: usize, v: u16) {
+    // SAFETY: callers bound `off` inside the row
+    unsafe {
+        *row.add(off) = (v & 0xff) as u8;
+        *row.add(off + 1) = (v >> 8) as u8;
+    }
+}
+
+#[inline]
+fn kv_host_row_ptr<'a>(
+    host: &'a [u8],
+    ring: &'a [u8],
+    row_bytes: usize,
+    ring_mask: usize,
+    ring_start: u32,
+    ring_end: u32,
+    cell: u32,
+) -> *const u8 {
+    let valid = ring_start <= ring_end && cell >= ring_start && cell <= ring_end;
+    if !ring.is_empty() && valid {
+        let slot = (cell as usize) & ring_mask;
+        // SAFETY: slot < ring len / row_bytes (power-of-two ring <= cap)
+        unsafe { ring.as_ptr().add(slot * row_bytes) }
+    } else {
+        // SAFETY: cell < cap (host backing covers cap)
+        unsafe { host.as_ptr().add(cell as usize * row_bytes) }
+    }
+}
+
+#[inline]
+fn kv_elem(row: *const u8, elems: usize, elem: usize, format: u32) -> f32 {
+    if format == 1 {
+        let q = unsafe { *row.add(elem) } as i8 as f32;
+        let sc_off = 2 * elems + (elem / 64) * 2;
+        let bits = kv_read_u16(row, sc_off) as u32;
+        q * cuda_device::convert::cvt_f32_f16x2_lo(bits)
+    } else {
+        let bits = kv_read_u16(row, elem * 2) as u32;
+        cuda_device::convert::cvt_f32_f16x2_lo(bits)
+    }
+}
+
+#[inline]
+fn kv_v_elem(row: *const u8, elems: usize, elem: usize, format: u32) -> f32 {
+    if format == 1 {
+        let q = unsafe { *row.add(elems + elem) } as i8 as f32;
+        let sc_off = 2 * elems + (elems / 64) * 2 + (elem / 64) * 2;
+        let bits = kv_read_u16(row, sc_off) as u32;
+        q * cuda_device::convert::cvt_f32_f16x2_lo(bits)
+    } else {
+        let bits = kv_read_u16(row, elems * 2 + elem * 2) as u32;
+        cuda_device::convert::cvt_f32_f16x2_lo(bits)
+    }
+}
+
+/// Host-backed KV append for one decode token (position from state).
+#[kernel]
+pub fn kv_append_host_f16_state(
+    kn: &[f32],
+    vv: &[f32],
+    host_kv: &mut [u8],
+    ring_kv: &mut [u8],
+    state: &[u32],
+    n_kv: u32,
+    head_dim: u32,
+    ring_mask: u32,
+) {
+    let elems = (n_kv * head_dim) as usize;
+    let row_bytes = elems * 4;
+    let pos = state[DS_POS] as usize;
+    let i = thread::index_1d().get();
+    if elems == 0 || i >= elems || (pos + 1) * row_bytes > host_kv.len() {
+        return;
+    }
+    let kf = cuda_device::convert::cvt_f16x2_f32(unsafe { kn[i] }, 0.0) as u16;
+    let vf = cuda_device::convert::cvt_f16x2_f32(unsafe { vv[i] }, 0.0) as u16;
+    let hp = host_kv.as_mut_ptr();
+    // SAFETY: host row bounds checked above
+    unsafe {
+        kv_write_u16(hp.add(pos * row_bytes), i * 2, kf);
+        kv_write_u16(hp.add(pos * row_bytes), elems * 2 + i * 2, vf);
+    }
+    let slot = pos & ring_mask as usize;
+    if (slot + 1) * row_bytes <= ring_kv.len() {
+        let rp = ring_kv.as_mut_ptr();
+        // SAFETY: ring slot bounds checked
+        unsafe {
+            kv_write_u16(rp.add(slot * row_bytes), i * 2, kf);
+            kv_write_u16(rp.add(slot * row_bytes), elems * 2 + i * 2, vf);
+        }
+    }
+}
+
+#[kernel]
+pub fn kv_append_host_f16_batch(
+    kn: &[f32],
+    vv: &[f32],
+    host_kv: &mut [u8],
+    ring_kv: &mut [u8],
+    pos0: u32,
+    n_kv: u32,
+    head_dim: u32,
+    ring_mask: u32,
+    bt: u32,
+) {
+    let elems = (n_kv * head_dim) as usize;
+    let row_bytes = elems * 4;
+    let gid = thread::index_1d().get();
+    let total = bt as usize * elems;
+    if elems == 0 || gid >= total {
+        return;
+    }
+    let t = gid / elems;
+    let i = gid % elems;
+    let pos = pos0 as usize + t;
+    if (pos + 1) * row_bytes > host_kv.len() {
+        return;
+    }
+    let ring_cells = ring_kv.len() / row_bytes;
+    let keep_from = if bt as usize > ring_cells {
+        pos0 as usize + bt as usize - ring_cells
+    } else {
+        pos0 as usize
+    };
+    let kf = cuda_device::convert::cvt_f16x2_f32(unsafe { kn[gid] }, 0.0) as u16;
+    let vf = cuda_device::convert::cvt_f16x2_f32(unsafe { vv[gid] }, 0.0) as u16;
+    let hp = host_kv.as_mut_ptr();
+    // SAFETY: bounds checked above
+    unsafe {
+        kv_write_u16(hp.add(pos * row_bytes), i * 2, kf);
+        kv_write_u16(hp.add(pos * row_bytes), elems * 2 + i * 2, vf);
+    }
+    let slot = pos & ring_mask as usize;
+    if pos >= keep_from && (slot + 1) * row_bytes <= ring_kv.len() {
+        let rp = ring_kv.as_mut_ptr();
+        // SAFETY: ring slot bounds checked
+        unsafe {
+            kv_write_u16(rp.add(slot * row_bytes), i * 2, kf);
+            kv_write_u16(rp.add(slot * row_bytes), elems * 2 + i * 2, vf);
+        }
+    }
+}
+
+#[inline]
+fn kv_quant_group(src: *const f32, n: usize) -> (f32, u32) {
+    let mut amax = 0.0f32;
+    let mut i = 0;
+    while i < n {
+        let v = unsafe { *src.add(i) };
+        let a = if v < 0.0 { -v } else { v };
+        if a > amax {
+            amax = a;
+        }
+        i += 1;
+    }
+    let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let bits = cuda_device::convert::cvt_f16x2_f32(scale, 0.0);
+    (inv, bits)
+}
+
+#[inline]
+fn kv_quant_val(x: f32, inv: f32) -> i8 {
+    let v = x * inv;
+    let r = if v >= 0.0 {
+        (v + 0.5) as i32
+    } else {
+        (v - 0.5) as i32
+    };
+    let c = if r > 127 {
+        127
+    } else if r < -127 {
+        -127
+    } else {
+        r
+    };
+    c as i8
+}
+
+#[kernel]
+pub fn kv_append_host_q8_state(
+    kn: &[f32],
+    vv: &[f32],
+    host_kv: &mut [u8],
+    ring_kv: &mut [u8],
+    state: &[u32],
+    n_kv: u32,
+    head_dim: u32,
+    ring_mask: u32,
+) {
+    let elems = (n_kv * head_dim) as usize;
+    if elems == 0 || head_dim == 0 || head_dim % 64 != 0 {
+        return;
+    }
+    let groups = (n_kv * (head_dim / 64)) as usize;
+    let row_bytes = elems * 2 + (elems / 64) * 4;
+    let pos = state[DS_POS] as usize;
+    let gid = thread::index_1d().get();
+    if gid >= groups || (pos + 1) * row_bytes > host_kv.len() {
+        return;
+    }
+    let gph = (head_dim / 64) as usize;
+    let kvh = gid / gph;
+    let g = gid % gph;
+    let elem0 = kvh * head_dim as usize + g * 64;
+    let (invk, sk) = kv_quant_group(unsafe { kn.as_ptr().add(elem0) }, 64);
+    let (invv, sv) = kv_quant_group(unsafe { vv.as_ptr().add(elem0) }, 64);
+    let hp = host_kv.as_mut_ptr();
+    let hrow = hp.wrapping_add(pos * row_bytes);
+    let slot = pos & ring_mask as usize;
+    let rrow = ring_kv.as_mut_ptr().wrapping_add(slot * row_bytes);
+    let ksc_off = 2 * elems + gid * 2;
+    let vsc_off = 2 * elems + (elems / 64) * 2 + gid * 2;
+    unsafe {
+        kv_write_u16(hrow, ksc_off, sk as u16);
+        kv_write_u16(hrow, vsc_off, sv as u16);
+    }
+    let mut j = 0;
+    while j < 64 {
+        let kq = kv_quant_val(unsafe { kn[elem0 + j] }, invk);
+        let vq = kv_quant_val(unsafe { vv[elem0 + j] }, invv);
+        // SAFETY: row bounds validated by pos check; ring len is a whole ring
+        unsafe {
+            *hrow.add(elem0 + j) = kq as u8;
+            *hrow.add(elems + elem0 + j) = vq as u8;
+        }
+        if (slot + 1) * row_bytes <= ring_kv.len() {
+            unsafe {
+                *rrow.add(elem0 + j) = kq as u8;
+                *rrow.add(elems + elem0 + j) = vq as u8;
+            }
+        }
+        j += 1;
+    }
+    if (slot + 1) * row_bytes <= ring_kv.len() {
+        unsafe {
+            kv_write_u16(rrow, ksc_off, sk as u16);
+            kv_write_u16(rrow, vsc_off, sv as u16);
+        }
+    }
+}
+
+#[kernel]
+pub fn kv_append_host_q8_batch(
+    kn: &[f32],
+    vv: &[f32],
+    host_kv: &mut [u8],
+    ring_kv: &mut [u8],
+    pos0: u32,
+    n_kv: u32,
+    head_dim: u32,
+    ring_mask: u32,
+    bt: u32,
+) {
+    let elems = (n_kv * head_dim) as usize;
+    if elems == 0 || head_dim == 0 || head_dim % 64 != 0 {
+        return;
+    }
+    let gph = (head_dim / 64) as usize;
+    let groups_per_tok = n_kv as usize * gph;
+    let row_bytes = elems * 2 + (elems / 64) * 4;
+    let gid = thread::index_1d().get();
+    let total = bt as usize * groups_per_tok;
+    if gid >= total {
+        return;
+    }
+    let t = gid / groups_per_tok;
+    let gidx = gid % groups_per_tok;
+    let pos = pos0 as usize + t;
+    if (pos + 1) * row_bytes > host_kv.len() {
+        return;
+    }
+    let ring_cells = ring_kv.len() / row_bytes;
+    let keep_from = if bt as usize > ring_cells {
+        pos0 as usize + bt as usize - ring_cells
+    } else {
+        pos0 as usize
+    };
+    let kvh = gidx / gph;
+    let g = gidx % gph;
+    let elem0 = kvh * head_dim as usize + g * 64;
+    let tok_off = t * elems;
+    let (invk, sk) = kv_quant_group(unsafe { kn.as_ptr().add(tok_off + elem0) }, 64);
+    let (invv, sv) = kv_quant_group(unsafe { vv.as_ptr().add(tok_off + elem0) }, 64);
+    let hp = host_kv.as_mut_ptr();
+    let hrow = hp.wrapping_add(pos * row_bytes);
+    let slot = pos & ring_mask as usize;
+    let rrow = ring_kv.as_mut_ptr().wrapping_add(slot * row_bytes);
+    let ksc_off = 2 * elems + gidx * 2;
+    let vsc_off = 2 * elems + (elems / 64) * 2 + gidx * 2;
+    unsafe {
+        kv_write_u16(hrow, ksc_off, sk as u16);
+        kv_write_u16(hrow, vsc_off, sv as u16);
+    }
+    let write_ring = pos >= keep_from && (slot + 1) * row_bytes <= ring_kv.len();
+    let mut j = 0;
+    while j < 64 {
+        let kq = kv_quant_val(unsafe { kn[tok_off + elem0 + j] }, invk);
+        let vq = kv_quant_val(unsafe { vv[tok_off + elem0 + j] }, invv);
+        unsafe {
+            *hrow.add(elem0 + j) = kq as u8;
+            *hrow.add(elems + elem0 + j) = vq as u8;
+        }
+        if write_ring {
+            unsafe {
+                *rrow.add(elem0 + j) = kq as u8;
+                *rrow.add(elems + elem0 + j) = vq as u8;
+            }
+        }
+        j += 1;
+    }
+    if write_ring {
+        unsafe {
+            kv_write_u16(rrow, ksc_off, sk as u16);
+            kv_write_u16(rrow, vsc_off, sv as u16);
+        }
+    }
+}
+
+/// Causal GQA attention over host-backed KV rows (ring hit, host fallback).
+#[kernel]
+pub fn attend_dense_host(
+    qg: &[f32],
+    host_kv: &[u8],
+    ring_kv: &[u8],
+    cells: &[u32],
+    out: &mut [f32],
+    state: &[u32],
+    n_cells: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    ring_mask: u32,
+    format: u32,
+) {
+    const HD: usize = 256;
+    const MAX_CELLS: usize = 2051;
+    let gid = thread::index_1d().get();
+    let h = (gid / 256) as u32;
+    let tid = gid % 256;
+    if h >= n_head {
+        return;
+    }
+    let h = h as usize;
+    let use_cells = cells.len() > 0;
+    let n_cells = if use_cells { n_cells as usize } else { state[DS_POS] as usize + 1 };
+    if n_cells == 0 || n_cells > MAX_CELLS {
+        return;
+    }
+    if use_cells && n_cells > cells.len() {
+        return;
+    }
+    let elems = n_kv as usize * HD;
+    let row_bytes = if format == 1 { elems * 2 + (elems / 64) * 4 } else { elems * 4 };
+    if host_kv.len() / row_bytes < 1 || qg.len() < n_head as usize * 2 * HD || out.len() < n_head as usize * HD {
+        return;
+    }
+    let ring_start = state[DS_KV_RING_START];
+    let ring_end = state[DS_KV_RING_END];
+    let kvh = (h / gqa_group as usize) as usize;
+    let kv_off = kvh * HD;
+    let kq_scale = 1.0 / (HD as f32).sqrt();
+    static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
+    static mut SCORES: SharedArray<f32, MAX_CELLS> = SharedArray::UNINIT;
+    unsafe { SQ[tid] = qg[h * 2 * HD + tid] };
+    thread::sync_threads();
+    let warp = (tid / 32) as usize;
+    let lane = tid % 32;
+    let mut c = warp;
+    while c < n_cells {
+        let cc = if use_cells { unsafe { cells[c] } } else { c as u32 };
+        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let mut partial = 0.0f32;
+        let mut j = 0;
+        while j < 8 {
+            let d = lane * 8 + j;
+            let kf = kv_elem(row, elems, kv_off + d, format);
+            partial += unsafe { SQ[d] } * kf;
+            j += 1;
+        }
+        let dot = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            unsafe { SCORES[c] = dot * kq_scale };
+        }
+        c += 8;
+    }
+    thread::sync_threads();
+    let mut m = f32::MIN;
+    let mut i = tid;
+    while i < n_cells {
+        m = m.max(unsafe { SCORES[i] });
+        i += 256;
+    }
+    let m = block_max_256(m);
+    i = tid;
+    while i < n_cells {
+        unsafe { SCORES[i] = (unsafe { SCORES[i] } - m).exp() };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut sum = 0.0f32;
+    i = tid;
+    while i < n_cells {
+        sum += unsafe { SCORES[i] };
+        i += 256;
+    }
+    let sum = block_sum_256(sum);
+    i = tid;
+    while i < n_cells {
+        unsafe { SCORES[i] = unsafe { SCORES[i] } / sum };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut acc = 0.0f32;
+    let mut c = 0;
+    while c < n_cells {
+        let p = unsafe { SCORES[c] };
+        let cc = if use_cells { unsafe { cells[c] } } else { c as u32 };
+        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let vf = kv_v_elem(row, elems, kv_off + tid, format);
+        acc += p * vf;
+        c += 1;
+    }
+    let gate = unsafe { qg[h * 2 * HD + HD + tid] };
+    unsafe { out[h * HD + tid] = acc * (1.0 / (1.0 + (-gate).exp())) };
+}
+
+/// Batched host-backed attention (prefill chunks or multi-token verify).
+#[kernel]
+pub fn attend_batch_host(
+    qg: &[f32],
+    host_kv: &[u8],
+    ring_kv: &[u8],
+    cells: &[u32],
+    counts: &[u32],
+    out: &mut [f32],
+    pos0: u32,
+    width: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    bt: u32,
+    ring_mask: u32,
+    ring_start: u32,
+    ring_end: u32,
+    format: u32,
+) {
+    const HD: usize = 256;
+    const MAX_CELLS: usize = 2051;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let nh = n_head as usize;
+    let t = blk / nh;
+    let h = blk % nh;
+    if t >= bt as usize {
+        return;
+    }
+    let elems = n_kv as usize * HD;
+    let row_bytes = if format == 1 { elems * 2 + (elems / 64) * 4 } else { elems * 4 };
+    let use_cells = cells.len() > 0;
+    let n_cells = if use_cells { (unsafe { counts[t] }) as usize } else { pos0 as usize + t + 1 };
+    if n_cells > MAX_CELLS || qg.len() < bt as usize * nh * 2 * HD || out.len() < bt as usize * nh * HD {
+        return;
+    }
+    let kvh = (h / gqa_group as usize) as usize;
+    let kv_off = kvh * HD;
+    let kq_scale = 1.0 / (HD as f32).sqrt();
+    let qbase = (t * nh + h) * 2 * HD;
+    let obase = (t * nh + h) * HD;
+    let cbase = t * width as usize;
+    static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
+    static mut SCORES: SharedArray<f32, MAX_CELLS> = SharedArray::UNINIT;
+    unsafe { SQ[tid] = qg[qbase + tid] };
+    thread::sync_threads();
+    let warp = (tid / 32) as usize;
+    let lane = tid % 32;
+    let mut c = warp;
+    while c < n_cells {
+        let cc = if use_cells { unsafe { cells[cbase + c] } } else { c as u32 };
+        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let mut partial = 0.0f32;
+        let mut j = 0;
+        while j < 8 {
+            let d = lane * 8 + j;
+            let kf = kv_elem(row, elems, kv_off + d, format);
+            partial += unsafe { SQ[d] } * kf;
+            j += 1;
+        }
+        let dot = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            unsafe { SCORES[c] = dot * kq_scale };
+        }
+        c += 8;
+    }
+    thread::sync_threads();
+    let mut m = f32::MIN;
+    let mut i = tid;
+    while i < n_cells {
+        m = m.max(unsafe { SCORES[i] });
+        i += 256;
+    }
+    let m = block_max_256(m);
+    i = tid;
+    while i < n_cells {
+        unsafe { SCORES[i] = (unsafe { SCORES[i] } - m).exp() };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut sum = 0.0f32;
+    i = tid;
+    while i < n_cells {
+        sum += unsafe { SCORES[i] };
+        i += 256;
+    }
+    let sum = block_sum_256(sum);
+    i = tid;
+    while i < n_cells {
+        unsafe { SCORES[i] = unsafe { SCORES[i] } / sum };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut acc = 0.0f32;
+    let mut c = 0;
+    while c < n_cells {
+        let p = unsafe { SCORES[c] };
+        let cc = if use_cells { unsafe { cells[cbase + c] } } else { c as u32 };
+        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let vf = kv_v_elem(row, elems, kv_off + tid, format);
         acc += p * vf;
         c += 1;
     }

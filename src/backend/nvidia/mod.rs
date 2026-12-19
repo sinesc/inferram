@@ -37,6 +37,7 @@ pub mod forward;
 pub mod graph;
 #[cfg(feature = "nvidia")]
 pub mod kernels;
+pub mod kv;
 #[cfg(feature = "nvidia")]
 pub mod prefill;
 #[cfg(feature = "nvidia")]
@@ -64,6 +65,8 @@ pub struct NvidiaBackend {
     batch: usize,
     /// where `persist` writes the learned routing profile, if configured
     profile_path: Option<String>,
+    kv_cache: kv::KvCache,
+    kv_resident: usize,
 }
 
 #[cfg(feature = "nvidia")]
@@ -94,6 +97,8 @@ pub fn open_backend(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<N
         kernels,
         batch: DEFAULT_PREFILL_BATCH,
         profile_path: opts.expert_profile.clone(),
+        kv_cache: opts.kv_cache,
+        kv_resident: opts.kv_resident,
     })
 }
 
@@ -126,7 +131,14 @@ impl Backend for NvidiaBackend {
         self.batch = clamped;
     }
     fn new_session(&self, cap: usize) -> R<Box<dyn BackendSession>> {
-        let sess = session::NvSession::new(&self.weights.arch, cap, &self.weights.gpu, self.batch)?;
+        let sess = session::NvSession::new(
+            &self.weights.arch,
+            cap,
+            &self.weights.gpu,
+            self.batch,
+            self.kv_cache,
+            self.kv_resident,
+        )?;
         // The session just took its VRAM, so the expert cache ceiling has to be
         // re-measured against what the driver reports free now. The old rule
         // derived the cap from `total - reserve` and overcommitted the card, and
@@ -140,17 +152,31 @@ impl Backend for NvidiaBackend {
         // immediately; the workers stream at link speed meanwhile.
         self.weights.warm_up();
         let mib = 1024.0 * 1024.0;
+        let host_backed = kv::is_host_backed(cap, self.kv_resident);
+        let kv_format = self.kv_cache.resolve(host_backed);
+        let host_mib = kv::kv_host_bytes(&self.weights.arch, cap, host_backed, kv_format) as f64
+            / mib;
+        let slots = self.weights.logical_cap();
+        let sess_mib = session::session_vram_bytes(
+            &self.weights.arch,
+            cap,
+            self.batch,
+            self.kv_cache,
+            self.kv_resident,
+        ) as f64
+            / mib;
         eprintln!(
-            "nvidia: {} | resident {:.0} MiB | session({}) {:.0} MiB | free now {:.0} MiB | expert cache cap {:.0} MiB",
+            "nvidia: {} | resident {:.0} MiB | session({}) {:.0} MiB VRAM + {:.0} MiB host KV ({:?}) | free now {:.0} MiB | expert cache cap {:.0} MiB | {} slots/layer",
             self.weights.gpu.device_name,
             self.weights.resident_bytes as f64 / mib,
             cap,
-            session::session_bytes(&self.weights.arch, cap) as f64 / mib,
+            sess_mib,
+            host_mib,
+            kv_format,
             self.weights.gpu.free_bytes().unwrap_or(0) as f64 / mib,
-            self.weights.cache_cap() as f64 / mib
+            self.weights.cache_cap() as f64 / mib,
+            slots
         );
-        let slots = self.weights.logical_cap();
-        let sess_mib = session::session_bytes(&self.weights.arch, cap) as f64 / mib;
         if sess_mib > 2048.0 && slots < 100 {
             eprintln!(
                 "nvidia: warning: --ctx {cap} leaves only {slots} expert slots per layer ({sess_mib:.0} MiB session); decode will repeatedly re-upload experts. Use a smaller --ctx for faster decode."

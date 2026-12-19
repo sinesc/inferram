@@ -107,6 +107,10 @@ pub struct LoadOpts {
     pub expert_profile: Option<String>,
     /// Stream profile-ranked experts into VRAM during decode (nvidia only).
     pub expert_prefill: bool,
+    /// KV cache format selection (nvidia only); auto = fp16 device-only, int8 host-backed.
+    pub kv_cache: crate::backend::nvidia::kv::KvCache,
+    /// KV cells kept in the VRAM ring per full-attention layer (nvidia only).
+    pub kv_resident: usize,
 }
 
 impl Default for LoadOpts {
@@ -116,6 +120,8 @@ impl Default for LoadOpts {
             vram_reserve_mib: 512,
             expert_profile: None,
             expert_prefill: true,
+            kv_cache: crate::backend::nvidia::kv::KvCache::Auto,
+            kv_resident: crate::backend::nvidia::kv::DEFAULT_KV_RESIDENT,
         }
     }
 }

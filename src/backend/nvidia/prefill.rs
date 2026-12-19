@@ -22,7 +22,8 @@ use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::forward::{self, Scratch, MAX_DENSE_CELLS};
 use crate::backend::nvidia::kernels::NvKernels;
-use crate::backend::nvidia::session::{n_blocks, NvSession};
+use crate::backend::nvidia::kv::{self, KvFormat};
+use crate::backend::nvidia::session::{KvStorage, NvSession, n_blocks};
 use crate::backend::nvidia::weights::NvWeights;
 use crate::backend::qsa_select;
 use crate::backend::R;
@@ -250,6 +251,7 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + a.n_embd                                  // ple_val
         + score_slots                               // scores
         + MAX_DENSE_CELLS * 2                       // cells + cells_pinned
+        + ratio_max * idx_dim                       // idx_keys_ext prefix rows
         + a.indexer_n_heads.max(1) * idx_dim        // idx_q_row
         + (2 * score_slots + a.ple_embd) / 2; // rough pinned staging
     (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used * MOE_PREFILL_TILE_TC + 2 * bt) * 4
@@ -287,6 +289,7 @@ pub struct PrefillScratch {
     kn_a: DeviceBuffer<f32>,
     attn_gated: DeviceBuffer<f32>,
     idx_k: DeviceBuffer<f32>,
+    idx_keys_ext: DeviceBuffer<f32>,
     idx_q: DeviceBuffer<f32>,
     idx_qn: DeviceBuffer<f32>,
     iq_row: DeviceBuffer<f32>,
@@ -375,6 +378,7 @@ impl PrefillScratch {
             kn_a: alloc_f(gpu, bt * a.head_dim * a.n_head_kv)?,
             attn_gated: alloc_f(gpu, bt * a.head_dim * a.n_head)?,
             idx_k: alloc_f(gpu, bt * idx_dim)?,
+            idx_keys_ext: alloc_f(gpu, (ratio_max + bt) * idx_dim)?,
             idx_q: alloc_f(gpu, bt * a.indexer_n_heads.max(1) * idx_dim)?,
             idx_qn: alloc_f(gpu, bt * a.indexer_n_heads.max(1) * idx_dim)?,
             iq_row: alloc_f(gpu, a.indexer_n_heads.max(1) * idx_dim)?,
@@ -473,6 +477,17 @@ pub fn forward_chunk(
         }
     }
     let bt_u = bt as u32;
+    if sess.kv_host_backed {
+        let (rs, re) = kv::ring_range_after(
+            sess.kv_ring_start,
+            sess.kv_ring_end,
+            pos0 as u32,
+            bt as u32,
+            sess.kv_resident as u32,
+        );
+        sess.kv_ring_start = rs;
+        sess.kv_ring_end = re;
+    }
 
     // embedding gather + broadcast into the HC streams
     ps.tok_ids_pinned.as_mut_slice()[..bt].copy_from_slice(chunk);
@@ -789,6 +804,49 @@ fn gdn_step_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn attend_batch_dispatch(
+    gpu: &Gpu,
+    k: &NvKernels,
+    sess: &NvSession,
+    kv_slot: usize,
+    qg: &DeviceBuffer<f32>,
+    cells: &DeviceBuffer<u32>,
+    counts: &DeviceBuffer<u32>,
+    out: &mut DeviceBuffer<f32>,
+    pos0: u32,
+    width: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    bt: u32,
+) -> R<()> {
+    match &sess.kv[kv_slot].storage {
+        KvStorage::Device { k: kbuf, v: vbuf } => k.attend_batch(
+            gpu, qg, kbuf, vbuf, cells, counts, out, pos0, width, n_head, n_kv, gqa_group, bt,
+        ),
+        KvStorage::Host { host, ring } => k.attend_batch_host(
+            gpu,
+            qg,
+            host,
+            ring,
+            cells,
+            counts,
+            out,
+            pos0,
+            width,
+            n_head,
+            n_kv,
+            gqa_group,
+            bt,
+            sess.kv_ring_mask,
+            sess.kv_ring_start,
+            sess.kv_ring_end,
+            sess.kv_format.as_u32(),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attn_step_batch(
     gpu: &Gpu,
     k: &NvKernels,
@@ -833,16 +891,29 @@ fn attn_step_batch(
             dim as u32,
             bt_u,
         )?;
-        let (keys, _blocks) = &sess.indexer[idx_slot];
+        let prefix = pos0 % ratio;
+        let ring_ptr = sess.indexer[idx_slot].0.cu_deviceptr();
+        let ext_ptr = ps.idx_keys_ext.cu_deviceptr();
+        if prefix > 0 {
+            unsafe {
+                cuda_core::memory::memcpy_dtod_async(
+                    ext_ptr,
+                    ring_ptr,
+                    prefix * dim * std::mem::size_of::<f32>(),
+                    gpu.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("indexer ring prefix copy: {e:?}")))?;
+        }
         unsafe {
             cuda_core::memory::memcpy_dtod_async(
-                keys.cu_deviceptr() + (pos0 * dim * 4) as u64,
+                ext_ptr + (prefix * dim * 4) as u64,
                 ps.idx_k.cu_deviceptr(),
                 bt * dim * std::mem::size_of::<f32>(),
                 gpu.stream.cu_stream(),
             )
         }
-        .map_err(|e| ModelError(format!("indexer key store: {e:?}")))?;
+        .map_err(|e| ModelError(format!("indexer key ext copy: {e:?}")))?;
     }
 
     // projections + q/k prep + KV append
@@ -888,42 +959,80 @@ fn attn_step_batch(
         a.n_head_kv as u32,
         bt_u,
     )?;
-    let (kbuf, vbuf) = &mut sess.kv[kv_slot];
-    k.kv_append_batch(
-        gpu,
-        &ps.kn_a,
-        &ps.vv_a,
-        kbuf,
-        vbuf,
-        pos0 as u32,
-        a.n_head_kv as u32,
-        a.head_dim as u32,
-        bt_u,
-    )?;
+    let format = sess.kv_format;
+    let mask = sess.kv_ring_mask;
+    let layer = &mut sess.kv[kv_slot];
+    match &mut layer.storage {
+        KvStorage::Device { k: kbuf, v: vbuf } => {
+            k.kv_append_batch(
+                gpu,
+                &ps.kn_a,
+                &ps.vv_a,
+                kbuf,
+                vbuf,
+                pos0 as u32,
+                a.n_head_kv as u32,
+                a.head_dim as u32,
+                bt_u,
+            )?;
+        }
+        KvStorage::Host { host, ring } => {
+            if format == KvFormat::Int8 {
+                k.kv_append_host_q8_batch(
+                    gpu,
+                    &ps.kn_a,
+                    &ps.vv_a,
+                    host,
+                    ring,
+                    pos0 as u32,
+                    a.n_head_kv as u32,
+                    a.head_dim as u32,
+                    mask,
+                    bt_u,
+                )?;
+            } else {
+                k.kv_append_host_f16_batch(
+                    gpu,
+                    &ps.kn_a,
+                    &ps.vv_a,
+                    host,
+                    ring,
+                    pos0 as u32,
+                    a.n_head_kv as u32,
+                    a.head_dim as u32,
+                    mask,
+                    bt_u,
+                )?;
+            }
+        }
+    }
 
     // indexer blocks / selection
     if ratio > 0 {
         let k_norm = w.resident_f32(&format!("{b}indexer.k_norm.weight"))?;
-        let (keys, blocks) = &sess.indexer[idx_slot];
+        let blocks = &sess.indexer[idx_slot].1;
+        let base = pos0 - (pos0 % ratio);
+        let keys = &ps.idx_keys_ext;
         if !select_any {
             // dense-only chunk: pool the blocks that complete inside it
             for p in 0..bt {
                 let n_cached = pos0 + p + 1;
                 if n_cached.is_multiple_of(ratio) {
                     let blk = n_cached / ratio - 1;
+                    let s_abs = blk * ratio;
                     k.indexer_pool(
                         gpu,
                         keys,
                         k_norm,
                         blocks.cu_deviceptr() + (blk * dim * 4) as u64,
                         dim,
-                        (n_cached - ratio) as u32,
-                        n_cached as u32,
+                        (s_abs - base) as u32,
+                        (n_cached - base) as u32,
                         dim as u32,
                         a.rms_eps,
                         w.theta_scale,
                         n_rot,
-                        (blk * ratio) as u32,
+                        s_abs as u32,
                     )?;
                 }
             }
@@ -967,19 +1076,20 @@ fn attn_step_batch(
                     // selection, after earlier positions' partial-tail pools
                     // overwrote its row
                     let blk = n_cached / ratio - 1;
+                    let s_abs = blk * ratio;
                     k.indexer_pool(
                         gpu,
                         keys,
                         k_norm,
                         blocks.cu_deviceptr() + (blk * dim * 4) as u64,
                         dim,
-                        (n_cached - ratio) as u32,
-                        n_cached as u32,
+                        (s_abs - base) as u32,
+                        (n_cached - base) as u32,
                         dim as u32,
                         a.rms_eps,
                         w.theta_scale,
                         n_rot,
-                        (blk * ratio) as u32,
+                        s_abs as u32,
                     )?;
                 }
                 if n_cached <= width {
@@ -991,19 +1101,20 @@ fn attn_step_batch(
                 }
                 let n_full = n_cached / ratio;
                 if !n_cached.is_multiple_of(ratio) {
+                    let s_abs = n_full * ratio;
                     k.indexer_pool(
                         gpu,
                         keys,
                         k_norm,
                         blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
                         dim,
-                        (n_full * ratio) as u32,
-                        n_cached as u32,
+                        (s_abs - base) as u32,
+                        (n_cached - base) as u32,
                         dim as u32,
                         a.rms_eps,
                         w.theta_scale,
                         n_rot,
-                        (n_full * ratio) as u32,
+                        s_abs as u32,
                     )?;
                 }
                 unsafe {
@@ -1077,11 +1188,12 @@ fn attn_step_batch(
                 )
             }
             .map_err(|e| ModelError(format!("qsa counts h2d: {e:?}")))?;
-            k.attend_batch(
+            attend_batch_dispatch(
                 gpu,
+                k,
+                sess,
+                kv_slot,
                 &ps.qg,
-                kbuf,
-                vbuf,
                 &ps.cells_rows,
                 &ps.cell_counts,
                 &mut ps.attn_gated,
@@ -1093,11 +1205,12 @@ fn attn_step_batch(
                 bt_u,
             )?;
         } else {
-            k.attend_batch(
+            attend_batch_dispatch(
                 gpu,
+                k,
+                sess,
+                kv_slot,
                 &ps.qg,
-                kbuf,
-                vbuf,
                 &ps.cells_empty,
                 &ps.counts_empty,
                 &mut ps.attn_gated,
@@ -1110,21 +1223,42 @@ fn attn_step_batch(
             )?;
         }
     } else {
-        k.attend_batch(
-            gpu,
-            &ps.qg,
-            kbuf,
-            vbuf,
-            &ps.cells_empty,
-            &ps.counts_empty,
-            &mut ps.attn_gated,
-            pos0 as u32,
-            0,
-            a.n_head as u32,
-            a.n_head_kv as u32,
-            a.gqa_group as u32,
-            bt_u,
-        )?;
+        attend_batch_dispatch(
+                gpu,
+                k,
+                sess,
+                kv_slot,
+                &ps.qg,
+                &ps.cells_empty,
+                &ps.counts_empty,
+                &mut ps.attn_gated,
+                pos0 as u32,
+                0,
+                a.n_head as u32,
+                a.n_head_kv as u32,
+                a.gqa_group as u32,
+                bt_u,
+            )?;
+    }
+    if ratio > 0 {
+        let prefix = pos0 % ratio;
+        let total_rows = prefix + bt;
+        let keep = ratio.min(total_rows);
+        let ring_ptr = sess.indexer[idx_slot].0.cu_deviceptr();
+        let ext_ptr = ps.idx_keys_ext.cu_deviceptr();
+        for i in 0..keep {
+            let row = total_rows - keep + i;
+            let slot = row % ratio;
+            unsafe {
+                cuda_core::memory::memcpy_dtod_async(
+                    ring_ptr + (slot * dim * 4) as u64,
+                    ext_ptr + (row * dim * 4) as u64,
+                    dim * std::mem::size_of::<f32>(),
+                    gpu.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("indexer ring save: {e:?}")))?;
+        }
     }
     k.q8_gemm(
         gpu,

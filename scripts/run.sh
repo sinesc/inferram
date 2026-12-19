@@ -8,10 +8,13 @@ WEIGHTS="${WEIGHTS:-/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF
 ENGRAM="${ENGRAM:-/media/dennis/storage/Models/LLMs/!shared/Qwen4-35B-A3B-engram-Q8_0.gguf}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
+PROFILE="${EXPERT_PROFILE:-$HOME/.cache/inferram/qwen4-35b-a3b.profile}"
+mkdir -p "$(dirname "$PROFILE")"
 
 exec ./target/release/inferram serve \
     --weights "$WEIGHTS" \
     --engram "$ENGRAM" \
     --host "$HOST" \
     --port "$PORT" \
+    --expert-profile "$PROFILE" \
     "$@"

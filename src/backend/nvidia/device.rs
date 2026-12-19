@@ -160,6 +160,72 @@ impl Drop for MappedHost {
     }
 }
 
+/// Pinned host memory mapped into device address space (arbitrary bytes, no
+/// zeroing). Used for full-context KV backing: kernels address rows through
+/// the mapped device pointer, while host stream copies address the same bytes.
+pub struct MappedBytes {
+    host: *mut u8,
+    dev: u64,
+    len: usize,
+    ctx: Arc<CudaContext>,
+}
+
+// SAFETY: plain pinned allocation; device reads/writes are stream-ordered and
+// host does not mutate it while a kernel can read it.
+unsafe impl Send for MappedBytes {}
+unsafe impl Sync for MappedBytes {}
+
+impl MappedBytes {
+    pub fn alloc(ctx: &Arc<CudaContext>, len: usize) -> R<Self> {
+        ctx.bind_to_thread()
+            .map_err(|e| ModelError(format!("cuda bind: {e:?}")))?;
+        use cuda_core::sys as cb;
+        let bytes = len.max(1);
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let r = unsafe {
+            cb::cuMemHostAlloc(
+                &mut p,
+                bytes,
+                cb::CU_MEMHOSTALLOC_PORTABLE | cb::CU_MEMHOSTALLOC_DEVICEMAP,
+            )
+        };
+        r.result()
+            .map_err(|e| ModelError(format!("mapped host alloc ({bytes} B): {e:?}")))?;
+        let mut dptr = 0u64;
+        let r = unsafe { cb::cuMemHostGetDevicePointer_v2(&mut dptr, p, 0) };
+        if let Err(e) = r.result() {
+            unsafe { cb::cuMemFreeHost(p) };
+            return Err(ModelError(format!("mapped host device ptr: {e:?}")));
+        }
+        Ok(MappedBytes {
+            host: p as *mut u8,
+            dev: dptr,
+            len: bytes,
+            ctx: ctx.clone(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn dev_ptr(&self) -> u64 {
+        self.dev
+    }
+    pub fn host_ptr(&self) -> *mut u8 {
+        self.host
+    }
+}
+
+impl Drop for MappedBytes {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        unsafe { cuda_core::sys::cuMemFreeHost(self.host as *mut c_void) };
+    }
+}
+
 pub struct Gpu {
     pub ctx: Arc<CudaContext>,
     /// compute stream (kernels + D2H results)

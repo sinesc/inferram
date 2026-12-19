@@ -9,32 +9,92 @@ use cuda_core::{DeviceBuffer, IntoResult, Stream};
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
-use crate::backend::nvidia::device::Gpu;
+use crate::backend::nvidia::device::{Gpu, MappedBytes};
+use crate::backend::nvidia::kv::{
+    self, KvCache, KvFormat, DEFAULT_KV_RESIDENT,
+};
 use crate::backend::nvidia::graph::TokenGraph;
 use crate::backend::prefix::{self, PrefixCache};
 use crate::backend::BackendSession;
 use crate::backend::R;
-/// Total VRAM bytes a session of `cap` positions needs (for budget
-/// accounting before allocation).
+/// VRAM bytes a session of `cap` positions needs when all KV is in VRAM
+/// (legacy device-only budget helper).
 pub fn session_bytes(arch: &Arch, cap: usize) -> usize {
-    let mut bytes = 0usize;
-    let kv_elems = cap * arch.n_head_kv * arch.head_dim;
+    session_vram_bytes(
+        arch,
+        cap,
+        0,
+        KvCache::Fp16,
+        DEFAULT_KV_RESIDENT,
+    )
+}
+
+/// VRAM bytes for a session: KV storage as selected by host-backed/format,
+/// indexer buffers, recurrent/PLE state and (when batch >= 2) prefill scratch.
+pub fn session_vram_bytes(
+    arch: &Arch,
+    cap: usize,
+    batch: usize,
+    cache: KvCache,
+    kv_resident: usize,
+) -> usize {
+    let host_backed = kv::is_host_backed(cap, kv_resident);
+    let format = cache.resolve(host_backed);
+    let mut bytes = kv::kv_storage_vram_bytes(
+        arch,
+        cap,
+        host_backed,
+        format,
+        kv_resident,
+    );
     for il in 0..arch.n_layer {
         if arch.recurrent[il] {
             bytes += arch.ssm_state_elems * 4; // f32 state
             bytes += (arch.ssm_conv_kernel - 1) * arch.ssm_conv_channels * 4;
-        } else {
-            bytes += 2 * kv_elems * 2; // K + V, f16
-            if let Some(&r) = arch.compress_ratios.get(il).filter(|&&r| r > 0) {
-                bytes += cap * arch.indexer_dim * 4; // raw keys
-                bytes += n_blocks(cap, r) * arch.indexer_dim * 4; // pooled blocks
-            }
+        } else if let Some(&r) = arch.compress_ratios.get(il).filter(|&&r| r > 0) {
+            bytes += r * arch.indexer_dim * 4; // raw key ring
+            bytes += n_blocks(cap, r) * arch.indexer_dim * 4; // pooled blocks
         }
     }
     if !arch.ple_layers.is_empty() {
         bytes += (arch.ple_conv_kernel - 1) * arch.ple_ngram * arch.hc_dim * 4;
     }
+    if batch >= 2 {
+        bytes += crate::backend::nvidia::prefill::batch_scratch_bytes(arch, batch, cap);
+    }
     bytes
+}
+
+pub enum KvStorage {
+    Device {
+        k: DeviceBuffer<u16>,
+        v: DeviceBuffer<u16>,
+    },
+    Host {
+        host: MappedBytes,
+        ring: DeviceBuffer<u8>,
+    },
+}
+
+pub struct KvLayer {
+    pub storage: KvStorage,
+}
+
+/// f32 elements in the raw indexer key rings of all QSA layers.
+pub fn raw_ring_elems(arch: &Arch) -> usize {
+    (0..arch.n_layer)
+        .filter_map(|il| {
+            if arch.recurrent[il] {
+                None
+            } else {
+                arch.compress_ratios
+                    .get(il)
+                    .copied()
+                    .filter(|&r| r > 0)
+            }
+        })
+        .map(|r| r * arch.indexer_dim)
+        .sum()
 }
 
 /// How many pooled block rows a sequence of `n` positions occupies.
@@ -50,8 +110,16 @@ pub fn n_blocks(n: usize, r: usize) -> usize {
 pub struct NvSession {
     pub cap: usize,
     pub pos: usize,
-    /// parallel to the CPU session: one (K, V) per full-attention layer
-    pub kv: Vec<(DeviceBuffer<u16>, DeviceBuffer<u16>)>,
+    /// per full-attention layer KV storage (device f16 or host-backed rows)
+    pub kv: Vec<KvLayer>,
+    pub kv_host_backed: bool,
+    pub kv_format: KvFormat,
+    pub kv_resident: usize,
+    pub kv_ring_mask: u32,
+    /// valid sliding-ring range shared by all full-attention layers; empty is
+    /// encoded as start > end.
+    pub kv_ring_start: u32,
+    pub kv_ring_end: u32,
     /// per-QSA-layer raw keys + pooled blocks
     pub indexer: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
     /// per-GDN-layer (state, conv history)
@@ -79,7 +147,21 @@ pub struct NvSession {
 impl NvSession {
     /// `batch` is the configured prefill chunk size: when >= 2 the session also
     /// allocates the batched prefill scratch (sized for `batch` tokens).
-    pub fn new(arch: &Arch, cap: usize, gpu: &Gpu, batch: usize) -> R<Self> {
+    pub fn new(
+        arch: &Arch,
+        cap: usize,
+        gpu: &Gpu,
+        batch: usize,
+        kv_cache: KvCache,
+        kv_resident: usize,
+    ) -> R<Self> {
+        kv::validate_kv_resident(kv_resident)?;
+        let host_backed = kv::is_host_backed(cap, kv_resident);
+        let kv_format = kv_cache.resolve(host_backed);
+        let host_need = kv::kv_host_bytes(arch, cap, host_backed, kv_format);
+        if host_need > 0 {
+            kv::check_host_ram(host_need)?;
+        }
         if cap == 0 {
             return Err(ModelError("context cap must be > 0".into()));
         }
@@ -93,12 +175,7 @@ impl NvSession {
         // (after the context and the resident weights exist). Without it an
         // over-large --ctx walks into the 40th DeviceBuffer::zeroed and fails on
         // an opaque alloc error, after having already fragmented the card.
-        let need = session_bytes(arch, cap)
-            + if batch >= 2 {
-                crate::backend::nvidia::prefill::batch_scratch_bytes(arch, batch, cap)
-            } else {
-                0
-            };
+        let need = session_vram_bytes(arch, cap, batch, kv_cache, kv_resident);
         let free = gpu.free_bytes().unwrap_or(usize::MAX);
         if need + crate::backend::nvidia::device::CACHE_OVERHEAD_BYTES > free {
             return Err(ModelError(format!(
@@ -108,6 +185,8 @@ impl NvSession {
             )));
         }
         let kv_elems = cap * arch.n_head_kv * arch.head_dim;
+        let row_bytes = kv_format.row_bytes(arch.n_head_kv, arch.head_dim);
+        let ring_cells = cap.min(kv_resident);
         let mut kv = Vec::new();
         let mut indexer = Vec::new();
         let mut ssm = Vec::new();
@@ -123,15 +202,27 @@ impl NvSession {
                     .map_err(|e| ModelError(format!("ssm conv alloc: {e:?}")))?,
                 ));
             } else {
-                kv.push((
-                    DeviceBuffer::zeroed(&gpu.stream, kv_elems)
-                        .map_err(|e| ModelError(format!("kv k alloc: {e:?}")))?,
-                    DeviceBuffer::zeroed(&gpu.stream, kv_elems)
-                        .map_err(|e| ModelError(format!("kv v alloc: {e:?}")))?,
-                ));
+                if host_backed {
+                    let host = MappedBytes::alloc(&gpu.ctx, cap * row_bytes)
+                        .map_err(|e| ModelError(format!("host kv alloc: {e}")))?;
+                    let ring = DeviceBuffer::zeroed(&gpu.stream, ring_cells * row_bytes)
+                        .map_err(|e| ModelError(format!("kv ring alloc: {e:?}")))?;
+                    kv.push(KvLayer {
+                        storage: KvStorage::Host { host, ring },
+                    });
+                } else {
+                    kv.push(KvLayer {
+                        storage: KvStorage::Device {
+                            k: DeviceBuffer::zeroed(&gpu.stream, kv_elems)
+                                .map_err(|e| ModelError(format!("kv k alloc: {e:?}")))?,
+                            v: DeviceBuffer::zeroed(&gpu.stream, kv_elems)
+                                .map_err(|e| ModelError(format!("kv v alloc: {e:?}")))?,
+                        },
+                    });
+                }
                 if let Some(&r) = arch.compress_ratios.get(il).filter(|&&r| r > 0) {
                     indexer.push((
-                        DeviceBuffer::zeroed(&gpu.stream, cap * arch.indexer_dim)
+                        DeviceBuffer::zeroed(&gpu.stream, r * arch.indexer_dim)
                             .map_err(|e| ModelError(format!("indexer keys alloc: {e:?}")))?,
                         DeviceBuffer::zeroed(&gpu.stream, n_blocks(cap, r) * arch.indexer_dim)
                             .map_err(|e| ModelError(format!("indexer blocks alloc: {e:?}")))?,
@@ -161,6 +252,12 @@ impl NvSession {
             cap,
             pos: 0,
             kv,
+            kv_host_backed: host_backed,
+            kv_format,
+            kv_resident,
+            kv_ring_mask: if host_backed { (kv_resident - 1) as u32 } else { 0 },
+            kv_ring_start: u32::MAX,
+            kv_ring_end: 0,
             indexer,
             ssm,
             ple_hist,
@@ -173,7 +270,7 @@ impl NvSession {
             stream: Arc::clone(&gpu.stream),
             ctx: Arc::clone(&gpu.ctx),
             prefix: None,
-            prefix_state_elems: prefix::state_elems(arch),
+            prefix_state_elems: prefix::state_elems(arch) + raw_ring_elems(arch),
         })
     }
 
@@ -183,6 +280,7 @@ impl NvSession {
             prefix,
             ssm,
             ple_hist,
+            indexer,
             stream,
             ctx,
             ..
@@ -192,7 +290,7 @@ impl NvSession {
         };
         let idx = cache.reserve(prompt, pos);
         let data = cache.slot_data_mut(idx);
-        match capture_recurrent_state(stream, ctx, ssm, ple_hist, data) {
+        match capture_recurrent_state(stream, ctx, ssm, ple_hist, indexer, data) {
             Ok(()) => cache.commit(idx, pos, prompt),
             Err(e) => eprintln!("nvidia prefix checkpoint failed: {e}"),
         }
@@ -219,15 +317,20 @@ impl NvSession {
             prefix,
             ssm,
             ple_hist,
+            indexer,
             stream,
             ctx,
             pos,
             ple_toks,
+            kv_ring_start,
+            kv_ring_end,
             ..
         } = self;
         let cache = prefix.as_mut().expect("prefix cache");
-        restore_recurrent_state(stream, ctx, ssm, ple_hist, &cache.slots[slot].data)?;
+        restore_recurrent_state(stream, ctx, ssm, ple_hist, indexer, &cache.slots[slot].data)?;
         *pos = ckpt_pos;
+        *kv_ring_start = u32::MAX;
+        *kv_ring_end = 0;
         ple_toks.clear();
         let start = ckpt_pos.saturating_sub(n_prev);
         for &t in &cache.history[start..ckpt_pos] {
@@ -243,6 +346,7 @@ fn capture_recurrent_state(
     ctx: &Arc<cuda_core::CudaContext>,
     ssm: &[(DeviceBuffer<f32>, DeviceBuffer<f32>)],
     ple_hist: &DeviceBuffer<f32>,
+    indexer: &[(DeviceBuffer<f32>, DeviceBuffer<f32>)],
     out: &mut [f32],
 ) -> R<()> {
     stream
@@ -286,6 +390,22 @@ fn capture_recurrent_state(
             .map_err(|e| ModelError(format!("prefix snapshot d2h ple: {e:?}")))?;
         o += n;
     }
+    for (keys, _blocks) in indexer {
+        let n = keys.len();
+        if o + n > out.len() {
+            return Err(ModelError("prefix snapshot buffer too small (raw ring)".into()));
+        }
+        let r = unsafe {
+            cb::cuMemcpyDtoH_v2(
+                out[o..].as_mut_ptr() as *mut c_void,
+                keys.cu_deviceptr(),
+                n * std::mem::size_of::<f32>(),
+            )
+        };
+        r.result()
+            .map_err(|e| ModelError(format!("prefix snapshot d2h raw ring: {e:?}")))?;
+        o += n;
+    }
     if o != out.len() {
         return Err(ModelError(format!(
             "prefix snapshot size mismatch: wrote {} of {}",
@@ -301,6 +421,7 @@ fn restore_recurrent_state(
     ctx: &Arc<cuda_core::CudaContext>,
     ssm: &mut [(DeviceBuffer<f32>, DeviceBuffer<f32>)],
     ple_hist: &mut DeviceBuffer<f32>,
+    indexer: &mut [(DeviceBuffer<f32>, DeviceBuffer<f32>)],
     src: &[f32],
 ) -> R<()> {
     stream
@@ -344,6 +465,22 @@ fn restore_recurrent_state(
             .map_err(|e| ModelError(format!("prefix restore h2d ple: {e:?}")))?;
         o += n;
     }
+    for (keys, _blocks) in indexer.iter_mut() {
+        let n = keys.len();
+        if o + n > src.len() {
+            return Err(ModelError("prefix snapshot source too small (raw ring)".into()));
+        }
+        let r = unsafe {
+            cb::cuMemcpyHtoD_v2(
+                keys.cu_deviceptr(),
+                src[o..].as_ptr() as *const c_void,
+                n * std::mem::size_of::<f32>(),
+            )
+        };
+        r.result()
+            .map_err(|e| ModelError(format!("prefix restore h2d raw ring: {e:?}")))?;
+        o += n;
+    }
     if o != src.len() {
         return Err(ModelError(format!(
             "prefix snapshot size mismatch: read {} of {}",
@@ -367,9 +504,16 @@ impl BackendSession for NvSession {
         // collect raw (ptr, bytes) first: memset works on bytes regardless of
         // the element type, and this avoids borrowing self twice
         let mut bufs: Vec<(cuda_core::sys::CUdeviceptr, usize)> = Vec::new();
-        for (k, v) in self.kv.iter() {
-            bufs.push((k.cu_deviceptr(), k.num_bytes()));
-            bufs.push((v.cu_deviceptr(), v.num_bytes()));
+        for l in self.kv.iter() {
+            match &l.storage {
+                KvStorage::Device { k, v } => {
+                    bufs.push((k.cu_deviceptr(), k.num_bytes()));
+                    bufs.push((v.cu_deviceptr(), v.num_bytes()));
+                }
+                KvStorage::Host { ring, .. } => {
+                    bufs.push((ring.cu_deviceptr(), ring.num_bytes()));
+                }
+            }
         }
         for (keys, blocks) in self.indexer.iter() {
             bufs.push((keys.cu_deviceptr(), keys.num_bytes()));
@@ -391,6 +535,8 @@ impl BackendSession for NvSession {
         }
         self.ple_toks.clear();
         self.pos = 0;
+        self.kv_ring_start = u32::MAX;
+        self.kv_ring_end = 0;
         if let Some(p) = &mut self.prefix {
             p.clear_metadata();
         }

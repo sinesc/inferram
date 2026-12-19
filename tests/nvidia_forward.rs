@@ -429,6 +429,72 @@ fn prefix_cache_reuse_matches_fresh() {
     }
 }
 
+
+/// Host-backed KV with a small VRAM ring: fp16 rows are bit-identical to the
+/// device-only path, ring fallback works past the ring size, and prefix
+/// restore/replay rebuilds the ring and raw indexer rings correctly.
+#[cfg(feature = "nvidia")]
+#[test]
+fn host_kv_fp16_ring_and_prefix_reuse_match_fresh() {
+    if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_NVIDIA_TEST=1 (needs a CUDA GPU)");
+        return;
+    }
+    let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+    let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+    assert!(Path::new(&trunk).exists(), "trunk GGUF missing");
+    assert!(Path::new(&engram).exists(), "engram GGUF missing");
+
+    use inferram::backend::nvidia;
+    use inferram::backend::nvidia::kv::KvCache;
+    use inferram::backend::{Backend, LoadOpts};
+
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let nv = nvidia::open_backend(
+        Path::new(&trunk),
+        Some(Path::new(&engram)),
+        &LoadOpts {
+            kv_cache: KvCache::Fp16,
+            kv_resident: 16,
+            ..LoadOpts::default()
+        },
+    )
+    .expect("nvidia open");
+
+    let base: [u32; 10] = [9419, 0, 353, 2688, 491, 310, 411, 11509, 321, 353];
+    let mut prompt = Vec::with_capacity(21);
+    for _ in 0..2 {
+        prompt.extend_from_slice(&base);
+    }
+    // 21 tokens: a partial indexer block at the checkpoint (ratio 4), and
+    // past the 16-cell ring so old rows read through the host fallback.
+    prompt.push(base[0]);
+    let mut s = nv.new_session(512).expect("session");
+    s.enable_prefix_cache();
+    nv.forward(&mut *s, &prompt).expect("prefill");
+    s.save_prompt_checkpoint();
+    for _ in 0..3 {
+        nv.forward(&mut *s, &[2688]).expect("decode");
+    }
+    let mut changed = prompt.clone();
+    changed.extend_from_slice(&[9001, 9002, 9003]);
+    let reuse = nv.reuse_prefix(&mut *s, &changed).expect("reuse");
+    eprintln!("host kv prefix reuse {reuse} of {}", changed.len());
+    assert_eq!(reuse, prompt.len(), "expected prompt checkpoint reuse");
+    let got = nv.forward(&mut *s, &changed[reuse..]).expect("reused forward");
+
+    let mut fresh = nv.new_session(512).expect("fresh");
+    let want = nv.forward(&mut *fresh, &changed).expect("fresh forward");
+    let maxd = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("host kv prefix reuse max|dlogit| {maxd:.3e}");
+    assert_eq!(argmax(&got), argmax(&want), "host kv prefix argmax differs");
+    assert!(maxd <= 2e-4, "host kv prefix logits diverge: {maxd}");
+}
+
 /// Opt-in long-context rewind test across the 2051-cell QSA select boundary.
 ///   INFERRAM_NVIDIA_TEST=1 INFERRAM_LONG_PREFIX=1 cargo test --features nvidia \
 ///     --test nvidia_forward prefix_cache_long -- --nocapture

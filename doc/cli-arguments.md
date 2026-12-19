@@ -20,12 +20,14 @@ These are accepted by `forward`, `generate` and `serve`.
 | `--weights <file.gguf>` | *(required)* | Trunk GGUF file (the model shards). |
 | `--engram <file.gguf>` | none | Engram (PLE n-gram table) GGUF. Required when the model has PLE layers. |
 | `--backend cpu\|nvidia` | `cpu` | Compute backend. `nvidia` needs a build with `--features nvidia` and a CUDA GPU. One backend per process. |
-| `--ctx <N>` | `16384` | Context window in positions. Capped to what the backend/artifact allows (up to the model's `context_length`). On `nvidia`, session buffers scale with this and shrink the expert cache: `262144` costs ~6.8 GiB and leaves only ~62 expert slots/layer (heavy re-uploading, slower decode); `<= 65536` keeps ~129+ slots and `<= 32768` keeps ~140. Use the smallest `--ctx` the workload needs. |
+| `--ctx <N>` | `16384` | Context window in positions. Capped to what the backend/artifact allows (up to the model's `context_length`). On `nvidia`, when `--ctx` exceeds `--kv-resident` the full-context KV lives in pinned host RAM and only a sliding VRAM ring stays on the card, so large contexts no longer starve the expert cache; host RAM use is about 5.2 GiB int8 / 10.3 GiB fp16 at 512k and 10.3 / 20.6 GiB at 1M. |
 | `--prefill-batch <N>` | 256 (cpu) / 512 (nvidia) | Tokens per prefill chunk. Larger = more throughput, more memory. |
 | `--threads <N>` | physical cores | Size of the worker thread pool. The default (physical cores, SMT siblings counted once) is usually fastest; lower it to leave cores free. |
 | `--vram-reserve-mib <N>` | `512` | *(nvidia)* MiB of VRAM left unallocated for the driver/other processes. |
 | `--expert-profile <file>` | none | *(nvidia)* Routing-frequency profile that drives background expert prefill. A missing file on first run is normal, not an error. |
 | `--expert-prefill on\|off` | `on` | *(nvidia)* Stream profile-ranked experts into VRAM on the copy stream during decode. |
+| `--kv-cache auto\|fp16\|int8` | `auto` | *(nvidia)* KV cache format. `auto` uses fp16 for device-only sessions (`--ctx <= --kv-resident`) and int8 for host-backed sessions (`--ctx > --kv-resident`). |
+| `--kv-resident <N>` | `32768` | *(nvidia)* Number of most-recent KV cells kept in a VRAM ring per full-attention layer when the session is host-backed. Must be a power of two. Larger = fewer host KV reads, more VRAM. |
 
 ## serve
 

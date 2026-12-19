@@ -35,7 +35,8 @@ use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::graph::TokenGraph;
 use crate::backend::nvidia::kernels::NvKernels;
-use crate::backend::nvidia::session::{n_blocks, NvSession};
+use crate::backend::nvidia::kv::{self, KvFormat};
+use crate::backend::nvidia::session::{KvStorage, NvSession, n_blocks};
 use crate::backend::nvidia::weights::NvWeights;
 use crate::backend::qsa_select;
 use crate::backend::R;
@@ -59,6 +60,8 @@ pub const DS_TOK: usize = 0;
 pub const DS_POS: usize = 1;
 pub const DS_SEQ: usize = 2;
 pub const DS_HEAD_BASE: usize = 3;
+pub const DS_KV_RING_START: usize = 4;
+pub const DS_KV_RING_END: usize = 5;
 pub const DS_WORDS: usize = 8;
 
 /// Dense-regime limit for a model: the smallest causal length at which any
@@ -990,6 +993,23 @@ fn begin_decode_token(
         st[DS_POS] = sess.pos as u32;
         st[DS_SEQ] = seq;
         st[DS_HEAD_BASE] = head_base;
+        if sess.kv_host_backed {
+            let pos = sess.pos as u32;
+            let (rs, re) = kv::ring_range_after(
+                sess.kv_ring_start,
+                sess.kv_ring_end,
+                pos,
+                1,
+                sess.kv_resident as u32,
+            );
+            sess.kv_ring_start = rs;
+            sess.kv_ring_end = re;
+            st[DS_KV_RING_START] = rs;
+            st[DS_KV_RING_END] = re;
+        } else {
+            st[DS_KV_RING_START] = 0;
+            st[DS_KV_RING_END] = 0;
+        }
     }
     unsafe {
         cuda_core::memory::memcpy_htod_async(
@@ -1441,7 +1461,7 @@ fn attn_pre(
             StepMode::CaptureDense => {
                 // graph-captured dense sequence: fixed-argument, state-driven kernels
                 let (keys_buf, blocks_buf) = &mut sess.indexer[idx_slot];
-                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, dim as u32)?;
+                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, ratio as u32, dim as u32)?;
                 k.indexer_pool_state(
                     gpu,
                     keys_buf,
@@ -1459,7 +1479,7 @@ fn attn_pre(
             }
             StepMode::CaptureSelect => {
                 let (keys_buf, blocks_buf) = &mut sess.indexer[idx_slot];
-                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, dim as u32)?;
+                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, ratio as u32, dim as u32)?;
                 k.indexer_pool_state(
                     gpu,
                     keys_buf,
@@ -1518,17 +1538,19 @@ fn attn_pre(
             }
             StepMode::Eager => {
                 let (keys, blocks) = &sess.indexer[idx_slot];
-                // store the raw key at `pos` (no norm, no rope - the reference caches it raw)
+                // store the raw key at its ring slot (no norm, no rope - the reference caches it raw)
+                let slot = pos % ratio;
                 unsafe {
                     cuda_core::memory::memcpy_dtod_async(
-                        keys.cu_deviceptr() + (pos * dim * 4) as u64,
+                        keys.cu_deviceptr() + (slot * dim * 4) as u64,
                         s.idx_k.cu_deviceptr(),
                         dim * 4,
                         gpu.stream.cu_stream(),
                     )
                 }
                 .map_err(|e| ModelError(format!("indexer key store: {e:?}")))?;
-                // a block that just completed is pooled once, into blocks[n_full - 1]
+                // a block that just completed is pooled once, into blocks[n_full - 1];
+                // the ring holds the block's rows 0..ratio in order
                 if n_cached.is_multiple_of(ratio) {
                     let blk = n_cached / ratio - 1;
                     k.indexer_pool(
@@ -1537,8 +1559,8 @@ fn attn_pre(
                         k_norm,
                         blocks.cu_deviceptr() + (blk * dim * 4) as u64,
                         dim,
-                        (n_cached - ratio) as u32,
-                        n_cached as u32,
+                        0,
+                        ratio as u32,
                         dim as u32,
                         a.rms_eps,
                         w.theta_scale,
@@ -1572,14 +1594,16 @@ fn attn_pre(
                     // block that matures on the next multiple of the ratio)
                     let n_full = n_cached / ratio;
                     if !n_cached.is_multiple_of(ratio) {
+                        let rows = n_cached / ratio * ratio;
+                        let rows = (n_cached - rows) as u32;
                         k.indexer_pool(
                             gpu,
                             keys,
                             k_norm,
                             blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
                             dim,
-                            (n_full * ratio) as u32,
-                            n_cached as u32,
+                            0,
+                            rows,
                             dim as u32,
                             a.rms_eps,
                             w.theta_scale,
@@ -1657,18 +1681,51 @@ fn attn_pre(
         a.n_head_kv as u32,
     )?;
 
-    // KV append (f16)
-    let (kbuf, vbuf) = &mut sess.kv[kv_slot];
-    k.kv_append(
-        gpu,
-        &s.kn_a,
-        &s.vv_a,
-        kbuf,
-        vbuf,
-        &s.state,
-        a.n_head_kv as u32,
-        a.head_dim as u32,
-    )?;
+    // KV append: device f16 or host-backed row storage
+    let format = sess.kv_format;
+    let mask = sess.kv_ring_mask;
+    let layer = &mut sess.kv[kv_slot];
+    match &mut layer.storage {
+        KvStorage::Device { k: kbuf, v: vbuf } => {
+            k.kv_append(
+                gpu,
+                &s.kn_a,
+                &s.vv_a,
+                kbuf,
+                vbuf,
+                &s.state,
+                a.n_head_kv as u32,
+                a.head_dim as u32,
+            )?;
+        }
+        KvStorage::Host { host, ring } => {
+            if format == KvFormat::Int8 {
+                k.kv_append_host_q8_state(
+                    gpu,
+                    &s.kn_a,
+                    &s.vv_a,
+                    host,
+                    ring,
+                    &s.state,
+                    a.n_head_kv as u32,
+                    a.head_dim as u32,
+                    mask,
+                )?;
+            } else {
+                k.kv_append_host_f16_state(
+                    gpu,
+                    &s.kn_a,
+                    &s.vv_a,
+                    host,
+                    ring,
+                    &s.state,
+                    a.n_head_kv as u32,
+                    a.head_dim as u32,
+                    mask,
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1740,21 +1797,41 @@ fn attn_post(
     let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
     let width = a.indexer_top_k + ratio.saturating_sub(1);
     let n_attend = if select { width as u32 } else { 0u32 };
-    let (kbuf, vbuf) = &mut sess.kv[kv_slot];
     let cell_buf = if select { &s.cells } else { &s.cells_empty };
-    k.attend_dense(
-        gpu,
-        &s.qg,
-        kbuf,
-        vbuf,
-        cell_buf,
-        &mut s.attn_gated,
-        &s.state,
-        n_attend,
-        a.n_head as u32,
-        a.n_head_kv as u32,
-        a.gqa_group as u32,
-    )?;
+    match &sess.kv[kv_slot].storage {
+        KvStorage::Device { k: kbuf, v: vbuf } => {
+            k.attend_dense(
+                gpu,
+                &s.qg,
+                kbuf,
+                vbuf,
+                cell_buf,
+                &mut s.attn_gated,
+                &s.state,
+                n_attend,
+                a.n_head as u32,
+                a.n_head_kv as u32,
+                a.gqa_group as u32,
+            )?;
+        }
+        KvStorage::Host { host, ring } => {
+            k.attend_dense_host(
+                gpu,
+                &s.qg,
+                host,
+                ring,
+                cell_buf,
+                &mut s.attn_gated,
+                &s.state,
+                n_attend,
+                a.n_head as u32,
+                a.n_head_kv as u32,
+                a.gqa_group as u32,
+                sess.kv_ring_mask,
+                sess.kv_format.as_u32(),
+            )?;
+        }
+    }
 
     // output projection
     k.q8_gemv(

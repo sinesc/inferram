@@ -78,6 +78,10 @@ fn main() -> ExitCode {
             eprintln!("    normal first run and is not an error.");
             eprintln!("  --expert-prefill on|off (nvidia only, default on) streams profile-ranked");
             eprintln!("    experts into VRAM on the copy stream during decode.");
+            eprintln!("  --kv-cache auto|fp16|int8 (nvidia only, default auto): fp16 for");
+            eprintln!("    device-only sessions, int8 for host-backed sessions.");
+            eprintln!("  --kv-resident N (nvidia only, default 32768, power of two): recent KV");
+            eprintln!("    cells kept in a VRAM ring; full-context KV lives in pinned host RAM.");
             ExitCode::FAILURE
         }
     }
@@ -276,6 +280,8 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
+    let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
+    let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
 
     let mut i = 0;
     while i < args.len() {
@@ -332,6 +338,22 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--kv-cache" => match next(&mut i).and_then(|s| {
+                inferram::backend::nvidia::kv::KvCache::parse(&s)
+            }) {
+                Some(v) => kv_cache_opt = v,
+                None => {
+                    eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--kv-resident" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => kv_resident = n,
+                None => {
+                    eprintln!("ERROR: --kv-resident expects a positive power-of-two integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--topk" => match next(&mut i).and_then(|s| s.parse().ok()) {
                 Some(n) => topk = n,
                 None => {
@@ -381,6 +403,8 @@ fn cmd_forward(args: &[String]) -> ExitCode {
             vram_reserve_mib,
             expert_profile: expert_profile.clone(),
             expert_prefill,
+            kv_cache: kv_cache_opt,
+            kv_resident,
         },
     ) {
         Ok(m) => m,
@@ -506,6 +530,8 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
+    let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
+    let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
 
     let mut i = 0;
     while i < args.len() {
@@ -622,6 +648,22 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--kv-cache" => match next(&mut i).and_then(|s| {
+                inferram::backend::nvidia::kv::KvCache::parse(&s)
+            }) {
+                Some(v) => kv_cache_opt = v,
+                None => {
+                    eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--kv-resident" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => kv_resident = n,
+                None => {
+                    eprintln!("ERROR: --kv-resident expects a positive power-of-two integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--threads" => match next(&mut i).and_then(|s| s.parse().ok()) {
                 Some(n) => threads = Some(n),
                 None => {
@@ -676,6 +718,8 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             vram_reserve_mib,
             expert_profile: expert_profile.clone(),
             expert_prefill,
+            kv_cache: kv_cache_opt,
+            kv_resident,
         },
     ) {
         Ok(m) => m,
@@ -934,6 +978,8 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
+    let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
+    let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
     let mut threads: Option<usize> = None;
     let mut prefix_cache = true;
@@ -1009,6 +1055,22 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 Some("off") | Some("0") => expert_prefill = false,
                 _ => {
                     eprintln!("ERROR: --expert-prefill expects on or off");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--kv-cache" => match next(&mut i).and_then(|s| {
+                inferram::backend::nvidia::kv::KvCache::parse(&s)
+            }) {
+                Some(v) => kv_cache_opt = v,
+                None => {
+                    eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--kv-resident" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => kv_resident = n,
+                None => {
+                    eprintln!("ERROR: --kv-resident expects a positive power-of-two integer");
                     return ExitCode::FAILURE;
                 }
             },
@@ -1116,6 +1178,8 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             vram_reserve_mib,
             expert_profile: expert_profile.clone(),
             expert_prefill,
+            kv_cache: kv_cache_opt,
+            kv_resident,
         },
     ) {
         Ok(m) => m,
