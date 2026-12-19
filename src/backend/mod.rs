@@ -11,6 +11,7 @@ use crate::backend::cpu::model::ModelError;
 pub mod cpu;
 pub mod layout;
 pub mod nvidia;
+pub mod prefix;
 pub mod qsa_select;
 
 pub type R<T> = Result<T, ModelError>;
@@ -40,6 +41,19 @@ impl BackendKind {
 /// implementations downcast the session in their `Backend::forward`.
 pub trait BackendSession: std::any::Any + Send {
     fn reset(&mut self);
+
+    /// Allocate the host prefix-checkpoint rings and start recording the token
+    /// history. Called once by the server worker; the default keeps the cache
+    /// disabled (CLI paths and tests pay nothing).
+    fn enable_prefix_cache(&mut self) {}
+
+    /// Save the current position as a prompt-boundary checkpoint.
+    fn save_prompt_checkpoint(&mut self) {}
+
+    /// One diagnostic line for INFERRAM_STATS (None without a prefix cache).
+    fn prefix_stats(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A loaded model plus the compute it performs on it. Weight placement
@@ -55,6 +69,14 @@ pub trait Backend: Send + Sync {
     /// Run `tokens` (non-empty), advancing the session state; returns the
     /// logits of the last token.
     fn forward(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<f32>>;
+    /// Restore `sess` to the longest prefix of `tokens` already in its token
+    /// history and return that length (always < tokens.len(), so the caller
+    /// still forwards at least one token for logits). Default: reset, reuse 0.
+    fn reuse_prefix(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<usize> {
+        let _ = tokens;
+        sess.reset();
+        Ok(0)
+    }
     /// Optional one-line-per-entry diagnostic (printed by `generate` when
     /// INFERRAM_STATS=1). Backends without counters return None.
     fn stats_lines(&self) -> Option<Vec<String>> {

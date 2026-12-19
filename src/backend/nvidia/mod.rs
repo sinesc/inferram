@@ -16,6 +16,8 @@ use std::path::Path;
 
 #[cfg(feature = "nvidia")]
 use crate::arch::Arch;
+#[cfg(feature = "nvidia")]
+use crate::backend::prefix;
 use crate::backend::{Backend, LoadOpts, R};
 #[cfg(feature = "nvidia")]
 use crate::backend::{BackendKind, BackendSession};
@@ -201,6 +203,7 @@ impl Backend for NvidiaBackend {
                     res = Err(e);
                     break;
                 }
+                s.prefix_after_forward(&tokens[i..end]);
                 last_bt = end - i;
                 pos += end - i;
                 i = end;
@@ -227,7 +230,10 @@ impl Backend for NvidiaBackend {
                     &mut scratch,
                 );
                 match fwd.forward_token(s, tok) {
-                    Ok(l) => last = l,
+                    Ok(l) => {
+                        last = l;
+                        s.prefix_after_forward(&[tok]);
+                    }
                     Err(e) => {
                         res = Err(e);
                         break;
@@ -242,6 +248,43 @@ impl Backend for NvidiaBackend {
         res?;
         Ok(last)
     }
+
+    fn reuse_prefix(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<usize> {
+        let any: &mut dyn std::any::Any = sess;
+        let Some(s) = any.downcast_mut::<session::NvSession>() else {
+            sess.reset();
+            return Ok(0);
+        };
+        if s.prefix.is_none() {
+            s.reset();
+            return Ok(0);
+        }
+        let action = {
+            let cache = s.prefix.as_mut().expect("prefix cache");
+            prefix::plan(cache, tokens, s.pos)
+        };
+        match action {
+            prefix::Action::AlreadyAt { target } => Ok(target),
+            prefix::Action::Reset => {
+                s.reset();
+                Ok(0)
+            }
+            prefix::Action::Restore {
+                target,
+                slot,
+                ckpt_pos,
+                replay,
+            } => {
+                let n_prev = self.weights.arch.ple_ngram.saturating_sub(1);
+                s.restore_checkpoint(slot, ckpt_pos, n_prev)?;
+                if !replay.is_empty() {
+                    let _ = self.forward(sess, &replay)?;
+                }
+                Ok(target)
+            }
+        }
+    }
+
     fn persist(&self) -> crate::backend::R<()> {
         match self.profile_path.as_deref() {
             Some(p) => self.weights.save_expert_profile(std::path::Path::new(p)),

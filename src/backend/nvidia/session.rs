@@ -2,14 +2,16 @@
 //! state + conv history, QSA indexer caches, PLE conv history. Mirrors the
 //! CPU `Session` layout exactly; all buffers live in VRAM and are zeroed.
 
+use std::ffi::c_void;
 use std::sync::Arc;
 
-use cuda_core::{DeviceBuffer, Stream};
+use cuda_core::{DeviceBuffer, IntoResult, Stream};
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::graph::TokenGraph;
+use crate::backend::prefix::{self, PrefixCache};
 use crate::backend::BackendSession;
 use crate::backend::R;
 /// Total VRAM bytes a session of `cap` positions needs (for budget
@@ -68,6 +70,10 @@ pub struct NvSession {
     /// set when capture failed; this session stays on the eager path
     pub graph_disabled: bool,
     stream: Arc<Stream>,
+    ctx: Arc<cuda_core::CudaContext>,
+    /// conversation-local prefix cache (None unless the server enabled it)
+    pub prefix: Option<PrefixCache>,
+    prefix_state_elems: usize,
 }
 
 impl NvSession {
@@ -165,8 +171,187 @@ impl NvSession {
             segment_graphs: Vec::new(),
             graph_disabled: false,
             stream: Arc::clone(&gpu.stream),
+            ctx: Arc::clone(&gpu.ctx),
+            prefix: None,
+            prefix_state_elems: prefix::state_elems(arch),
         })
     }
+
+    pub fn checkpoint_snapshot(&mut self, prompt: bool) {
+        let pos = self.pos;
+        let NvSession {
+            prefix,
+            ssm,
+            ple_hist,
+            stream,
+            ctx,
+            ..
+        } = self;
+        let Some(cache) = prefix.as_mut() else {
+            return;
+        };
+        let idx = cache.reserve(prompt, pos);
+        let data = cache.slot_data_mut(idx);
+        match capture_recurrent_state(stream, ctx, ssm, ple_hist, data) {
+            Ok(()) => cache.commit(idx, pos, prompt),
+            Err(e) => eprintln!("nvidia prefix checkpoint failed: {e}"),
+        }
+    }
+
+    pub fn prefix_after_forward(&mut self, chunk: &[u32]) {
+        let pos = self.pos;
+        let due = match self.prefix.as_mut() {
+            Some(cache) => {
+                cache.record_tokens(chunk);
+                cache.due_rolling(pos)
+            }
+            None => false,
+        };
+        if due {
+            self.checkpoint_snapshot(false);
+        }
+    }
+
+    /// Restore the recurrent/PLE state and position metadata from a reserved
+    /// snapshot slot, then truncate the token history to that position.
+    pub fn restore_checkpoint(&mut self, slot: usize, ckpt_pos: usize, n_prev: usize) -> R<()> {
+        let NvSession {
+            prefix,
+            ssm,
+            ple_hist,
+            stream,
+            ctx,
+            pos,
+            ple_toks,
+            ..
+        } = self;
+        let cache = prefix.as_mut().expect("prefix cache");
+        restore_recurrent_state(stream, ctx, ssm, ple_hist, &cache.slots[slot].data)?;
+        *pos = ckpt_pos;
+        ple_toks.clear();
+        let start = ckpt_pos.saturating_sub(n_prev);
+        for &t in &cache.history[start..ckpt_pos] {
+            ple_toks.push_back(t);
+        }
+        cache.restore_meta(ckpt_pos);
+        Ok(())
+    }
+}
+
+fn capture_recurrent_state(
+    stream: &Arc<Stream>,
+    ctx: &Arc<cuda_core::CudaContext>,
+    ssm: &[(DeviceBuffer<f32>, DeviceBuffer<f32>)],
+    ple_hist: &DeviceBuffer<f32>,
+    out: &mut [f32],
+) -> R<()> {
+    stream
+        .synchronize()
+        .map_err(|e| ModelError(format!("prefix snapshot sync: {e:?}")))?;
+    ctx.bind_to_thread()
+        .map_err(|e| ModelError(format!("prefix snapshot bind: {e:?}")))?;
+    use cuda_core::sys as cb;
+    let mut o = 0usize;
+    for (state, conv) in ssm {
+        for buf in [state, conv] {
+            let n = buf.len();
+            if o + n > out.len() {
+                return Err(ModelError("prefix snapshot buffer too small".into()));
+            }
+            let r = unsafe {
+                cb::cuMemcpyDtoH_v2(
+                    out[o..].as_mut_ptr() as *mut c_void,
+                    buf.cu_deviceptr(),
+                    n * std::mem::size_of::<f32>(),
+                )
+            };
+            r.result()
+                .map_err(|e| ModelError(format!("prefix snapshot d2h: {e:?}")))?;
+            o += n;
+        }
+    }
+    let n = ple_hist.len();
+    if o + n > out.len() {
+        return Err(ModelError("prefix snapshot buffer too small (ple)".into()));
+    }
+    if n > 0 {
+        let r = unsafe {
+            cb::cuMemcpyDtoH_v2(
+                out[o..].as_mut_ptr() as *mut c_void,
+                ple_hist.cu_deviceptr(),
+                n * std::mem::size_of::<f32>(),
+            )
+        };
+        r.result()
+            .map_err(|e| ModelError(format!("prefix snapshot d2h ple: {e:?}")))?;
+        o += n;
+    }
+    if o != out.len() {
+        return Err(ModelError(format!(
+            "prefix snapshot size mismatch: wrote {} of {}",
+            o,
+            out.len()
+        )));
+    }
+    Ok(())
+}
+
+fn restore_recurrent_state(
+    stream: &Arc<Stream>,
+    ctx: &Arc<cuda_core::CudaContext>,
+    ssm: &mut [(DeviceBuffer<f32>, DeviceBuffer<f32>)],
+    ple_hist: &mut DeviceBuffer<f32>,
+    src: &[f32],
+) -> R<()> {
+    stream
+        .synchronize()
+        .map_err(|e| ModelError(format!("prefix restore sync: {e:?}")))?;
+    ctx.bind_to_thread()
+        .map_err(|e| ModelError(format!("prefix restore bind: {e:?}")))?;
+    use cuda_core::sys as cb;
+    let mut o = 0usize;
+    for (state, conv) in ssm.iter_mut() {
+        for buf in [&mut *state, &mut *conv] {
+            let n = buf.len();
+            if o + n > src.len() {
+                return Err(ModelError("prefix snapshot source too small".into()));
+            }
+            let r = unsafe {
+                cb::cuMemcpyHtoD_v2(
+                    buf.cu_deviceptr(),
+                    src[o..].as_ptr() as *const c_void,
+                    n * std::mem::size_of::<f32>(),
+                )
+            };
+            r.result()
+                .map_err(|e| ModelError(format!("prefix restore h2d: {e:?}")))?;
+            o += n;
+        }
+    }
+    let n = ple_hist.len();
+    if o + n > src.len() {
+        return Err(ModelError("prefix snapshot source too small (ple)".into()));
+    }
+    if n > 0 {
+        let r = unsafe {
+            cb::cuMemcpyHtoD_v2(
+                ple_hist.cu_deviceptr(),
+                src[o..].as_ptr() as *const c_void,
+                n * std::mem::size_of::<f32>(),
+            )
+        };
+        r.result()
+            .map_err(|e| ModelError(format!("prefix restore h2d ple: {e:?}")))?;
+        o += n;
+    }
+    if o != src.len() {
+        return Err(ModelError(format!(
+            "prefix snapshot size mismatch: read {} of {}",
+            o,
+            src.len()
+        )));
+    }
+    Ok(())
 }
 
 impl Drop for NvSession {
@@ -206,5 +391,25 @@ impl BackendSession for NvSession {
         }
         self.ple_toks.clear();
         self.pos = 0;
+        if let Some(p) = &mut self.prefix {
+            p.clear_metadata();
+        }
+    }
+
+    fn enable_prefix_cache(&mut self) {
+        if self.prefix.is_none() {
+            match PrefixCache::new(self.prefix_state_elems) {
+                Some(c) => self.prefix = Some(c),
+                None => eprintln!("nvidia prefix cache: host allocation failed; disabled"),
+            }
+        }
+    }
+
+    fn save_prompt_checkpoint(&mut self) {
+        self.checkpoint_snapshot(true);
+    }
+
+    fn prefix_stats(&self) -> Option<String> {
+        self.prefix.as_ref().map(|p| p.stats_line())
     }
 }

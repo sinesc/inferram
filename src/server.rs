@@ -135,22 +135,15 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
     let ids: Vec<u32> = job.prompt_ids.clone();
     let prompt_tokens = ids.len();
 
-    // The worker owns ONE session and serves every request with it. Resetting
-    // here is what makes requests independent: the client re-sends the whole
-    // conversation each turn, so without a reset the new prompt would be
-    // appended after the previous turn's tokens and the model would literally
-    // see the same message twice plus stale KV/SSM state in front of it.
-    sess.reset();
-
-    // thinking enabled -> the generation prompt ends inside a think block, so
-    // everything up to the close tag is reasoning
-    let start_in_think = tok
-        .token_id(template::THINK_O)
-        .is_some_and(|t| ids.last().copied() == Some(t));
-
-    let mut logits = match model.forward(sess, &ids) {
-        Ok(l) => l,
+    // The worker owns ONE session and serves every request with it. The
+    // client re-sends the whole conversation each turn, so reuse the common
+    // token prefix instead of resetting (which would re-prefill the entire
+    // history on every turn). A non-matching conversation falls back to a
+    // reset and a full prefill inside `reuse_prefix`.
+    let reuse = match model.reuse_prefix(sess, &ids) {
+        Ok(k) => k.min(ids.len().saturating_sub(1)),
         Err(e) => {
+            sess.reset();
             let _ = out.send(Out::Failed {
                 message: e.to_string(),
                 text: String::new(),
@@ -162,6 +155,29 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
             return;
         }
     };
+
+    // thinking enabled -> the generation prompt ends inside a think block, so
+    // everything up to the close tag is reasoning
+    let start_in_think = tok
+        .token_id(template::THINK_O)
+        .is_some_and(|t| ids.last().copied() == Some(t));
+
+    let mut logits = match model.forward(sess, &ids[reuse..]) {
+        Ok(l) => l,
+        Err(e) => {
+            sess.reset();
+            let _ = out.send(Out::Failed {
+                message: e.to_string(),
+                text: String::new(),
+                reasoning: String::new(),
+                prompt_tokens,
+                completion_tokens: 0,
+                tool_calls: Vec::new(),
+            });
+            return;
+        }
+    };
+    sess.save_prompt_checkpoint();
 
     let mut generated = 0usize;
     let mut ans = template::AnswerStream::new(tok, start_in_think);
@@ -244,6 +260,7 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
                 // finish() flushes a half-emitted character into the stored
                 // text, so read the complete strings after it.
                 let _ = ans.finish();
+                sess.reset();
                 let _ = out.send(Out::Failed {
                     message: e.to_string(),
                     text: ans.content().to_string(),
@@ -996,6 +1013,9 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
                 return;
             }
         };
+        if std::env::var("INFERRAM_PREFIX_CACHE").ok().as_deref() != Some("0") {
+            sess.enable_prefix_cache();
+        }
         while let Ok(job) = job_rx.recv() {
             // A panicking job must not take the worker down with it: if it did,
             // the connection thread would see its delta channel close with no
@@ -1021,7 +1041,8 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
                     completion_tokens: 0,
                     tool_calls: Vec::new(),
                 });
-                // the session may have been left mid-turn; the next job resets it
+                // the session may have been left mid-turn
+                sess.reset();
             }
             // per-request counters: the VRAM/cache numbers are what tell a
             // truncated answer (cache pressure, context exhausted) apart from a
@@ -1032,6 +1053,9 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
                     for l in lines {
                         eprintln!("stats: {l}");
                     }
+                }
+                if let Some(line) = sess.prefix_stats() {
+                    eprintln!("stats: {line}");
                 }
             }
         }

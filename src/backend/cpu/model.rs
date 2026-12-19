@@ -17,6 +17,7 @@ use std::path::Path;
 
 use crate::arch::Arch;
 use crate::backend::cpu::kernels::{self, rms_scale};
+use crate::backend::prefix::{self, PrefixCache};
 use crate::dequant::{dequant_tensor, fp32_to_fp16};
 use crate::gguf::{GgufFile, TensorInfo};
 
@@ -569,6 +570,9 @@ pub struct Session {
     /// most recent (ple_ngram-1) tokens, oldest first
     ple_toks: std::collections::VecDeque<u32>,
     pub pos: usize,
+    /// conversation-local prefix cache (None unless the server enabled it)
+    pub prefix: Option<PrefixCache>,
+    prefix_state_elems: usize,
 }
 
 impl Session {
@@ -619,6 +623,8 @@ impl Session {
             ple_hist,
             ple_toks: std::collections::VecDeque::new(),
             pos: 0,
+            prefix: None,
+            prefix_state_elems: prefix::state_elems(arch),
         })
     }
 
@@ -638,12 +644,125 @@ impl Session {
         self.ple_hist.iter_mut().for_each(|x| *x = 0.0);
         self.ple_toks.clear();
         self.pos = 0;
+        if let Some(p) = &mut self.prefix {
+            p.clear_metadata();
+        }
     }
+
+    fn checkpoint_snapshot(&mut self, prompt: bool) {
+        let pos = self.pos;
+        let Session {
+            prefix,
+            ssm,
+            ple_hist,
+            ..
+        } = self;
+        let Some(cache) = prefix.as_mut() else {
+            return;
+        };
+        let idx = cache.reserve(prompt, pos);
+        let data = cache.slot_data_mut(idx);
+        match capture_recurrent_state(ssm, ple_hist, data) {
+            Ok(()) => cache.commit(idx, pos, prompt),
+            Err(e) => eprintln!("cpu prefix checkpoint failed: {e}"),
+        }
+    }
+
+    fn prefix_after_forward(&mut self, chunk: &[u32]) {
+        let pos = self.pos;
+        let due = match self.prefix.as_mut() {
+            Some(cache) => {
+                cache.record_tokens(chunk);
+                cache.due_rolling(pos)
+            }
+            None => false,
+        };
+        if due {
+            self.checkpoint_snapshot(false);
+        }
+    }
+}
+
+fn capture_recurrent_state(ssm: &[SsmLayer], ple_hist: &[f32], out: &mut [f32]) -> R<()> {
+    let mut o = 0usize;
+    for l in ssm {
+        if o + l.state.len() > out.len() {
+            return err("prefix snapshot buffer too small (state)");
+        }
+        out[o..o + l.state.len()].copy_from_slice(&l.state);
+        o += l.state.len();
+        if o + l.conv.len() > out.len() {
+            return err("prefix snapshot buffer too small (conv)");
+        }
+        out[o..o + l.conv.len()].copy_from_slice(&l.conv);
+        o += l.conv.len();
+    }
+    if o + ple_hist.len() > out.len() {
+        return err("prefix snapshot buffer too small (ple)");
+    }
+    out[o..o + ple_hist.len()].copy_from_slice(ple_hist);
+    o += ple_hist.len();
+    if o != out.len() {
+        return err(format!(
+            "prefix snapshot size mismatch: wrote {} of {}",
+            o,
+            out.len()
+        ));
+    }
+    Ok(())
+}
+
+fn restore_recurrent_state(ssm: &mut [SsmLayer], ple_hist: &mut [f32], src: &[f32]) -> R<()> {
+    let mut o = 0usize;
+    for l in ssm.iter_mut() {
+        let sn = l.state.len();
+        if o + sn > src.len() {
+            return err("prefix snapshot source too small (state)");
+        }
+        l.state.copy_from_slice(&src[o..o + sn]);
+        o += sn;
+        let cn = l.conv.len();
+        if o + cn > src.len() {
+            return err("prefix snapshot source too small (conv)");
+        }
+        l.conv.copy_from_slice(&src[o..o + cn]);
+        o += cn;
+    }
+    if o + ple_hist.len() > src.len() {
+        return err("prefix snapshot source too small (ple)");
+    }
+    ple_hist.copy_from_slice(&src[o..o + ple_hist.len()]);
+    o += ple_hist.len();
+    if o != src.len() {
+        return err(format!(
+            "prefix snapshot size mismatch: read {} of {}",
+            o,
+            src.len()
+        ));
+    }
+    Ok(())
 }
 
 impl crate::backend::BackendSession for Session {
     fn reset(&mut self) {
         Session::reset(self)
+    }
+
+    fn enable_prefix_cache(&mut self) {
+        if self.prefix.is_none() {
+            match PrefixCache::new(self.prefix_state_elems) {
+                Some(c) => self.prefix = Some(c),
+                None => eprintln!("cpu prefix cache: host allocation failed; disabled"),
+            }
+        }
+    }
+
+    fn save_prompt_checkpoint(&mut self) {
+        self.checkpoint_snapshot(true);
+    }
+
+    fn prefix_stats(&self) -> Option<String> {
+        self.prefix.as_ref().map(|p| p.stats_line())
     }
 }
 
@@ -676,6 +795,64 @@ impl crate::backend::Backend for Model {
             .downcast_mut::<Session>()
             .ok_or_else(|| ModelError("cpu backend: wrong session type".into()))?;
         Model::forward(self, s, tokens)
+    }
+
+    fn reuse_prefix(
+        &self,
+        sess: &mut dyn crate::backend::BackendSession,
+        tokens: &[u32],
+    ) -> R<usize> {
+        let any: &mut dyn std::any::Any = sess;
+        let Some(s) = any.downcast_mut::<Session>() else {
+            sess.reset();
+            return Ok(0);
+        };
+        if s.prefix.is_none() {
+            s.reset();
+            return Ok(0);
+        }
+        let action = {
+            let cache = s.prefix.as_mut().expect("prefix cache");
+            prefix::plan(cache, tokens, s.pos)
+        };
+        match action {
+            prefix::Action::AlreadyAt { target } => Ok(target),
+            prefix::Action::Reset => {
+                s.reset();
+                Ok(0)
+            }
+            prefix::Action::Restore {
+                target,
+                slot,
+                ckpt_pos,
+                replay,
+            } => {
+                let n_prev = self.arch.ple_ngram.saturating_sub(1);
+                {
+                    let Session {
+                        prefix,
+                        ssm,
+                        ple_hist,
+                        ple_toks,
+                        pos,
+                        ..
+                    } = s;
+                    let cache = prefix.as_mut().expect("prefix cache");
+                    restore_recurrent_state(ssm, ple_hist, &cache.slots[slot].data)?;
+                    *pos = ckpt_pos;
+                    ple_toks.clear();
+                    let start = ckpt_pos.saturating_sub(n_prev);
+                    for &t in &cache.history[start..ckpt_pos] {
+                        ple_toks.push_back(t);
+                    }
+                    cache.restore_meta(ckpt_pos);
+                }
+                if !replay.is_empty() {
+                    let _ = Model::forward(self, s, &replay)?;
+                }
+                Ok(target)
+            }
+        }
     }
 }
 
@@ -748,6 +925,7 @@ impl Model {
         while i < tokens.len() {
             let end = (i + b).min(tokens.len());
             self.forward_chunk(sess, &tokens[i..end], end == tokens.len(), &mut mixed)?;
+            sess.prefix_after_forward(&tokens[i..end]);
             i = end;
         }
 

@@ -358,3 +358,152 @@ fn qsa_crossover_matches_cpu() {
         max_delta
     );
 }
+
+/// Prefix-cache reuse must leave the session in the same state as a fresh
+/// forward of the whole prompt. Short dense-regime case; the long QSA rewind
+/// case is opt-in below.
+#[cfg(feature = "nvidia")]
+#[test]
+fn prefix_cache_reuse_matches_fresh() {
+    if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_NVIDIA_TEST=1 (needs a CUDA GPU)");
+        return;
+    }
+    let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+    let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+    assert!(Path::new(&trunk).exists(), "trunk GGUF missing");
+    assert!(Path::new(&engram).exists(), "engram GGUF missing");
+
+    use inferram::backend::nvidia;
+    use inferram::backend::{Backend, LoadOpts};
+
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let nv = nvidia::open_backend(
+        Path::new(&trunk),
+        Some(Path::new(&engram)),
+        &LoadOpts::default(),
+    )
+    .expect("nvidia open");
+
+    let p: Vec<u32> = vec![248045, 8678, 198, 3313, 670, 498, 198, 248068, 248045, 8678];
+    let g: Vec<u32> = vec![3313, 670, 498, 198, 248068];
+    let q: Vec<u32> = vec![1017, 0, 59720, 233, 2500];
+
+    let mut s = nv.new_session(512).expect("session");
+    s.enable_prefix_cache();
+    nv.forward(&mut *s, &p).expect("prefill P");
+    s.save_prompt_checkpoint();
+    for &tok in &g {
+        nv.forward(&mut *s, &[tok]).expect("decode G");
+    }
+    let mut new_prompt = p.clone();
+    new_prompt.extend_from_slice(&q);
+    let reuse = nv.reuse_prefix(&mut *s, &new_prompt).expect("reuse prefix");
+    eprintln!("gpu reuse {reuse} of {}", new_prompt.len());
+    assert_eq!(reuse, p.len());
+    let got = nv
+        .forward(&mut *s, &new_prompt[reuse..])
+        .expect("reused suffix forward");
+
+    let mut fresh = nv.new_session(512).expect("fresh session");
+    let want = nv.forward(&mut *fresh, &new_prompt).expect("fresh forward");
+    let maxd = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("gpu prefix reuse max|dlogit| {maxd:.3e}");
+    assert_eq!(argmax(&got), argmax(&want), "prefix reuse argmax differs");
+    assert!(maxd <= 2e-4, "prefix reuse logits diverge: {maxd}");
+
+    // A decode after the reused prompt must still work through the captured
+    // graph path (if enabled).
+    let before = nv.weights().graph_launches();
+    let next = nv.forward(&mut *s, &[q[0]]).expect("decode after reuse");
+    assert!(next.iter().all(|x| x.is_finite()));
+    if inferram::backend::nvidia::forward::graph_enabled() {
+        assert!(
+            nv.weights().graph_launches() > before,
+            "decode after prefix reuse did not use the graph"
+        );
+    }
+}
+
+/// Opt-in long-context rewind test across the 2051-cell QSA select boundary.
+///   INFERRAM_NVIDIA_TEST=1 INFERRAM_LONG_PREFIX=1 cargo test --features nvidia \
+///     --test nvidia_forward prefix_cache_long -- --nocapture
+#[cfg(feature = "nvidia")]
+#[test]
+fn prefix_cache_long_rewind_matches_fresh() {
+    if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_NVIDIA_TEST=1 (needs a CUDA GPU)");
+        return;
+    }
+    if std::env::var("INFERRAM_LONG_PREFIX").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_LONG_PREFIX=1 (2060-token prompt)");
+        return;
+    }
+    let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+    let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+    assert!(Path::new(&trunk).exists(), "trunk GGUF missing");
+    assert!(Path::new(&engram).exists(), "engram GGUF missing");
+
+    use inferram::backend::nvidia;
+    use inferram::backend::{Backend, LoadOpts};
+
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let nv = nvidia::open_backend(
+        Path::new(&trunk),
+        Some(Path::new(&engram)),
+        &LoadOpts::default(),
+    )
+    .expect("nvidia open");
+
+    let base: [u32; 10] = [9419, 0, 353, 2688, 491, 310, 411, 11509, 321, 353];
+    let mut prompt: Vec<u32> = Vec::with_capacity(2060);
+    for _ in 0..206 {
+        prompt.extend_from_slice(&base);
+    }
+    let mut s = nv.new_session(4096).expect("session");
+    s.enable_prefix_cache();
+    nv.forward(&mut *s, &prompt).expect("long prefill");
+    s.save_prompt_checkpoint();
+    // Decode a few tokens so history is longer than the prompt, then ask for a
+    // shorter prefix (2053 is not a multiple of the QSA ratio 4).
+    for _ in 0..4 {
+        nv.forward(&mut *s, &[2688]).expect("decode");
+    }
+    let mut changed = prompt[..2053].to_vec();
+    changed.extend_from_slice(&[9001, 9002, 9003]);
+    let reuse = nv
+        .reuse_prefix(&mut *s, &changed)
+        .expect("long reuse prefix");
+    eprintln!("long gpu reuse {reuse} of {}", changed.len());
+    assert!((2048..=2053).contains(&reuse), "unexpected reuse {reuse}");
+    let got = nv
+        .forward(&mut *s, &changed[reuse..])
+        .expect("reused suffix");
+
+    let mut fresh = nv.new_session(4096).expect("fresh");
+    let want = nv
+        .forward(&mut *fresh, &changed)
+        .expect("fresh long forward");
+    let (mut d2, mut r2) = (0.0f64, 0.0f64);
+    for (g, w) in got.iter().zip(&want) {
+        let d = (*g - *w) as f64;
+        d2 += d * d;
+        r2 += (*w as f64) * (*w as f64);
+    }
+    let rel = (d2 / r2.max(1e-30)).sqrt();
+    eprintln!(
+        "long prefix reuse rms_rel {rel:.3e}, argmax {} vs {}",
+        argmax(&got),
+        argmax(&want)
+    );
+    assert_eq!(
+        argmax(&got),
+        argmax(&want),
+        "long prefix reuse argmax differs"
+    );
+    assert!(rel <= 0.2, "long prefix reuse rms_rel {rel} > 0.2");
+}
