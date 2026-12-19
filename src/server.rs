@@ -10,8 +10,10 @@
 //!
 //! Endpoints: `GET /health`, `GET /` (embedded web UI), `GET /v1/models`,
 //! `POST /v1/chat/completions` (SSE + JSON), `POST /v1/completions`.
-//! `tools` is recognised but returns 501 until the request path grows a test
-//! for it. `finish_reason` is `stop`, `length` or `error`, and a stream always
+//! `tools` renders the tools block and the model's tool-call turns come back
+//! as structured `tool_calls` with `finish_reason: "tool_calls"`; see
+//! dev/plans/tool-call-support-plan.md. `finish_reason` is `stop`,
+//! `tool_calls`, `length` or `error`, and a stream always
 //! ends with a finish chunk plus `[DONE]` - also when the engine failed, so a
 //! client can tell a truncation from a completed answer. `INFERRAM_STATS=1` logs
 //! the backend counters after every request.
@@ -28,6 +30,7 @@ use crate::backend::{Backend, BackendSession};
 use crate::sampler::SplitMix64;
 use crate::template::{self, ChatOpts, Message};
 use crate::tokenizer::Tokenizer;
+use crate::toolcall::ParsedCall;
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -61,14 +64,18 @@ struct Job {
 enum Out {
     /// one decoded step; at most one field is non-empty
     Delta { reasoning: String, content: String },
+    /// one completed tool call (its open and close tags were sampled)
+    ToolCall { call: ParsedCall },
     Finished {
         text: String,
         reasoning: String,
         prompt_tokens: usize,
         completion_tokens: usize,
-        /// OpenAI finish_reason: "stop" (stop token or stop string) or
-        /// "length" (max_tokens reached while the model still had more to say)
+        /// OpenAI finish_reason: "stop" (stop token or stop string),
+        /// "tool_calls" (at least one tool call completed), or "length"
+        /// (max_tokens reached while the model still had more to say)
         finish: &'static str,
+        tool_calls: Vec<ParsedCall>,
     },
     /// The engine stopped the job with an error (context exhausted, a device
     /// allocation failure, ...). Whatever was decoded before it is kept: an
@@ -81,6 +88,7 @@ enum Out {
         reasoning: String,
         prompt_tokens: usize,
         completion_tokens: usize,
+        tool_calls: Vec<ParsedCall>,
     },
 }
 
@@ -149,6 +157,7 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
                 reasoning: String::new(),
                 prompt_tokens,
                 completion_tokens: 0,
+                tool_calls: Vec::new(),
             });
             return;
         }
@@ -156,6 +165,9 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
 
     let mut generated = 0usize;
     let mut ans = template::AnswerStream::new(tok, start_in_think);
+    // completed tool calls, in emission order; also the source for the final
+    // (non-streaming) response, so they are kept here AND sent as events
+    let mut calls: Vec<ParsedCall> = Vec::new();
     let mut text = String::new();
     let mut finish = "length";
     let mut clipped = false;
@@ -192,6 +204,10 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
         generated += 1;
 
         let (r_piece, _c_piece) = ans.push(next);
+        for call in ans.take_calls() {
+            let _ = out.send(Out::ToolCall { call: call.clone() });
+            calls.push(call);
+        }
         let full = ans.content().to_string();
         let hit = stop_hit(&full, &p.stop);
         let cut = match hit {
@@ -234,6 +250,9 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
                     reasoning: ans.reasoning().to_string(),
                     prompt_tokens,
                     completion_tokens: generated,
+                    // calls completed before the error are kept, like the
+                    // partial text; one still open at the cut is gone
+                    tool_calls: calls,
                 });
                 return;
             }
@@ -259,12 +278,18 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
     }
     let reasoning = ans.reasoning().to_string();
 
+    // a completed call is how the turn ended, whatever else also did
+    if !calls.is_empty() {
+        finish = "tool_calls";
+    }
+
     let _ = out.send(Out::Finished {
         text,
         reasoning,
         prompt_tokens,
         completion_tokens: generated,
         finish,
+        tool_calls: calls,
     });
 }
 
@@ -279,6 +304,64 @@ fn parse_stop(v: Option<&Value>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// `tools`: an optional array of tool objects; absent/null/empty -> None.
+fn parse_tools(body: &Value) -> Result<Option<Vec<Value>>, (u16, String)> {
+    match body.get("tools") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => {
+            for t in a {
+                if !t.is_object() {
+                    return Err((400, "tools entries must be objects".into()));
+                }
+            }
+            if a.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(a.clone()))
+            }
+        }
+        Some(_) => Err((400, "tools must be an array".into())),
+    }
+}
+
+/// `tool_choice`: absent/null/"auto" keeps the tools block, "none" drops it,
+/// anything else is rejected (the engine has no constrained decoding to force
+/// a call, so "required" and forced-function forms cannot be honoured).
+fn tool_choice_drops_tools(body: &Value) -> Result<bool, (u16, String)> {
+    match body.get("tool_choice") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(s)) if s == "auto" => Ok(false),
+        Some(Value::String(s)) if s == "none" => Ok(true),
+        Some(_) => Err((400, "tool_choice must be \"auto\" or \"none\"".into())),
+    }
+}
+
+/// One OpenAI `tool_calls` entry. `arguments` is the string-JSON contract;
+/// `py_json` renders it byte-identically to how the template re-renders the
+/// call when the client echoes it back.
+fn tool_call_json(index: usize, call: &ParsedCall) -> Value {
+    json!({
+        "index": index,
+        "id": format!("call_{}", index),
+        "type": "function",
+        "function": {
+            "name": call.name,
+            "arguments": template::py_json(&call.arguments),
+        }
+    })
+}
+
+/// The `message.tool_calls` array for a final response.
+fn tool_calls_json(calls: &[ParsedCall]) -> Value {
+    Value::Array(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| tool_call_json(i, c))
+            .collect(),
+    )
 }
 
 fn num_field(body: &Value, key: &str, default: f64) -> Result<f64, (u16, String)> {
@@ -522,14 +605,23 @@ fn serve_connection(
         }
     };
 
-    // tools: recognised, not yet wired through
+    // tools: render the tools block; tool_choice "none" suppresses it
+    let mut tools: Option<Vec<Value>> = None;
     if is_chat {
-        match body.get("tools") {
-            Some(Value::Array(a)) if !a.is_empty() => {
-                let body = error_body("tools are not supported by this server yet");
-                return respond_json(&mut stream, 501, &body);
+        match parse_tools(&body) {
+            Ok(t) => tools = t,
+            Err((code, msg)) => {
+                let body = error_body(&msg);
+                return respond_json(&mut stream, code, &body);
             }
-            _ => {}
+        }
+        match tool_choice_drops_tools(&body) {
+            Ok(true) => tools = None,
+            Ok(false) => {}
+            Err((code, msg)) => {
+                let body = error_body(&msg);
+                return respond_json(&mut stream, code, &body);
+            }
         }
     }
 
@@ -588,7 +680,7 @@ fn serve_connection(
             reasoning_effort,
             preserve_thinking: None,
         };
-        let segs = match template::build_segments(&messages, None, &opts) {
+        let segs = match template::build_segments(&messages, tools.as_deref(), &opts) {
             Ok(s) => s,
             Err(e) => {
                 let body = error_body(&format!("template: {}", e));
@@ -677,6 +769,7 @@ fn serve_connection(
         stream.flush()?;
 
         let mut deltas = 0usize;
+        let mut tool_idx = 0usize;
         loop {
             match out_rx.recv() {
                 Ok(Out::Delta { reasoning, content }) => {
@@ -703,12 +796,31 @@ fn serve_connection(
                     stream.write_all(format!("data: {}\n\n", chunk).as_bytes())?;
                     stream.flush()?;
                 }
+                Ok(Out::ToolCall { call }) => {
+                    // one chunk per completed call: a valid (if coarse)
+                    // OpenAI tool-call delta; arguments are string-JSON
+                    let chunk = json!({
+                        "id": format!("chatcmpl-{}", created),
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": cfg.model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"tool_calls": [tool_call_json(tool_idx, &call)]},
+                            "finish_reason": null
+                        }]
+                    });
+                    tool_idx += 1;
+                    stream.write_all(format!("data: {}\n\n", chunk).as_bytes())?;
+                    stream.flush()?;
+                }
                 Ok(Out::Finished {
                     text: _,
                     reasoning: _,
                     prompt_tokens,
                     completion_tokens: ct,
                     finish,
+                    tool_calls: _,
                 }) => {
                     return finish_stream(
                         &mut stream,
@@ -766,13 +878,14 @@ fn serve_connection(
     } else {
         loop {
             match out_rx.recv() {
-                Ok(Out::Delta { .. }) => continue,
+                Ok(Out::Delta { .. }) | Ok(Out::ToolCall { .. }) => continue,
                 Ok(Out::Finished {
                     text,
                     reasoning,
                     prompt_tokens,
                     completion_tokens,
                     finish,
+                    tool_calls,
                 }) => {
                     let mut message = json!({"role": "assistant", "content": text});
                     if !reasoning.is_empty() {
@@ -780,6 +893,14 @@ fn serve_connection(
                             .as_object_mut()
                             .unwrap()
                             .insert("reasoning_content".into(), json!(reasoning));
+                    }
+                    if !tool_calls.is_empty() {
+                        let m = message.as_object_mut().unwrap();
+                        m.insert("tool_calls".into(), tool_calls_json(&tool_calls));
+                        // OpenAI sends null content when the turn is only a call
+                        if text.is_empty() {
+                            m.insert("content".into(), Value::Null);
+                        }
                     }
                     let resp = json!({
                         "id": format!("chatcmpl-{}", created),
@@ -805,6 +926,7 @@ fn serve_connection(
                     reasoning,
                     prompt_tokens,
                     completion_tokens,
+                    tool_calls,
                 }) => {
                     // Same contract as the stream: report the failure, keep the
                     // answer that was produced. finish_reason "error" says the
@@ -814,6 +936,13 @@ fn serve_connection(
                         msg.as_object_mut()
                             .unwrap()
                             .insert("reasoning_content".into(), json!(reasoning));
+                    }
+                    if !tool_calls.is_empty() {
+                        let m = msg.as_object_mut().unwrap();
+                        m.insert("tool_calls".into(), tool_calls_json(&tool_calls));
+                        if text.is_empty() {
+                            m.insert("content".into(), Value::Null);
+                        }
                     }
                     let resp = json!({
                         "id": format!("chatcmpl-{}", created),
@@ -890,6 +1019,7 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
                     reasoning: String::new(),
                     prompt_tokens: job.prompt_ids.len(),
                     completion_tokens: 0,
+                    tool_calls: Vec::new(),
                 });
                 // the session may have been left mid-turn; the next job resets it
             }
@@ -1022,6 +1152,57 @@ mod tests {
         assert_eq!(
             final_chunk_json(1, "m", "stop", 1, 1)["choices"][0]["finish_reason"],
             json!("stop")
+        );
+    }
+
+    #[test]
+    fn tools_and_tool_choice_parsing() {
+        // tools: absent / null / empty -> None; objects -> Some; else 400
+        assert_eq!(parse_tools(&json!({})), Ok(None));
+        assert_eq!(parse_tools(&json!({"tools": null})), Ok(None));
+        assert_eq!(parse_tools(&json!({"tools": []})), Ok(None));
+        let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+        assert_eq!(
+            parse_tools(&json!({"tools": tools})),
+            Ok(Some(vec![tools[0].clone()]))
+        );
+        assert!(parse_tools(&json!({"tools": "x"})).is_err());
+        assert!(parse_tools(&json!({"tools": ["x"]})).is_err());
+
+        // tool_choice: auto/absent keeps the block, none drops it, rest 400
+        assert_eq!(tool_choice_drops_tools(&json!({})), Ok(false));
+        assert_eq!(
+            tool_choice_drops_tools(&json!({"tool_choice": null})),
+            Ok(false)
+        );
+        assert_eq!(
+            tool_choice_drops_tools(&json!({"tool_choice": "auto"})),
+            Ok(false)
+        );
+        assert_eq!(
+            tool_choice_drops_tools(&json!({"tool_choice": "none"})),
+            Ok(true)
+        );
+        assert!(tool_choice_drops_tools(&json!({"tool_choice": "required"})).is_err());
+        assert!(tool_choice_drops_tools(&json!({"tool_choice": {"type": "function"}})).is_err());
+    }
+
+    #[test]
+    fn tool_call_json_shape() {
+        let call = ParsedCall {
+            name: "get_weather".into(),
+            arguments: json!({"city": "Paris", "days": 3}),
+        };
+        let v = tool_call_json(1, &call);
+        assert_eq!(v["index"], json!(1));
+        assert_eq!(v["id"], json!("call_1"));
+        assert_eq!(v["type"], json!("function"));
+        assert_eq!(v["function"]["name"], json!("get_weather"));
+        // arguments are string-JSON in the template's py_json layout, which is
+        // byte-identical to what the template re-renders on echo-back
+        assert_eq!(
+            v["function"]["arguments"],
+            json!("{\"city\": \"Paris\", \"days\": 3}")
         );
     }
 }

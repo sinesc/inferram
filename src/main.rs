@@ -837,6 +837,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         }
     }
     let _ = ans.finish();
+    let calls = ans.take_calls();
     let dt = t0.elapsed().as_secs_f64();
     let text = ans.content().to_string();
     let reasoning = ans.reasoning().to_string();
@@ -849,6 +850,13 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         println!("reasoning: {}", reasoning);
     }
     println!("text: {}", text);
+    for c in &calls {
+        println!(
+            "tool_call: {} {}",
+            c.name,
+            inferram::template::py_json(&c.arguments)
+        );
+    }
     eprintln!(
         "generated {} tokens in {:.2}s ({:.2} tok/s), finished: {}, vocab {}",
         generated.len(),

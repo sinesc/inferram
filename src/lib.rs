@@ -9,4 +9,5 @@ pub mod sampler;
 pub mod server;
 pub mod template;
 pub mod tokenizer;
+pub mod toolcall;
 pub mod unicode_tables;

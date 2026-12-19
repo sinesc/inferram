@@ -748,7 +748,9 @@ pub fn render_string(segs: &[Segment]) -> String {
 ///   bytes back until they are complete (see tokenizer.rs).
 /// - protocol: control tokens are not text. The think tags delimit the model's
 ///   private reasoning, which is reported separately (OpenAI-compatible clients
-///   read it as `reasoning_content`); every other control token is dropped.
+///   read it as `reasoning_content`); the tool-call tags delimit tool-call
+///   bodies, which are parsed into structured calls (see toolcall.rs);
+///   every other control token is dropped.
 ///
 /// `start_in_think` covers prompts that already end inside a think block
 /// (thinking enabled: the generation prompt ends with the open tag).
@@ -756,9 +758,14 @@ pub struct AnswerStream<'a> {
     enc: crate::tokenizer::StreamEncoder<'a>,
     think_o: Option<u32>,
     think_c: Option<u32>,
+    tool_o: Option<u32>,
+    tool_c: Option<u32>,
     in_think: bool,
+    in_tool: bool,
+    tool_body: String,
     reasoning: String,
     content: String,
+    calls: Vec<crate::toolcall::ParsedCall>,
 }
 
 impl<'a> AnswerStream<'a> {
@@ -767,14 +774,21 @@ impl<'a> AnswerStream<'a> {
             enc: crate::tokenizer::StreamEncoder::new(tok),
             think_o: tok.token_id(THINK_O),
             think_c: tok.token_id(THINK_C),
+            tool_o: tok.token_id(TOOL_CALL_O),
+            tool_c: tok.token_id(TOOL_CALL_C),
             in_think: start_in_think,
+            in_tool: false,
+            tool_body: String::new(),
             reasoning: String::new(),
             content: String::new(),
+            calls: Vec::new(),
         }
     }
 
     /// Feed one sampled token; returns the (reasoning, content) pieces that
-    /// became final. At most one of them is non-empty.
+    /// became final. At most one of them is non-empty. Tool-call bodies are
+    /// routed into `tool_body` instead and never appear here; completed calls
+    /// surface through `take_calls`.
     pub fn push(&mut self, id: u32) -> (String, String) {
         if Some(id) == self.think_o {
             self.in_think = true;
@@ -784,11 +798,29 @@ impl<'a> AnswerStream<'a> {
             self.in_think = false;
             return (String::new(), String::new());
         }
+        // tool tags are only recognised outside a think block
+        if !self.in_think {
+            if Some(id) == self.tool_o {
+                self.in_tool = true;
+                return (String::new(), String::new());
+            }
+            if self.in_tool && Some(id) == self.tool_c {
+                if let Some(call) = crate::toolcall::parse_call_body(&self.tool_body) {
+                    self.calls.push(call);
+                }
+                self.in_tool = false;
+                self.tool_body.clear();
+                return (String::new(), String::new());
+            }
+        }
         let piece = self.enc.push(id);
         if piece.is_empty() {
             return (String::new(), String::new());
         }
-        if self.in_think {
+        if self.in_tool {
+            self.tool_body.push_str(&piece);
+            (String::new(), String::new())
+        } else if self.in_think {
             self.reasoning.push_str(&piece);
             (piece, String::new())
         } else {
@@ -798,19 +830,33 @@ impl<'a> AnswerStream<'a> {
     }
 
     /// End of generation: flush a truncated trailing character into whichever
-    /// block is open.
+    /// block is open. A tool-call body still open at the cut is dropped with
+    /// the stream (the call never closed - see the plan's decisions).
     pub fn finish(&mut self) -> (String, String) {
         let tail = self.enc.finish();
         if tail.is_empty() {
             return (String::new(), String::new());
         }
-        if self.in_think {
+        if self.in_tool {
+            self.tool_body.push_str(&tail);
+            (String::new(), String::new())
+        } else if self.in_think {
             self.reasoning.push_str(&tail);
             (tail, String::new())
         } else {
             self.content.push_str(&tail);
             (String::new(), tail)
         }
+    }
+
+    /// Completed tool calls since the last drain (open tags + close tags seen).
+    pub fn take_calls(&mut self) -> Vec<crate::toolcall::ParsedCall> {
+        std::mem::take(&mut self.calls)
+    }
+
+    /// True while a tool-call body is open (generation cut mid-call).
+    pub fn in_tool(&self) -> bool {
+        self.in_tool
     }
 
     pub fn reasoning(&self) -> &str {
