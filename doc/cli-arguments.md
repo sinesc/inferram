@@ -44,7 +44,7 @@ inferram serve --weights <trunk.gguf> [--engram <engram.gguf>] [options]
 | `--temp <T>` | `0.0` | Default temperature for requests that omit `temperature`. `0` = greedy. Must be `>= 0`. |
 | `--top-k <K>` | `0` | Default top-k sampling; `0` disables. |
 | `--top-p <P>` | `1.0` | Default top-p (nucleus) sampling; `1.0` disables. Must be in `[0, 1]`. |
-| `--max-tokens <N>` | `256` | Default completion budget when a request omits `max_tokens`/`max_completion_tokens`. Must be `>= 1`. |
+| `--max-tokens <N>` | `32768` | Default completion budget when a request omits `max_tokens`/`max_completion_tokens` (clamped to the remaining context). Must be `>= 1`. |
 | `--enable-thinking true\|false` | *(template default)* | Default thinking mode for chat requests (overridden by `chat_template_kwargs.enable_thinking`). |
 | `--effort <LEVEL>` | *(template default)* | Default reasoning effort, one of `xhigh`/`high`/`low`/`off` (overridden by `chat_template_kwargs.reasoning_effort`). |
 | `--preserve-thinking true\|false` | `true` | Default: keep prior thinking blocks in the conversation history (overridden by `chat_template_kwargs.preserve_thinking`). |

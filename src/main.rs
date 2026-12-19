@@ -941,7 +941,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut temp: f32 = 0.0;
     let mut top_k: usize = 0;
     let mut top_p: f32 = 1.0;
-    let mut max_tokens: usize = 256;
+    let mut max_tokens: usize = 32768;
     let mut enable_thinking: Option<bool> = None;
     let mut effort: Option<String> = None;
     let mut preserve_thinking: Option<bool> = None;
