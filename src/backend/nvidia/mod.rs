@@ -149,6 +149,13 @@ impl Backend for NvidiaBackend {
             self.weights.gpu.free_bytes().unwrap_or(0) as f64 / mib,
             self.weights.cache_cap() as f64 / mib
         );
+        let slots = self.weights.logical_cap();
+        let sess_mib = session::session_bytes(&self.weights.arch, cap) as f64 / mib;
+        if sess_mib > 2048.0 && slots < 100 {
+            eprintln!(
+                "nvidia: warning: --ctx {cap} leaves only {slots} expert slots per layer ({sess_mib:.0} MiB session); decode will repeatedly re-upload experts. Use a smaller --ctx for faster decode."
+            );
+        }
         Ok(Box::new(sess))
     }
     fn forward(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<f32>> {

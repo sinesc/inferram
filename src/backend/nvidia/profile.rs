@@ -42,6 +42,9 @@ pub struct ExpertProfile {
     decay: f32,
     /// total recorded weight (for coverage reporting)
     total: f64,
+    /// per-layer maximum score (maintained so priorities can be compared
+    /// across decay epochs; see `relative_score`)
+    layer_max: Vec<f32>,
     /// number of record() calls
     uses: u64,
 }
@@ -60,6 +63,7 @@ impl ExpertProfile {
             period: 2,
             decay: 0.85,
             total: 0.0,
+            layer_max: vec![0.0; n_layer],
             uses: 0,
         }
     }
@@ -85,6 +89,9 @@ impl ExpertProfile {
             return;
         };
         self.score[i] += 1.0;
+        if self.score[i] > self.layer_max[layer] {
+            self.layer_max[layer] = self.score[i];
+        }
         self.total += 1.0;
         self.uses += 1;
     }
@@ -104,6 +111,9 @@ impl ExpertProfile {
                 *s = 0.0;
             }
         }
+        for m in self.layer_max.iter_mut() {
+            *m *= self.decay;
+        }
         self.total *= self.decay as f64;
     }
 
@@ -111,6 +121,25 @@ impl ExpertProfile {
         self.idx(layer, expert)
             .map(|i| self.score[i])
             .unwrap_or(0.0)
+    }
+
+    /// Score relative to the hottest expert of the same layer (0..1).
+    ///
+    /// Uniform decay scales every score and the layer maximum identically, so
+    /// this ratio is stable across decay epochs. Cache priorities stored at
+    /// different times are therefore directly comparable; raw decayed scores
+    /// are not (an entry last touched before several decay passes looks hotter
+    /// than a freshly touched one even when its current score is lower).
+    pub fn relative_score(&self, layer: usize, expert: usize) -> f32 {
+        let Some(i) = self.idx(layer, expert) else {
+            return 0.0;
+        };
+        let m = self.layer_max.get(layer).copied().unwrap_or(0.0);
+        if m > 0.0 {
+            (self.score[i] / m).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     /// Experts of `layer` ordered by score, most wanted first; ties broken by
@@ -222,6 +251,13 @@ impl ExpertProfile {
         }
         let total = score.iter().map(|&s| s as f64).sum();
         let uses = score.iter().filter(|&&s| s > 0.0).count() as u64;
+        let mut layer_max = vec![0.0f32; n_layer];
+        for (l, m) in layer_max.iter_mut().enumerate() {
+            let base = l * n_expert;
+            *m = score[base..base + n_expert]
+                .iter()
+                .fold(0.0f32, |a, &b| a.max(b));
+        }
         Ok(ExpertProfile {
             n_layer,
             n_expert,
@@ -230,6 +266,7 @@ impl ExpertProfile {
             period: 2,
             decay: 0.85,
             total,
+            layer_max,
             uses,
         })
     }
@@ -280,6 +317,31 @@ mod tests {
         // with no traffic at all the profile empties (it is a window, not a
         // permanent record), so nothing is pinned by a long-gone streak
         assert_eq!(p.used_experts(), 0);
+    }
+
+    #[test]
+    fn relative_score_is_stable_across_decay_and_tracks_max() {
+        let mut p = ExpertProfile::new(2, 4);
+        for _ in 0..4 {
+            p.record(0, 1);
+        }
+        p.record(0, 2);
+        p.record(1, 3);
+        assert!((p.relative_score(0, 1) - 1.0).abs() < 1e-6);
+        assert!((p.relative_score(0, 2) - 0.25).abs() < 1e-6);
+        assert!((p.relative_score(1, 3) - 1.0).abs() < 1e-6);
+        let before = p.relative_score(0, 2);
+        for _ in 0..10 {
+            p.end_token();
+        }
+        // uniform decay leaves the ratio unchanged
+        assert!((p.relative_score(0, 2) - before).abs() < 1e-5);
+        // a newly hotter expert raises the layer maximum
+        for _ in 0..20 {
+            p.record(0, 3);
+        }
+        assert!((p.relative_score(0, 3) - 1.0).abs() < 1e-6);
+        assert!(p.relative_score(0, 1) < 0.5);
     }
 
     #[test]

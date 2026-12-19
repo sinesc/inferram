@@ -135,6 +135,20 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         self.evict_first(|_| true)
     }
 
+    /// Recompute every resident entry's priority from `f` (key -> priority),
+    /// preserving each entry's recency tick for ties. Resident keys and values
+    /// are untouched; only the eviction order changes. Used after the routing
+    /// profile shifts so priorities stored at different times are comparable.
+    pub fn rescore<F: Fn(&K) -> u64>(&mut self, f: F) {
+        let mut order = BTreeSet::new();
+        for (k, (_v, _sz, tick, prio)) in self.entries.iter_mut() {
+            let p = f(k);
+            *prio = p;
+            order.insert((p, *tick, k.clone()));
+        }
+        self.order = order;
+    }
+
     /// Priority of the coldest resident entry whose key is not in `excluded`.
     /// The decode thread uses this to pick a victim that the token in flight did
     /// not select (those ids may be the ones a waiting kernel is about to read).
@@ -436,6 +450,31 @@ mod tests {
         out.sort_by_key(|kv| kv.0);
         assert_eq!(out, vec![(1, vec![1; 50]), (2, vec![2; 50])]);
         assert_eq!(c.used_bytes(), 100);
+    }
+
+    #[test]
+    fn rescore_changes_eviction_order_without_touching_residents() {
+        let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
+        c.insert(1, vec![1; 10], 10);
+        c.insert(2, vec![2; 10], 8);
+        c.insert(3, vec![3; 10], 6);
+        assert_eq!(c.coldest(), Some(6));
+        assert_eq!(c.coldest_except(&[3]), Some(8));
+        // key 1 has gone cold and key 3 is now the hottest
+        c.rescore(|&k| match k {
+            1 => 1,
+            2 => 5,
+            _ => 9,
+        });
+        assert_eq!(c.coldest(), Some(1));
+        assert_eq!(c.coldest_except(&[1]), Some(5));
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.used_bytes(), 30);
+        let ev = c.evict_coldest(1);
+        assert_eq!(ev, vec![(1, vec![1; 10])]);
+        // a hit after rescore updates the new key's priority
+        assert!(c.get(&2, 7).is_some());
+        assert_eq!(c.coldest_except(&[2]), Some(9));
     }
 
     #[test]

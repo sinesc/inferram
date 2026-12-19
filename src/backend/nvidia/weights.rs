@@ -233,10 +233,12 @@ fn slot_unit(_: &u32) -> usize {
     1
 }
 
-/// Routing score -> eviction priority bucket. Coarse (4 units per use) so
-/// ordinary EMA wobble does not reshuffle the eviction order every token.
-fn prio_of(score: f32) -> u64 {
-    (score.clamp(0.0, 1e6) * 4.0) as u64
+/// Relative routing score (0..1 vs the hottest expert of the layer) ->
+/// eviction priority. Relative scores stay comparable across decay epochs;
+/// raw decayed scores would make an old untouched entry look hotter than a
+/// newly hot one.
+fn prio_of(relative_score: f32) -> u64 {
+    (relative_score.clamp(0.0, 1.0) * 1_000_000.0) as u64
 }
 
 /// One `u64` per (layer, expert, part) in the device slot table: the gate, up and
@@ -1137,6 +1139,7 @@ impl NvWeights {
                 i += 1;
             }
         }
+        self.refresh_resident_priorities();
         self.tokens.fetch_add(n as u64, Ordering::Relaxed);
     }
 
@@ -1158,16 +1161,37 @@ impl NvWeights {
             p.head = 0;
         }
         self.profile.lock().unwrap().end_token();
+        self.refresh_resident_priorities();
         self.tokens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Re-score every resident expert from the current profile so a stale
+    /// priority stored before later decay/usage does not pin a cold expert
+    /// above a newly hot one. Relative scores are invariant under uniform
+    /// decay, but a layer's maximum moves as new experts fire, so refresh at
+    /// token boundaries (hot layers stay ranked above cold ones).
+    fn refresh_resident_priorities(&self) {
+        let profile = self.profile.lock().unwrap();
+        let mut st = self.cache.lock().unwrap();
+        for (li, l) in st.layers.iter_mut().enumerate() {
+            let Some(l) = l.as_mut() else { continue };
+            if l.lru.is_empty() {
+                continue;
+            }
+            l.lru
+                .rescore(|&e| prio_of(profile.relative_score(li, e as usize)));
+        }
     }
 
     pub fn profile_score(&self, layer: usize, expert: usize) -> f32 {
         self.profile.lock().unwrap().score(layer, expert)
     }
 
-    /// Eviction priority for a cache entry, from its routing frequency.
+    /// Eviction priority for a cache entry, from its routing frequency
+    /// relative to the hottest expert of the same layer.
     fn profile_prio(&self, layer: usize, expert: usize) -> u64 {
-        prio_of(self.profile_score(layer, expert))
+        let p = self.profile.lock().unwrap();
+        prio_of(p.relative_score(layer, expert))
     }
 
     /// Mean gate+up+down bytes of one expert blob (Unsloth Dynamic varies the
@@ -1768,7 +1792,7 @@ impl NvWeights {
 
     /// Logical slot capacity per layer (what the cache is allowed to hold; equal
     /// to `cache_slots()` unless a test shrank it with `set_slot_capacity`).
-    fn logical_cap(&self) -> usize {
+    pub(crate) fn logical_cap(&self) -> usize {
         let st = self.cache.lock().unwrap();
         st.layers
             .iter()

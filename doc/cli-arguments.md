@@ -20,7 +20,7 @@ These are accepted by `forward`, `generate` and `serve`.
 | `--weights <file.gguf>` | *(required)* | Trunk GGUF file (the model shards). |
 | `--engram <file.gguf>` | none | Engram (PLE n-gram table) GGUF. Required when the model has PLE layers. |
 | `--backend cpu\|nvidia` | `cpu` | Compute backend. `nvidia` needs a build with `--features nvidia` and a CUDA GPU. One backend per process. |
-| `--ctx <N>` | `16384` | Context window in positions. Capped to what the backend/artifact allows (up to the model's `context_length`). |
+| `--ctx <N>` | `16384` | Context window in positions. Capped to what the backend/artifact allows (up to the model's `context_length`). On `nvidia`, session buffers scale with this and shrink the expert cache: `262144` costs ~6.8 GiB and leaves only ~62 expert slots/layer (heavy re-uploading, slower decode); `<= 65536` keeps ~129+ slots and `<= 32768` keeps ~140. Use the smallest `--ctx` the workload needs. |
 | `--prefill-batch <N>` | 256 (cpu) / 512 (nvidia) | Tokens per prefill chunk. Larger = more throughput, more memory. |
 | `--threads <N>` | physical cores | Size of the worker thread pool. The default (physical cores, SMT siblings counted once) is usually fastest; lower it to leave cores free. |
 | `--vram-reserve-mib <N>` | `512` | *(nvidia)* MiB of VRAM left unallocated for the driver/other processes. |
