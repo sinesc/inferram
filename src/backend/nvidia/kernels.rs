@@ -45,6 +45,8 @@ pub struct NvKernels {
     kv_append: Function,
     attend_dense: Function,
     indexer_pool: Function,
+    indexer_pool_state: Function,
+    indexer_key_store_state: Function,
     indexer_score: Function,
     gdn_conv: Function,
     gdn_beta_g: Function,
@@ -150,6 +152,8 @@ impl NvKernels {
             kv_append: resolve("kv_append")?,
             attend_dense: resolve("attend_dense")?,
             indexer_pool: resolve("indexer_pool")?,
+            indexer_pool_state: resolve("indexer_pool_state")?,
+            indexer_key_store_state: resolve("indexer_key_store_state")?,
             indexer_score: resolve("indexer_score")?,
             gdn_conv: resolve("gdn_conv")?,
             gdn_beta_g: resolve("gdn_beta_g")?,
@@ -787,11 +791,14 @@ impl NvKernels {
         x: &mut DeviceBuffer<f32>,
         head_dim: u32,
         n_rot: u32,
-        pos: u32,
+        state: &DeviceBuffer<u32>,
         theta_scale: f32,
     ) -> R<()> {
         if head_dim == 0 || !x.len().is_multiple_of(head_dim as usize) {
             return Err(ModelError("rope: bad head_dim".into()));
+        }
+        if state.len() < 4 {
+            return Err(ModelError("rope: state too short".into()));
         }
         let heads = x.len() / head_dim as usize;
         let blocks = heads.div_ceil(256) as u32;
@@ -799,14 +806,16 @@ impl NvKernels {
         let mut p_xl = x.len();
         let mut p_hd = head_dim;
         let mut p_nr = n_rot;
-        let mut p_pos = pos;
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
         let mut p_ts = theta_scale;
-        let mut params: [*mut c_void; 6] = [
+        let mut params: [*mut c_void; 7] = [
             (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_xl as *mut usize).cast(),
             (&mut p_hd as *mut u32).cast(),
             (&mut p_nr as *mut u32).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
             (&mut p_ts as *mut f32).cast(),
         ];
         self.launch(gpu, &self.rope, blocks, &mut params)
@@ -824,7 +833,7 @@ impl NvKernels {
         kn: &mut DeviceBuffer<f32>,
         q_norm: &DeviceBuffer<f32>,
         k_norm: &DeviceBuffer<f32>,
-        pos: u32,
+        state: &DeviceBuffer<u32>,
         theta_scale: f32,
         eps: f32,
         n_rot: u32,
@@ -837,6 +846,7 @@ impl NvKernels {
             || kn.len() < n_kv as usize * HD
             || q_norm.len() < HD
             || k_norm.len() < HD
+            || state.len() < 4
         {
             return Err(ModelError("qk_prep: bad shapes".into()));
         }
@@ -850,13 +860,14 @@ impl NvKernels {
         let mut p_qnl = q_norm.len();
         let mut p_knorm = k_norm.cu_deviceptr();
         let mut p_knl2 = k_norm.len();
-        let mut p_pos = pos;
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
         let mut p_ts = theta_scale;
         let mut p_eps = eps;
         let mut p_nr = n_rot;
         let mut p_nh = n_head;
         let mut p_nkv = n_kv;
-        let mut params: [*mut c_void; 16] = [
+        let mut params: [*mut c_void; 17] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -867,7 +878,8 @@ impl NvKernels {
             (&mut p_qnl as *mut usize).cast(),
             (&mut p_knorm as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_knl2 as *mut usize).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
             (&mut p_ts as *mut f32).cast(),
             (&mut p_eps as *mut f32).cast(),
             (&mut p_nr as *mut u32).cast(),
@@ -887,15 +899,17 @@ impl NvKernels {
         vv: &DeviceBuffer<f32>,
         kv_k: &mut DeviceBuffer<u16>,
         kv_v: &mut DeviceBuffer<u16>,
-        pos: u32,
+        state: &DeviceBuffer<u32>,
         n_kv: u32,
         head_dim: u32,
     ) -> R<()> {
         let need = (n_kv * head_dim) as usize;
-        if kn.len() < need
+        if need == 0
+            || kn.len() < need
             || vv.len() < need
-            || kv_k.len() <= pos as usize * need
-            || kv_v.len() <= pos as usize * need
+            || kv_k.len() < need
+            || kv_v.len() < need
+            || state.len() < 4
         {
             return Err(ModelError("kv_append: bad shapes".into()));
         }
@@ -908,10 +922,11 @@ impl NvKernels {
         let mut p_kkl = kv_k.len();
         let mut p_vv2 = kv_v.cu_deviceptr();
         let mut p_vv2l = kv_v.len();
-        let mut p_pos = pos;
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
         let mut p_nkv = n_kv;
         let mut p_hd = head_dim;
-        let mut params: [*mut c_void; 11] = [
+        let mut params: [*mut c_void; 12] = [
             (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_knl as *mut usize).cast(),
             (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -920,7 +935,8 @@ impl NvKernels {
             (&mut p_kkl as *mut usize).cast(),
             (&mut p_vv2 as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_vv2l as *mut usize).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
             (&mut p_nkv as *mut u32).cast(),
             (&mut p_hd as *mut u32).cast(),
         ];
@@ -940,6 +956,7 @@ impl NvKernels {
         kv_v: &DeviceBuffer<u16>,
         cells: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
         n_cells: u32,
         n_head: u32,
         n_kv: u32,
@@ -947,20 +964,29 @@ impl NvKernels {
     ) -> R<()> {
         const HD: usize = 256;
         const MAX_CELLS: u32 = 2051;
-        if n_cells > MAX_CELLS {
+        if state.len() < 4 {
+            return Err(ModelError("attend_dense: state too short".into()));
+        }
+        let selected = !cells.is_empty();
+        if selected && n_cells > MAX_CELLS {
             return Err(ModelError(format!(
                 "attend_dense: {n_cells} cells > {MAX_CELLS} (selection width bound)"
             )));
         }
-        if !cells.is_empty() && cells.len() < n_cells as usize {
+        if selected && cells.len() < n_cells as usize {
             return Err(ModelError(format!(
                 "attend_dense: {} cells for {n_cells}",
                 cells.len()
             )));
         }
+        let kv_need = if selected {
+            n_cells as usize * n_kv as usize * HD
+        } else {
+            n_kv as usize * HD
+        };
         if qg.len() < n_head as usize * 2 * HD
-            || kv_k.len() < n_cells as usize * n_kv as usize * HD
-            || kv_v.len() < n_cells as usize * n_kv as usize * HD
+            || kv_k.len() < kv_need
+            || kv_v.len() < kv_need
             || out.len() < n_head as usize * HD
         {
             return Err(ModelError("attend_dense: bad shapes".into()));
@@ -975,11 +1001,13 @@ impl NvKernels {
         let mut p_cll = cells.len();
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out.len();
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
         let mut p_nc = n_cells;
         let mut p_nh = n_head;
         let mut p_nkv = n_kv;
         let mut p_grp = gqa_group;
-        let mut params: [*mut c_void; 14] = [
+        let mut params: [*mut c_void; 16] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -990,6 +1018,8 @@ impl NvKernels {
             (&mut p_cll as *mut usize).cast(),
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
             (&mut p_nc as *mut u32).cast(),
             (&mut p_nh as *mut u32).cast(),
             (&mut p_nkv as *mut u32).cast(),
@@ -1067,6 +1097,101 @@ impl NvKernels {
             (&mut p_rp as *mut u32).cast(),
         ];
         self.launch(gpu, &self.indexer_pool, 1, &mut params)
+    }
+
+    /// Copy this position's raw indexer key into the session cache (state-driven).
+    pub fn indexer_key_store_state(
+        &self,
+        gpu: &Gpu,
+        keys: &mut DeviceBuffer<f32>,
+        idx_k: &DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        dim: u32,
+    ) -> R<()> {
+        let d = dim as usize;
+        if d == 0 || keys.len() < d || idx_k.len() < d || state.len() < 4 {
+            return Err(ModelError("indexer_key_store_state: bad shapes".into()));
+        }
+        let mut p_k = keys.cu_deviceptr();
+        let mut p_kl = keys.len();
+        let mut p_i = idx_k.cu_deviceptr();
+        let mut p_il = idx_k.len();
+        let mut p_s = state.cu_deviceptr();
+        let mut p_sl = state.len();
+        let mut p_d = dim;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kl as *mut usize).cast(),
+            (&mut p_i as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_il as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_d as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.indexer_key_store_state, 1, &mut params)
+    }
+
+    /// State-guarded indexer block pooling (`tail == 0` completed block,
+    /// `tail != 0` partial tail once selection is active). No-op otherwise.
+    #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
+    pub fn indexer_pool_state(
+        &self,
+        gpu: &Gpu,
+        keys: &DeviceBuffer<f32>,
+        k_norm: &DeviceBuffer<f32>,
+        blocks: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        ratio: u32,
+        width: u32,
+        tail: u32,
+        dim: u32,
+        eps: f32,
+        theta_scale: f32,
+        n_rot: u32,
+    ) -> R<()> {
+        let d = dim as usize;
+        if d == 0
+            || d > 128
+            || keys.len() < d
+            || k_norm.len() < d
+            || blocks.len() < d
+            || state.len() < 4
+        {
+            return Err(ModelError("indexer_pool_state: bad shapes".into()));
+        }
+        let mut p_k = keys.cu_deviceptr();
+        let mut p_kl = keys.len();
+        let mut p_n = k_norm.cu_deviceptr();
+        let mut p_nl = k_norm.len();
+        let mut p_b = blocks.cu_deviceptr();
+        let mut p_bl = blocks.len();
+        let mut p_s = state.cu_deviceptr();
+        let mut p_sl = state.len();
+        let mut p_r = ratio;
+        let mut p_w = width;
+        let mut p_t = tail;
+        let mut p_d = dim;
+        let mut p_eps = eps;
+        let mut p_ts = theta_scale;
+        let mut p_nr = n_rot;
+        let mut params: [*mut c_void; 15] = [
+            (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kl as *mut usize).cast(),
+            (&mut p_n as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_nl as *mut usize).cast(),
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_r as *mut u32).cast(),
+            (&mut p_w as *mut u32).cast(),
+            (&mut p_t as *mut u32).cast(),
+            (&mut p_d as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_ts as *mut f32).cast(),
+            (&mut p_nr as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.indexer_pool_state, 1, &mut params)
     }
 
     /// Score `n_blocks` pooled indexer blocks against the [n_heads][dim] query.
@@ -1353,8 +1478,8 @@ impl NvKernels {
         mask: &mut DeviceBuffer<u32>,
         log: (u64, usize),
         head: (u64, usize),
+        state: &DeviceBuffer<u32>,
         layer: u32,
-        head_value: u32,
         n: u32,
         k: u32,
         n_expert: u32,
@@ -1369,6 +1494,7 @@ impl NvKernels {
             || mask.len() <= li
             || log.1 < 2 + ki
             || head.1 < 1
+            || state.len() < 4
         {
             return Err(ModelError("moe_router_topk: bad shapes".into()));
         }
@@ -1386,11 +1512,12 @@ impl NvKernels {
         let mut p_gl = log.1;
         let mut p_h = head.0;
         let mut p_hl = head.1;
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
         let mut p_layer = layer;
-        let mut p_hv = head_value;
         let mut p_n = n;
         let mut p_k = k;
-        let mut params: [*mut c_void; 18] = [
+        let mut params: [*mut c_void; 19] = [
             (&mut p_l as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ll as *mut usize).cast(),
             (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1405,8 +1532,9 @@ impl NvKernels {
             (&mut p_gl as *mut usize).cast(),
             (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_hl as *mut usize).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
             (&mut p_layer as *mut u32).cast(),
-            (&mut p_hv as *mut u32).cast(),
             (&mut p_n as *mut u32).cast(),
             (&mut p_k as *mut u32).cast(),
         ];
@@ -2027,10 +2155,11 @@ impl NvKernels {
         gpu: &Gpu,
         w: &DeviceBuffer<u8>,
         out: &mut DeviceBuffer<f32>,
-        row_off_blocks: u32,
+        state: &DeviceBuffer<u32>,
         n_blocks: u32,
     ) -> R<()> {
-        if w.len() < (row_off_blocks + n_blocks) as usize * 176
+        if state.len() < 4
+            || w.len() < n_blocks as usize * 176
             || out.len() < n_blocks as usize * 256
         {
             return Err(ModelError("q5k_dequant_row: bad shapes".into()));
@@ -2039,14 +2168,16 @@ impl NvKernels {
         let mut p_wl = w.len();
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out.len();
-        let mut p_ro = row_off_blocks;
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
         let mut p_nb = n_blocks;
-        let mut params: [*mut c_void; 6] = [
+        let mut params: [*mut c_void; 7] = [
             (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_wl as *mut usize).cast(),
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
-            (&mut p_ro as *mut u32).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
             (&mut p_nb as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q5k_dequant_row, 1, &mut params)

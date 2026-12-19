@@ -32,6 +32,8 @@ pub mod device;
 #[cfg(feature = "nvidia")]
 pub mod forward;
 #[cfg(feature = "nvidia")]
+pub mod graph;
+#[cfg(feature = "nvidia")]
 pub mod kernels;
 #[cfg(feature = "nvidia")]
 pub mod prefill;
@@ -291,12 +293,13 @@ impl Backend for NvidiaBackend {
                 }
             },
             format!(
-                "decode host: {:.2} ms/token total | issue {:.2} | wait {:.2} (service {:.2}) | qsa sync {:.2}",
+                "decode host: {:.2} ms/token total | issue {:.2} | wait {:.2} (service {:.2}) | qsa sync {:.2} | graph tokens {}",
                 ph_tok / toks as f64,
                 ph_issue / toks as f64,
                 ph_wait / toks as f64,
                 ph_service / toks as f64,
                 ph_qsa / toks as f64,
+                self.weights.graph_launches(),
             ),
             format!(
                 "vram: device {} MiB | free now {} MiB | resident {} MiB | held back for reserve+overhead {} MiB",

@@ -30,6 +30,11 @@ fn skip_msg() -> bool {
     false
 }
 
+fn state_dev(gpu: &Gpu, tok: u32, pos: u32, head_base: u32) -> DeviceBuffer<u32> {
+    DeviceBuffer::from_host(&gpu.stream, &[tok, pos, 0, head_base, 0, 0, 0, 0])
+        .expect("decode state")
+}
+
 /// Max relative error of `gpu` vs `cpu` (floor 1e-3 on the denominator so
 /// near-zero references do not inflate it).
 fn max_rel_err(cpu: &[f32], gpu: &[f32]) -> f32 {
@@ -201,13 +206,14 @@ fn elementwise_norm_rope_match_cpu() {
             rope_text(&mut y_cpu[h * hd..(h + 1) * hd], pos, theta_scale, n_rot);
         }
         let mut x_dev = DeviceBuffer::from_host(&gpu.stream, &x).expect("h2d");
+        let state = state_dev(&gpu, 0, pos as u32, 0);
         kernels
             .rope(
                 &gpu,
                 &mut x_dev,
                 hd as u32,
                 n_rot as u32,
-                pos as u32,
+                &state,
                 theta_scale,
             )
             .expect("rope");
@@ -528,6 +534,7 @@ fn attention_dense_matches_cpu() {
     let mut kvk_dev = DeviceBuffer::from_host(&gpu.stream, &kv_k).expect("h2d kvk");
     let mut kvv_dev = DeviceBuffer::from_host(&gpu.stream, &kv_v).expect("h2d kvv");
     let mut out_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * HD).expect("alloc out");
+    let state = state_dev(&gpu, 0, POS as u32, 0);
 
     let ts = rope_theta_scale(1e7, N_ROT);
     kernels
@@ -538,7 +545,7 @@ fn attention_dense_matches_cpu() {
             &mut kn_out,
             &qn_dev,
             &kn_dev,
-            POS as u32,
+            &state,
             ts,
             EPS,
             N_ROT as u32,
@@ -553,7 +560,7 @@ fn attention_dense_matches_cpu() {
             &vv_dev,
             &mut kvk_dev,
             &mut kvv_dev,
-            POS as u32,
+            &state,
             NKV as u32,
             HD as u32,
         )
@@ -567,6 +574,7 @@ fn attention_dense_matches_cpu() {
             &kvv_dev,
             &no_cells,
             &mut out_dev,
+            &state,
             N_CELLS as u32,
             NH as u32,
             NKV as u32,
@@ -678,6 +686,7 @@ fn attention_dense_matches_cpu() {
             &kvv_dev,
             &ident_dev,
             &mut out_ident,
+            &state,
             N_CELLS as u32,
             NH as u32,
             NKV as u32,
@@ -703,6 +712,7 @@ fn attention_dense_matches_cpu() {
             &kvv_dev,
             &sel_dev,
             &mut out_sel_dev,
+            &state,
             sel.len() as u32,
             NH as u32,
             NKV as u32,
@@ -1028,6 +1038,7 @@ fn moe_step_matches_cpu() {
     let mut mask = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("alloc mask");
     let shared = inferram::backend::nvidia::device::MappedHost::zeroed(&gpu.ctx, 32)
         .expect("shared mapped host");
+    let state1 = state_dev(&gpu, 0, 0, 0);
     kernels
         .moe_router_topk(
             &gpu,
@@ -1038,8 +1049,8 @@ fn moe_step_matches_cpu() {
             &mut mask,
             shared.dev_slice(16, 2 + K),
             shared.dev_slice(0, 1),
+            &state1,
             0,
-            1,
             N_EXP as u32,
             K as u32,
             N_EXP as u32,
@@ -1080,6 +1091,7 @@ fn moe_step_matches_cpu() {
         let ev = gpu.copy_stream.record_event(None).expect("record");
         gpu.stream.wait(&ev).expect("wait");
     }
+    let state2 = state_dev(&gpu, 0, 0, 1);
     kernels
         .moe_router_topk(
             &gpu,
@@ -1090,8 +1102,8 @@ fn moe_step_matches_cpu() {
             &mut mask,
             shared.dev_slice(16, 2 + K),
             shared.dev_slice(0, 1),
+            &state2,
             0,
-            2,
             N_EXP as u32,
             K as u32,
             N_EXP as u32,
@@ -1492,8 +1504,9 @@ fn embedding_ple_matches_cpu() {
     dequant_row(13, &w, 0, &mut y_cpu).expect("cpu dequant_row");
     let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("h2d");
     let mut y_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, n_blocks * 256).expect("alloc");
+    let state = state_dev(&gpu, 0, 0, 0);
     kernels
-        .q5k_dequant_row(&gpu, &w_dev, &mut y_dev, 0, n_blocks as u32)
+        .q5k_dequant_row(&gpu, &w_dev, &mut y_dev, &state, n_blocks as u32)
         .expect("q5k_dequant_row");
     let y_gpu = y_dev.to_host_vec(&gpu.stream).expect("d2h");
     // f16 conversions are exact on both sides -> expect bit-exact
@@ -2386,6 +2399,155 @@ fn graph_capture_replays_bit_exact() {
     );
 }
 
+#[test]
+fn state_indexer_kernels_match_scalar() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    const DIM: usize = 128;
+    const RATIO: usize = 4;
+    const WIDTH: usize = 8;
+    const POSITIONS: usize = 19;
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let keys_v: Vec<f32> = (0..POSITIONS * DIM)
+        .map(|i| ((hash(i as u32, 91) % 2000) as f32 / 1000.0) - 1.0)
+        .collect();
+    let knorm_v: Vec<f32> = (0..DIM)
+        .map(|i| (hash(i as u32, 97) % 100) as f32 / 100.0)
+        .collect();
+    let mut keys = DeviceBuffer::from_host(&gpu.stream, &keys_v).expect("keys");
+    let knorm = DeviceBuffer::from_host(&gpu.stream, &knorm_v).expect("knorm");
+    let idx_k = DeviceBuffer::from_host(&gpu.stream, &vec![0.25f32; DIM]).expect("idx_k");
+    let mut blocks =
+        DeviceBuffer::<f32>::zeroed(&gpu.stream, POSITIONS.div_ceil(RATIO) * DIM).expect("blocks");
+    let scalar_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, DIM).expect("scalar_out");
+    let eps = 1e-5f32;
+    let ts = 0.9f32;
+    let n_rot = 32u32;
+
+    let mut prev_keys = keys_v.clone();
+    for pos in 0..POSITIONS {
+        let state = state_dev(&gpu, 0, pos as u32, 0);
+        kernels
+            .indexer_key_store_state(&gpu, &mut keys, &idx_k, &state, DIM as u32)
+            .expect("key store");
+        let got_keys = keys.to_host_vec(&gpu.stream).expect("d2h keys");
+        let mut want_keys = prev_keys.clone();
+        want_keys[pos * DIM..(pos + 1) * DIM].fill(0.25);
+        assert_eq!(got_keys, want_keys, "key store at pos {pos}");
+        prev_keys = want_keys;
+
+        let n = pos + 1;
+        let before = blocks.to_host_vec(&gpu.stream).expect("d2h blocks");
+        kernels
+            .indexer_pool_state(
+                &gpu,
+                &keys,
+                &knorm,
+                &mut blocks,
+                &state,
+                RATIO as u32,
+                WIDTH as u32,
+                0,
+                DIM as u32,
+                eps,
+                ts,
+                n_rot,
+            )
+            .expect("pool block");
+        let after = blocks.to_host_vec(&gpu.stream).expect("d2h blocks");
+        if n % RATIO == 0 {
+            let blk = n / RATIO - 1;
+            let start = blk * RATIO;
+            kernels
+                .indexer_pool(
+                    &gpu,
+                    &keys,
+                    &knorm,
+                    scalar_out.cu_deviceptr(),
+                    DIM,
+                    start as u32,
+                    (start + RATIO) as u32,
+                    DIM as u32,
+                    eps,
+                    ts,
+                    n_rot,
+                    start as u32,
+                )
+                .expect("scalar pool");
+            let want = scalar_out.to_host_vec(&gpu.stream).expect("d2h scalar");
+            assert_eq!(
+                &after[blk * DIM..(blk + 1) * DIM],
+                &want[..],
+                "block pool differs at pos {pos}"
+            );
+        } else {
+            assert_eq!(after, before, "block pool was not a no-op at pos {pos}");
+        }
+
+        // tail mode: active only when n > WIDTH and n is not a multiple of RATIO
+        let before_tail = blocks.to_host_vec(&gpu.stream).expect("d2h blocks");
+        kernels
+            .indexer_pool_state(
+                &gpu,
+                &keys,
+                &knorm,
+                &mut blocks,
+                &state,
+                RATIO as u32,
+                WIDTH as u32,
+                1,
+                DIM as u32,
+                eps,
+                ts,
+                n_rot,
+            )
+            .expect("pool tail");
+        let after_tail = blocks.to_host_vec(&gpu.stream).expect("d2h blocks");
+        if n > WIDTH && n % RATIO != 0 {
+            let n_full = n / RATIO;
+            let start = n_full * RATIO;
+            kernels
+                .indexer_pool(
+                    &gpu,
+                    &keys,
+                    &knorm,
+                    scalar_out.cu_deviceptr(),
+                    DIM,
+                    start as u32,
+                    n as u32,
+                    DIM as u32,
+                    eps,
+                    ts,
+                    n_rot,
+                    start as u32,
+                )
+                .expect("scalar tail");
+            let want = scalar_out.to_host_vec(&gpu.stream).expect("d2h scalar");
+            assert_eq!(
+                &after_tail[n_full * DIM..(n_full + 1) * DIM],
+                &want[..],
+                "tail pool differs at pos {pos}"
+            );
+        } else {
+            assert_eq!(
+                after_tail, before_tail,
+                "tail pool was not a no-op at pos {pos}"
+            );
+        }
+    }
+    eprintln!("PASS state_indexer_kernels_match_scalar");
+}
+
 // ---- batched prefill kernels: batched vs per-token equivalence -----------------
 
 mod batched_prefill {
@@ -3115,6 +3277,7 @@ mod batched_prefill {
                 let mut qgt = h2d(&gpu, &qg[t * nh_q..(t + 1) * nh_q]);
                 let kkt = h2d(&gpu, &kk[t * nh_k..(t + 1) * nh_k]);
                 let mut knt = zeros(&gpu, nh_k);
+                let state = state_dev(&gpu, 0, (pos0 + t) as u32, 0);
                 kernels
                     .qk_prep(
                         &gpu,
@@ -3123,7 +3286,7 @@ mod batched_prefill {
                         &mut knt,
                         &qn_d,
                         &knorm_d,
-                        (pos0 + t) as u32,
+                        &state,
                         theta,
                         eps,
                         n_rot,
@@ -3170,6 +3333,7 @@ mod batched_prefill {
                 let mut vd = DeviceBuffer::from_host(&gpu.stream, &kv_w).unwrap();
                 let knt = h2d(&gpu, &kn[t * per..(t + 1) * per]);
                 let vvt = h2d(&gpu, &vv[t * per..(t + 1) * per]);
+                let state = state_dev(&gpu, 0, (pos0 + t) as u32, 0);
                 kernels
                     .kv_append(
                         &gpu,
@@ -3177,7 +3341,7 @@ mod batched_prefill {
                         &vvt,
                         &mut kd,
                         &mut vd,
-                        (pos0 + t) as u32,
+                        &state,
                         n_kv as u32,
                         hd as u32,
                     )
@@ -3210,8 +3374,9 @@ mod batched_prefill {
             let mut want = Vec::new();
             for t in 0..bt {
                 let mut xt = h2d(&gpu, &x[t * hpt * hdim..(t + 1) * hpt * hdim]);
+                let state = state_dev(&gpu, 0, (pos0 + t) as u32, 0);
                 kernels
-                    .rope(&gpu, &mut xt, hdim as u32, n_rot, (pos0 + t) as u32, theta)
+                    .rope(&gpu, &mut xt, hdim as u32, n_rot, &state, theta)
                     .unwrap();
                 want.extend_from_slice(&xt.to_host_vec(&gpu.stream).unwrap());
             }
@@ -3252,6 +3417,7 @@ mod batched_prefill {
             for t in 0..bt {
                 let qgt = h2d(&gpu, &qg[t * n_head * 2 * hd..(t + 1) * n_head * 2 * hd]);
                 let mut ot = zeros(&gpu, n_head * hd);
+                let state = state_dev(&gpu, 0, (pos0 + t) as u32, 0);
                 kernels
                     .attend_dense(
                         &gpu,
@@ -3260,6 +3426,7 @@ mod batched_prefill {
                         &kvv_d,
                         &empty,
                         &mut ot,
+                        &state,
                         (pos0 + t + 1) as u32,
                         n_head as u32,
                         n_kv as u32,
@@ -3314,6 +3481,7 @@ mod batched_prefill {
                     DeviceBuffer::from_host(&gpu.stream, &cells[t * width..t * width + ct])
                         .unwrap();
                 let mut ot = zeros(&gpu, n_head * hd);
+                let state = state_dev(&gpu, 0, (pos0 + t) as u32, 0);
                 kernels
                     .attend_dense(
                         &gpu,
@@ -3322,6 +3490,7 @@ mod batched_prefill {
                         &kvv_d,
                         &cells_t,
                         &mut ot,
+                        &state,
                         ct as u32,
                         n_head as u32,
                         n_kv as u32,
@@ -3622,8 +3791,9 @@ mod batched_prefill {
             let mut want = Vec::new();
             for &tok in &tokens {
                 let mut ot = zeros(&gpu, nb * 256);
+                let state = state_dev(&gpu, tok, 0, 0);
                 kernels
-                    .q5k_dequant_row(&gpu, &w_d, &mut ot, tok * nb as u32, nb as u32)
+                    .q5k_dequant_row(&gpu, &w_d, &mut ot, &state, nb as u32)
                     .unwrap();
                 want.extend_from_slice(&ot.to_host_vec(&gpu.stream).unwrap());
             }
@@ -3664,6 +3834,7 @@ mod batched_prefill {
                 let mut st_d = DeviceBuffer::<u32>::zeroed(&gpu.stream, K).unwrap();
                 let mut wt_d = zeros(&gpu, K);
                 let mut mask = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).unwrap();
+                let state = state_dev(&gpu, 0, 0, t as u32);
                 kernels
                     .moe_router_topk(
                         &gpu,
@@ -3674,8 +3845,8 @@ mod batched_prefill {
                         &mut mask,
                         shared.dev_slice(16, 2 + K),
                         shared.dev_slice(0, 1),
+                        &state,
                         0,
-                        (t + 1) as u32,
                         NEXP as u32,
                         K as u32,
                         NEXP as u32,

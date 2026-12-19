@@ -9,6 +9,7 @@ use cuda_core::{DeviceBuffer, Stream};
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
+use crate::backend::nvidia::graph::TokenGraph;
 use crate::backend::BackendSession;
 use crate::backend::R;
 /// Total VRAM bytes a session of `cap` positions needs (for budget
@@ -60,6 +61,11 @@ pub struct NvSession {
     pub scratch: Option<crate::backend::nvidia::forward::Scratch>,
     /// batched prefill scratch (None when the configured batch size is 1)
     pub pbatch: Option<crate::backend::nvidia::prefill::PrefillScratch>,
+    /// captured decode graph(s): one dense whole-token graph for now; the
+    /// segment follow-up adds entries here for the QSA select regime
+    pub graphs: Vec<TokenGraph>,
+    /// set when capture failed; this session stays on the eager path
+    pub graph_disabled: bool,
     stream: Arc<Stream>,
 }
 
@@ -154,8 +160,17 @@ impl NvSession {
             ple_toks: std::collections::VecDeque::new(),
             scratch: Some(scratch),
             pbatch,
+            graphs: Vec::new(),
+            graph_disabled: false,
             stream: Arc::clone(&gpu.stream),
         })
+    }
+}
+
+impl Drop for NvSession {
+    fn drop(&mut self) {
+        // destroy graphs while the session's device buffers are still alive
+        self.graphs.clear();
     }
 }
 

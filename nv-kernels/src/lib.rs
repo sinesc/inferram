@@ -24,6 +24,12 @@ use cuda_device::fence::threadfence_system;
 use cuda_device::vector::F32x2;
 use cuda_device::{SharedArray, device, kernel, thread, warp};
 
+// Indices into the host-written decode state slice (see forward.rs DecState).
+const DS_TOK: usize = 0;
+const DS_POS: usize = 1;
+const DS_SEQ: usize = 2;
+const DS_HEAD_BASE: usize = 3;
+
 // ---- P10b capability spikes ---------------------------------------------------
 //
 // These exist to answer, before any of P10c..P10e is built, whether a *bounded*
@@ -580,13 +586,13 @@ pub fn gdn_l2_norm(x: &[f32], out: &mut [f32], n: u32, eps: f32) {
 /// at `pos` and multiplies by `theta_scale` per pair (text IMROPE = plain
 /// NEOX, all sections share the position). Mirrors cpu `rope_text`.
 #[kernel]
-pub fn rope(x: &mut [f32], head_dim: u32, n_rot: u32, pos: u32, theta_scale: f32) {
+pub fn rope(x: &mut [f32], head_dim: u32, n_rot: u32, state: &[u32], theta_scale: f32) {
     let h = thread::index_1d().get();
     let n_heads = x.len() / head_dim as usize;
     if h < n_heads {
         let base = h * head_dim as usize;
         let half = (n_rot / 2) as usize;
-        let mut theta = pos as f32;
+        let mut theta = state[DS_POS] as f32;
         let mut p = 0;
         while p < half {
             let c = theta.cos();
@@ -680,6 +686,119 @@ pub fn indexer_pool(
     }
 }
 
+/// Copy this position's raw indexer key into the session cache. State-driven so
+/// the dense decode graph has no position-dependent device pointer in a kernel
+/// argument.
+#[kernel]
+pub fn indexer_key_store_state(
+    keys: &mut [f32], idx_k: &[f32], state: &[u32], dim: u32,
+) {
+    let pos = state[DS_POS] as usize;
+    let d = dim as usize;
+    if d == 0 || pos >= keys.len() / d || idx_k.len() < d {
+        return;
+    }
+    let tid = thread::index_1d().get();
+    if tid < d {
+        keys[pos * d + tid] = idx_k[tid];
+    }
+}
+
+/// State-guarded indexer block pooling: `tail == 0` pools the block completed at
+/// `n = pos + 1`, `tail != 0` pools the partial tail block once selection is
+/// active (`n > width`). No-op when its condition does not hold. Same arithmetic
+/// as `indexer_pool`.
+#[kernel]
+pub fn indexer_pool_state(
+    keys: &[f32],
+    k_norm: &[f32],
+    blocks: &mut [f32],
+    state: &[u32],
+    ratio: u32,
+    width: u32,
+    tail: u32,
+    dim: u32,
+    eps: f32,
+    theta_scale: f32,
+    n_rot: u32,
+) {
+    let n = state[DS_POS] + 1;
+    if ratio == 0 {
+        return;
+    }
+    let d = dim as usize;
+    if d == 0 || d > 128 || k_norm.len() < d {
+        return;
+    }
+    let (blk, start, end) = if tail == 0 {
+        if !n.is_multiple_of(ratio) {
+            return;
+        }
+        let blk = (n / ratio - 1) as usize;
+        let start = blk * ratio as usize;
+        (blk, start, start + ratio as usize)
+    } else {
+        if n <= width || n.is_multiple_of(ratio) {
+            return;
+        }
+        let blk = (n / ratio) as usize;
+        let start = blk * ratio as usize;
+        (blk, start, n as usize)
+    };
+    if end <= start || end > keys.len() / d || (blk + 1) * d > blocks.len() {
+        return;
+    }
+    let out_base = blk * d;
+    let tid = thread::index_1d().get() % 256;
+    let rows = end - start;
+    static mut X: SharedArray<f32, 128> = SharedArray::UNINIT;
+    static mut SCALE: SharedArray<f32, 1> = SharedArray::UNINIT;
+    if tid < d {
+        let mut sum = 0.0f32;
+        let mut m = 0;
+        while m < rows {
+            sum += keys[(start + m) * d + tid];
+            m += 1;
+        }
+        unsafe { X[tid] = sum / rows as f32 };
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        let mut ss = 0.0f64;
+        let mut i = 0;
+        while i < d {
+            let v = unsafe { X[i] };
+            ss += (v * v) as f64;
+            i += 1;
+        }
+        let mean = (ss / d as f64) as f32;
+        unsafe { SCALE[0] = 1.0 / (mean + eps).sqrt() };
+    }
+    thread::sync_threads();
+    if tid < d {
+        let s = unsafe { SCALE[0] };
+        unsafe {
+            blocks[out_base + tid] = X[tid] * s * k_norm[tid];
+        }
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        let half = (n_rot / 2) as usize;
+        let mut theta = start as f32;
+        let mut p = 0;
+        while p < half {
+            let c = theta.cos();
+            let sn = theta.sin();
+            let x0 = blocks[out_base + p];
+            let x1 = blocks[out_base + p + half];
+            blocks[out_base + p] = x0 * c - x1 * sn;
+            blocks[out_base + p + half] = x0 * sn + x1 * c;
+            theta *= theta_scale;
+            p += 1;
+        }
+    }
+}
+
 /// Score pooled indexer blocks against the query:
 /// `scores[b] = sum_h relu(dot(q_h, block_b))` - relu per head, then summed, the
 /// reference's order. One thread per block with heads and dims ascending, so the
@@ -754,7 +873,7 @@ pub fn qk_prep(
     kn: &mut [f32],
     q_norm: &[f32],
     k_norm: &[f32],
-    pos: u32,
+    state: &[u32],
     theta_scale: f32,
     eps: f32,
     n_rot: u32,
@@ -785,7 +904,7 @@ pub fn qk_prep(
         let half = (n_rot / 2) as usize;
         if (tid as usize) < half {
             let p = tid as usize;
-            let mut theta = pos as f32;
+            let mut theta = state[DS_POS] as f32;
             let mut j = 0;
             while j < p {
                 theta *= theta_scale;
@@ -827,13 +946,21 @@ pub fn kv_append(
     vv: &[f32],
     kv_k: &mut [u16],
     kv_v: &mut [u16],
-    pos: u32,
+    state: &[u32],
     n_kv: u32,
     head_dim: u32,
 ) {
     let i = thread::index_1d().get();
-    if i < (n_kv * head_dim) as usize {
-        let base = pos as usize * n_kv as usize * head_dim as usize + i;
+    let n = (n_kv * head_dim) as usize;
+    if n == 0 || kn.len() < n || vv.len() < n {
+        return;
+    }
+    let pos = state[DS_POS] as usize;
+    if pos >= kv_k.len() / n || pos >= kv_v.len() / n {
+        return;
+    }
+    if i < n {
+        let base = pos * n + i;
         let kf = cuda_device::convert::cvt_f16x2_f32(kn[i], 0.0);
         let vf = cuda_device::convert::cvt_f16x2_f32(vv[i], 0.0);
         // SAFETY: bounds checked above
@@ -856,6 +983,7 @@ pub fn attend_dense(
     kv_v: &[u16],
     cells: &[u32],
     out: &mut [f32],
+    state: &[u32],
     n_cells: u32,
     n_head: u32,
     n_kv: u32,
@@ -870,11 +998,18 @@ pub fn attend_dense(
         return;
     }
     let h = h as usize;
-    let n_cells = n_cells as usize;
+    // dense decode derives its causal length from the device state; the selected
+    // path carries the fixed selection width in `n_cells`
+    let use_cells = cells.len() > 0;
+    let n_cells = if use_cells { n_cells as usize } else { state[DS_POS] as usize + 1 };
+    if n_cells == 0 || n_cells > MAX_CELLS { return; }
+    if use_cells && n_cells > cells.len() { return; }
+    let need = n_cells * n_kv as usize * HD;
+    if kv_k.len() < need || kv_v.len() < need || qg.len() < n_head as usize * 2 * HD || out.len() < n_head as usize * HD {
+        return;
+    }
     let kvh = (h / gqa_group as usize) as u32;
     let kq_scale = 1.0 / (HD as f32).sqrt();
-    // uniform for the whole block: one predicate, no duplicated attention body
-    let use_cells = cells.len() > 0;
 
     static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
     static mut SCORES: SharedArray<f32, MAX_CELLS> = SharedArray::UNINIT;
@@ -1220,11 +1355,12 @@ pub fn moe_router_topk(
     mask_out: &mut [u32],
     log_out: &mut [u32],
     head_out: &[SystemAtomicU32],
+    state: &[u32],
     layer: u32,
-    head_value: u32,
     n: u32,
     k: u32,
 ) {
+    let head_value = state[DS_HEAD_BASE] + layer + 1;
     let tid = thread::index_1d().get() % 256;
     // this layer's slice of the per-layer selection array
     let sbase = (layer * k) as usize;
@@ -2041,15 +2177,19 @@ pub fn hc_combine(res: &mut [f32], block_out: &[f32], inject: &[f32], n: u32, hc
 /// handles elements 64g+l and 64g+32+l of super-block g = t/64, l = t%32).
 /// Mirrors dequant.rs `dequant_q5_k` element mapping exactly.
 #[kernel]
-pub fn q5k_dequant_row(w: &[u8], out: &mut [f32], row_off_blocks: u32, n_blocks: u32) {
+pub fn q5k_dequant_row(w: &[u8], out: &mut [f32], state: &[u32], n_blocks: u32) {
     let tid = thread::index_1d().get() % 256;
     let g = (tid / 64) as usize; // super-block group 0..3
     let l = tid % 64; // 0..63; lo at l, hi at l%32 within the group
     let l = l % 32;
     let nb = n_blocks as usize;
+    let row_off_blocks = state[DS_TOK] as usize * nb;
+    if nb == 0 || (row_off_blocks + nb) * 176 > w.len() || nb * 256 > out.len() {
+        return;
+    }
     let mut b = 0;
     while b < nb {
-        let off = (row_off_blocks as usize + b) * 176;
+        let off = (row_off_blocks + b) * 176;
         let d = f16_bits_to_f32(read_u16_le(w, off));
         let dmin = f16_bits_to_f32(read_u16_le(w, off + 2));
         let (sc0, m0) = get_scale_min_k4(2 * g, w, off + 4);

@@ -48,7 +48,7 @@ fn forward_matches_cpu() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let t0 = std::time::Instant::now();
     let cpu = CpuModel::open(Path::new(&trunk), Some(Path::new(&engram))).expect("cpu load");
-    let nv = nvidia::open(
+    let nv = nvidia::open_backend(
         Path::new(&trunk),
         Some(Path::new(&engram)),
         &LoadOpts::default(),
@@ -98,6 +98,12 @@ fn forward_matches_cpu() {
         max_delta,
         gpu_ms / (steps + prompt.len() - 1) as f64
     );
+    if inferram::backend::nvidia::forward::graph_enabled() {
+        assert!(
+            nv.weights().graph_launches() > 0,
+            "dense decode did not use the captured graph"
+        );
+    }
 }
 
 /// P10d gate (the plan's miss-injection test): hold each layer's slab to one
@@ -168,6 +174,12 @@ fn tiny_cache_lockstep_matches_cpu() {
         s.evictions > 0,
         "the shrunken cache never had to evict - the test did not force waits"
     );
+    if inferram::backend::nvidia::forward::graph_enabled() {
+        assert!(
+            nv.weights().graph_launches() > 0,
+            "tiny-cache lockstep did not use the captured graph"
+        );
+    }
 }
 
 /// The 2051-cell crossover, CPU vs GPU: the QSA selection path against the dense

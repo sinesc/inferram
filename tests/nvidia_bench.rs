@@ -409,6 +409,8 @@ fn kernel_microbench() {
         let doorbell = DeviceBuffer::<u32>::zeroed(&gpu.stream, NEXP).expect("bell");
         let mut mask = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("mask");
         let shared = MappedHost::zeroed(&gpu.ctx, 32).expect("shared");
+        let state = DeviceBuffer::<u32>::from_host(&gpu.stream, &[0u32, 0, 0, 0, 0, 0, 0, 0])
+            .expect("state");
         for _ in 0..3 {
             kernels
                 .moe_router_topk(
@@ -420,8 +422,8 @@ fn kernel_microbench() {
                     &mut mask,
                     shared.dev_slice(16, 2 + K),
                     shared.dev_slice(0, 1),
+                    &state,
                     0,
-                    1,
                     NEXP as u32,
                     K as u32,
                     NEXP as u32,
@@ -432,7 +434,7 @@ fn kernel_microbench() {
         let e0 = ev(&gpu);
         let e1 = ev(&gpu);
         e0.record(&gpu.stream).expect("rec");
-        for i in 0..iters {
+        for _ in 0..iters {
             kernels
                 .moe_router_topk(
                     &gpu,
@@ -443,8 +445,8 @@ fn kernel_microbench() {
                     &mut mask,
                     shared.dev_slice(16, 2 + K),
                     shared.dev_slice(0, 1),
+                    &state,
                     0,
-                    (i + 2) as u32,
                     NEXP as u32,
                     K as u32,
                     NEXP as u32,

@@ -316,6 +316,8 @@ pub struct NvWeights {
     log_seen: AtomicU32,
     /// token sequence number (also the value `mark_done` publishes)
     token_seq: AtomicU32,
+    /// number of decode tokens launched via a captured graph (diagnostics/tests)
+    graph_launches: AtomicU64,
     /// base of the current token's log-head values: `(seq - 1) * n_layer`
     token_base: AtomicU32,
     /// `INFERRAM_NVIDIA_NOWAIT` debug bypass for `moe_wait`
@@ -548,6 +550,7 @@ impl NvWeights {
             pins: Mutex::new(PinState::new(prof_dims.0, n_expert_used)),
             log_seen: AtomicU32::new(0),
             token_seq: AtomicU32::new(0),
+            graph_launches: AtomicU64::new(0),
             token_base: AtomicU32::new(0),
             nowait: u32::from(std::env::var("INFERRAM_NVIDIA_NOWAIT").ok().as_deref() == Some("1")),
             wait_budget: MOE_WAIT_BUDGET,
@@ -1572,6 +1575,13 @@ impl NvWeights {
     }
 
     /// Host-phase accumulators, written from the decode step (ns).
+    pub fn graph_add(&self) {
+        self.graph_launches.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn graph_launches(&self) -> u64 {
+        self.graph_launches.load(Ordering::Relaxed)
+    }
+
     pub fn t_issue_add(&self, ns: u64) {
         self.t_issue.fetch_add(ns, Ordering::Relaxed);
     }
