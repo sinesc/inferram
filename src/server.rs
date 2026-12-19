@@ -16,7 +16,9 @@
 //! `tool_calls`, `length` or `error`, and a stream always
 //! ends with a finish chunk plus `[DONE]` - also when the engine failed, so a
 //! client can tell a truncation from a completed answer. `INFERRAM_STATS=1` logs
-//! the backend counters after every request.
+//! the backend counters after every request. `INFERRAM_TPS_INTERVAL=<s>` prints
+//! per-phase progress (reading/thinking/writing/tool-call: tokens and rate) to
+//! stderr every `<s>` seconds and once when a phase ends; unset/0 disables it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -148,6 +150,124 @@ fn floor_char_boundary(s: &str, i: usize) -> usize {
     i
 }
 
+// ---- progress status (INFERRAM_TPS_INTERVAL) ------------------------------------------------
+
+/// `INFERRAM_TPS_INTERVAL`: status interval in seconds; 0/unset/invalid disables.
+fn status_interval() -> Option<f64> {
+    std::env::var("INFERRAM_TPS_INTERVAL").ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    Reading,
+    Thinking,
+    Writing,
+    ToolCall,
+}
+
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Reading => "reading",
+            Phase::Thinking => "thinking",
+            Phase::Writing => "writing",
+            Phase::ToolCall => "tool-call",
+        }
+    }
+}
+
+fn format_status(phase: Phase, n: usize, total: usize, k: f64) -> String {
+    format!("{}: {}/{} tokens, {:.1} token/s", phase.label(), n, total, k)
+}
+
+/// Per-phase progress printer. All methods are no-ops while `interval` is
+/// None, so a disabled server behaves exactly as before.
+struct Progress {
+    interval: Option<f64>,     // None = disabled
+    phase: Phase,
+    n: usize,                  // tokens in the current phase
+    total: usize,              // uncached prompt len (Reading) or max_tokens
+    start: std::time::Instant, // current phase start
+    last: std::time::Instant,  // last print (periodic + phase-finish)
+    finalized: bool,           // current phase's finish line already printed
+}
+
+impl Progress {
+    fn new(interval: Option<f64>, phase: Phase, total: usize) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            interval,
+            phase,
+            n: 0,
+            total,
+            start: now,
+            last: now,
+            finalized: false,
+        }
+    }
+
+    /// Periodic line, if the interval elapsed. Silent once the phase is
+    /// finalized (e.g. after prefill, while the first decode step runs).
+    fn tick(&mut self) {
+        if self.interval.is_none() || self.finalized {
+            return;
+        }
+        if self.last.elapsed().as_secs_f64() >= self.interval.unwrap() {
+            self.print();
+            self.last = std::time::Instant::now();
+        }
+    }
+
+    /// Force the finish line for the current phase (phase finished / job
+    /// finished). Idempotent per phase via `finalized`. A phase that produced
+    /// no tokens (e.g. the tool-close tag flipping straight to "writing" at
+    /// the end of a call) prints nothing.
+    fn finish_phase(&mut self) {
+        if self.interval.is_some() && !self.finalized {
+            if self.n > 0 {
+                self.print();
+            }
+            self.finalized = true;
+        }
+    }
+
+    fn print(&self) {
+        let el = self.start.elapsed().as_secs_f64().max(1e-6);
+        let k = self.n as f64 / el;
+        eprintln!("{}", format_status(self.phase, self.n, self.total, k));
+    }
+
+    /// Switch phase: prints the outgoing phase (its final line, unless it was
+    /// already printed - the prefill finish sets `finalized`), resets
+    /// counters/timers. `total` follows the new phase.
+    fn enter(&mut self, phase: Phase, total: usize) {
+        if self.interval.is_none() || phase == self.phase {
+            return;
+        }
+        self.finish_phase();
+        self.phase = phase;
+        self.n = 0;
+        self.total = total;
+        let now = std::time::Instant::now();
+        self.start = now;
+        self.last = now;
+        self.finalized = false;
+    }
+}
+
+/// Phase of one generated token, evaluated after `AnswerStream::push`.
+fn phase_of(ans: &template::AnswerStream) -> Phase {
+    if ans.in_think() {
+        Phase::Thinking
+    } else if ans.in_tool() {
+        Phase::ToolCall
+    } else {
+        Phase::Writing
+    }
+}
+
 /// The generation loop, run on the worker thread. Pushes decoded deltas and a
 /// final result over `out`.
 ///
@@ -197,19 +317,53 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
         .token_id(template::THINK_O)
         .is_some_and(|t| ids.last().copied() == Some(t));
 
-    let mut logits = match model.forward(sess, &ids[reuse..]) {
-        Ok(l) => l,
-        Err(e) => {
-            sess.reset();
-            let _ = out.send(Out::Failed {
-                message: e.to_string(),
-                text: String::new(),
-                reasoning: String::new(),
-                prompt_tokens,
-                completion_tokens: 0,
-                tool_calls: Vec::new(),
-            });
-            return;
+    // Progress status (INFERRAM_TPS_INTERVAL). Chunked prefill only runs
+    // when enabled, so the default path keeps its single forward call.
+    let interval = status_interval();
+    let mut prog = Progress::new(interval, Phase::Reading, ids.len() - reuse);
+    let mut logits = if interval.is_some() {
+        let mut last = Vec::new();
+        for (i, part) in ids[reuse..].chunks(model.prefill_batch()).enumerate() {
+            // periodic line between chunks (before forwarding the next one,
+            // so the final chunk never double-prints with finish_phase)
+            if i > 0 {
+                prog.tick();
+            }
+            match model.forward(sess, part) {
+                Ok(l) => last = l,
+                Err(e) => {
+                    sess.reset();
+                    let _ = out.send(Out::Failed {
+                        message: e.to_string(),
+                        text: String::new(),
+                        reasoning: String::new(),
+                        prompt_tokens,
+                        completion_tokens: 0,
+                        tool_calls: Vec::new(),
+                    });
+                    return;
+                }
+            }
+            prog.n += part.len();
+        }
+        // a failed read prints nothing; a finished one prints its final line
+        prog.finish_phase();
+        last
+    } else {
+        match model.forward(sess, &ids[reuse..]) {
+            Ok(l) => l,
+            Err(e) => {
+                sess.reset();
+                let _ = out.send(Out::Failed {
+                    message: e.to_string(),
+                    text: String::new(),
+                    reasoning: String::new(),
+                    prompt_tokens,
+                    completion_tokens: 0,
+                    tool_calls: Vec::new(),
+                });
+                return;
+            }
         }
     };
     sess.save_prompt_checkpoint();
@@ -258,6 +412,9 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
         generated += 1;
 
         let (r_piece, _c_piece) = ans.push(next);
+        prog.n += 1;
+        prog.enter(phase_of(&ans), p.max_tokens);
+        prog.tick();
         for call in ans.take_calls() {
             calls.push(call);
         }
@@ -299,6 +456,7 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
                 // text, so read the complete strings after it.
                 let _ = ans.finish();
                 drain_events(&mut ans, out, &mut started);
+                prog.finish_phase();
                 sess.reset();
                 let _ = out.send(Out::Failed {
                     message: e.to_string(),
@@ -340,6 +498,7 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
         finish = "tool_calls";
     }
 
+    prog.finish_phase();
     let _ = out.send(Out::Finished {
         text,
         reasoning,
@@ -1435,5 +1594,46 @@ mod tests {
             &c
         )
         .is_err());
+    }
+
+    #[test]
+    fn phase_labels_and_status_format() {
+        assert_eq!(Phase::Reading.label(), "reading");
+        assert_eq!(Phase::Thinking.label(), "thinking");
+        assert_eq!(Phase::Writing.label(), "writing");
+        assert_eq!(Phase::ToolCall.label(), "tool-call");
+        assert_eq!(
+            format_status(Phase::Reading, 123, 456, 78.94),
+            "reading: 123/456 tokens, 78.9 token/s"
+        );
+        assert_eq!(
+            format_status(Phase::ToolCall, 0, 512, 0.0),
+            "tool-call: 0/512 tokens, 0.0 token/s"
+        );
+    }
+
+    #[test]
+    fn progress_disabled_is_a_silent_noop() {
+        // disabled: enter() must not switch phase (no printing machinery to
+        // observe, but the state stays put and nothing panics)
+        let mut p = Progress::new(None, Phase::Reading, 10);
+        p.n += 3;
+        p.tick();
+        p.enter(Phase::Writing, 100);
+        assert_eq!(p.phase, Phase::Reading);
+        assert_eq!(p.n, 3);
+        p.finish_phase();
+        assert!(!p.finalized);
+        // enabled: finish_phase is idempotent per phase and enter() moves on
+        let mut p = Progress::new(Some(0.2), Phase::Reading, 10);
+        p.n += 10;
+        p.finish_phase();
+        assert!(p.finalized);
+        p.finish_phase(); // no second line
+        p.enter(Phase::Writing, 100);
+        assert_eq!(p.phase, Phase::Writing);
+        assert_eq!(p.n, 0);
+        assert_eq!(p.total, 100);
+        assert!(!p.finalized);
     }
 }

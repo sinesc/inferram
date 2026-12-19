@@ -14,6 +14,7 @@ which GPU the `nvidia` backend uses, e.g. `CUDA_VISIBLE_DEVICES=1`.
 | Variable | Effect |
 |---|---|
 | `INFERRAM_STATS=1` | Log VRAM, expert-cache, upload-pool and profile counters after every request (`serve`) / at the end of a run (`generate`). This is what tells a truncated answer (cache pressure, context exhausted) apart from a model that stopped on its own. |
+| `INFERRAM_TPS_INTERVAL=<s>` | Print per-phase progress (`reading`/`thinking`/`writing`/`tool-call`: tokens and rate) to stderr every `<s>` seconds and once when a phase ends (`serve`). Unset/0 disables. |
 | `INFERRAM_PHASES=1` | Dump per-phase forward timings on `generate`. |
 | `INFERRAM_ATTN_PHASES=1` | Dump the attention breakdown on `generate`. |
 | `INFERRAM_MOE_PHASES=1` | Dump the MoE breakdown on `generate`. |

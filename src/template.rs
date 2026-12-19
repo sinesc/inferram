@@ -869,6 +869,11 @@ impl<'a> AnswerStream<'a> {
         self.in_tool
     }
 
+    /// True while inside a think block (reasoning phase).
+    pub fn in_think(&self) -> bool {
+        self.in_think
+    }
+
     pub fn reasoning(&self) -> &str {
         &self.reasoning
     }
