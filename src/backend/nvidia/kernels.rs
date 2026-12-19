@@ -2,7 +2,7 @@
 //! artifact, load it into the CUDA context, resolve entries, and launch
 //! through the raw driver ABI.
 //!
-//! The artifact is built by `scripts/build-nv-kernels.sh` (pinned cuda-oxide
+//! The artifact is built by `dev/scripts/build-nv-kernels.sh` (pinned cuda-oxide
 //! toolchain) and committed under `nv-kernels/artifact/`, so the host crate
 //! never needs cuda-oxide or nvcc at build time - only a CUDA driver at
 //! runtime. PTX is JIT-compiled by the driver for the local arch; the
@@ -22,7 +22,7 @@ use crate::backend::nvidia::device::Gpu;
 use crate::backend::R;
 
 /// Q8_0 dequant gemv + elementwise/norm/rope PTX (sm_89). Rebuild via
-/// scripts/build-nv-kernels.sh.
+/// dev/scripts/build-nv-kernels.sh.
 const KERNELS_PTX: &[u8] = include_bytes!("../../../nv-kernels/artifact/qwen4_sm89.ptx");
 
 const BLOCK: u32 = 256;

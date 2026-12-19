@@ -1,7 +1,7 @@
 //! Microbenchmark for the hot dequant matvec kernels (informational only -
 //! no assertions). Run with:
 //!   cargo test --release --test kernels_bench -- --nocapture
-//! Numbers move with CPU frequency/thermal state; use scripts/bench.sh for
+//! Numbers move with CPU frequency/thermal state; use dev/scripts/bench.sh for
 //! end-to-end decode throughput.
 
 use std::time::Instant;

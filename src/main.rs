@@ -34,9 +34,9 @@ fn main() -> ExitCode {
             eprintln!("  inferram gguf-debug <file.gguf> <key> [key ...]");
             eprintln!("  inferram dq-blocks <file.gguf> <tensor> <first_elem> <n_elems> <raw.bin> <f32.bin>");
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
-            eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N] [--prefill-batch N]");
-            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--quiet]");
-            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--model NAME]");
+            eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N] [--prefill-batch N] [--threads N]");
+            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--threads N] [--quiet]");
+            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--threads N] [--model NAME] [--no-prefix-cache]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -68,6 +68,7 @@ fn main() -> ExitCode {
             eprintln!("  --backend selects the compute backend (default cpu). The nvidia");
             eprintln!("  backend needs a build with --features nvidia and a CUDA GPU.");
             eprintln!("  One backend per process.");
+            eprintln!("  --threads N caps the worker thread pool (default: physical cores).");
             eprintln!("  --vram-reserve-mib (nvidia only, default 512) leaves VRAM unallocated.");
             eprintln!("  --expert-profile FILE (nvidia only) loads/saves the routing-frequency");
             eprintln!("    profile that drives background expert prefill; a missing FILE is the");
@@ -267,6 +268,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut ctx: usize = 16384;
     let mut prefill_batch: Option<usize> = None;
     let mut topk: usize = 10;
+    let mut threads: Option<usize> = None;
     let mut backend_kind = BackendKind::Cpu;
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
@@ -334,6 +336,13 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--threads" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => threads = Some(n),
+                None => {
+                    eprintln!("ERROR: --threads expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             _ => {
                 eprintln!("forward: unknown argument {}", a);
                 return ExitCode::FAILURE;
@@ -356,6 +365,9 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     if tokens_arg.is_some() && prompt.is_some() {
         eprintln!("forward: --tokens and --prompt are mutually exclusive");
         return ExitCode::FAILURE;
+    }
+    if let Some(n) = threads {
+        inferram::pool::set_pool_size(n);
     }
 
     let mut model = match inferram::backend::load(
@@ -486,6 +498,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut ctx: usize = 16384;
     let mut prefill_batch: Option<usize> = None;
     let mut quiet = false;
+    let mut threads: Option<usize> = None;
     let mut backend_kind = BackendKind::Cpu;
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
@@ -606,6 +619,13 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--threads" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => threads = Some(n),
+                None => {
+                    eprintln!("ERROR: --threads expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--quiet" => quiet = true,
             _ => {
                 eprintln!("generate: unknown argument {}", a);
@@ -640,6 +660,9 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     }
     if parse_special && (prompt.is_some() || messages_json.is_some()) {
         eprintln!("generate: --parse-special applies to --messages content; it has no effect with --prompt");
+    }
+    if let Some(n) = threads {
+        inferram::pool::set_pool_size(n);
     }
 
     let mut model = match inferram::backend::load(
@@ -909,6 +932,8 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
+    let mut threads: Option<usize> = None;
+    let mut prefix_cache = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -972,6 +997,14 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 }
             },
             "--model" => model_name = next(&mut i).unwrap_or_else(|| model_name.clone()),
+            "--threads" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => threads = Some(n),
+                None => {
+                    eprintln!("ERROR: --threads expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--no-prefix-cache" => prefix_cache = false,
             _ => {
                 eprintln!("serve: unknown argument {}", a);
                 return ExitCode::FAILURE;
@@ -987,6 +1020,9 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(n) = threads {
+        inferram::pool::set_pool_size(n);
+    }
 
     let mut model = match inferram::backend::load(
         backend_kind,
@@ -1030,6 +1066,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         model_name,
         ctx,
         max_tokens_default: 256,
+        prefix_cache,
     };
     if let Err(e) = inferram::server::run(cfg, model, tok) {
         eprintln!("ERROR: server: {}", e);

@@ -5,10 +5,10 @@
 # how busy the GPU is at ~1700 launches/token - the profiler inflates each one -
 # so busy-vs-idle has to come from the driver's own utilisation signal instead.
 #
-#   CUDA_VISIBLE_DEVICES=0 scripts/util.sh
-#   MAX_TOKENS=500 SKIP=20 CUDA_VISIBLE_DEVICES=1 scripts/util.sh
+#   CUDA_VISIBLE_DEVICES=0 dev/scripts/util.sh
+#   MAX_TOKENS=500 SKIP=20 CUDA_VISIBLE_DEVICES=1 dev/scripts/util.sh
 set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 INFERRAM=./target/release/inferram
 WEIGHTS="${WEIGHTS:-/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"

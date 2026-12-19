@@ -10,9 +10,9 @@
 # compile time, so `cargo build --features nvidia` itself needs neither
 # cuda-oxide nor nvcc - only a CUDA driver at runtime.
 #
-# Usage: scripts/build-nv-kernels.sh [sm_89|sm_120a|...]   (default sm_89)
+# Usage: dev/scripts/build-nv-kernels.sh [sm_89|sm_120a|...]   (default sm_89)
 set -e
-cd "$(dirname "$0")/../nv-kernels"
+cd "$(dirname "$0")/../../nv-kernels"
 
 ARCH="${1:-sm_89}"
 CUDA_OXIDE_ROOT="${CUDA_OXIDE_ROOT:-/workspaces/Projekte/cuda-rust}"

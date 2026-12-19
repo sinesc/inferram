@@ -19,7 +19,7 @@
 #   - the trunk + engram GGUFs at the paths below (override via env)
 #   - STRATA_VERIFY=1 also needs the Strata checkout (STRATA_ROOT) + CUDA GPU
 set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 INFERRAM=./target/release/inferram
 WEIGHTS="${WEIGHTS:-/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"
@@ -28,7 +28,7 @@ GOLDEN="${GOLDEN:-tests/parity_golden.txt}"
 STRATA_ROOT="${STRATA_ROOT:-/workspaces/Projekte/Strata}"
 MAX_NEW="${MAX_NEW:-8}"
 # BACKEND=cpu|nvidia selects the compute backend (select the CUDA GPU via
-#   CUDA_VISIBLE_DEVICES, e.g. CUDA_VISIBLE_DEVICES=1 BACKEND=nvidia scripts/parity.sh)
+#   CUDA_VISIBLE_DEVICES, e.g. CUDA_VISIBLE_DEVICES=1 BACKEND=nvidia dev/scripts/parity.sh)
 BACKEND="${BACKEND:-cpu}"
 # long-context golden cases (prompt > 4096 tokens) run only with INCLUDE_LONG=1
 INCLUDE_LONG="${INCLUDE_LONG:-0}"

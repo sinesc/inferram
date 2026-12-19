@@ -11,7 +11,7 @@
 //! - nested `parallel_for` (a parallel matvec inside a parallel head loop)
 //!   executes sequentially via a thread-local depth guard - no deadlock, no
 //!   oversubscription;
-//! - one thread (or `INFERRAM_THREADS=1`) short-circuits to a direct call;
+//! - one thread (or `--threads 1`) short-circuits to a direct call;
 //! - idle workers park after ~2 ms: a server between requests uses no CPU.
 //!
 //! Soundness: every job gets its own leaked `Job` with immutable ('static)
@@ -69,14 +69,24 @@ thread_local! {
     static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Number of participating threads (workers + caller): pool size, overridable
-/// with INFERRAM_THREADS.
+/// Number of participating threads (workers + caller): pool size, settable via
+/// the `--threads` CLI flag (see `set_pool_size`).
 pub fn thread_count() -> usize {
     pool_size()
 }
 
-/// Pool size: PHYSICAL cores (SMT siblings are counted once), overridable
-/// with INFERRAM_THREADS. Measured on the dev machine: the dequant-bound
+/// Override the pool size from the command line (`--threads`). Must be called
+/// before the pool is first used (the first `parallel_for`); later calls are
+/// ignored. Values below 1 are rejected (the pool stays at its default).
+pub fn set_pool_size(n: usize) {
+    if n >= 1 {
+        let _ = POOL_SIZE.set(n);
+    }
+}
+
+/// Pool size: PHYSICAL cores (SMT siblings are counted once), overridable with
+/// `--threads` (or the INFERRAM_THREADS env var, kept as a test/benchmark hook).
+/// Measured on the dev machine: the dequant-bound
 /// decode path runs ~1.5x FASTER on 8 physical cores than on 16 SMT logical
 /// cores (spin-waiting siblings contend for the same execution units).
 ///
@@ -90,6 +100,9 @@ fn pool_size() -> usize {
 static POOL_SIZE: OnceLock<usize> = OnceLock::new();
 
 fn compute_pool_size() -> usize {
+    // INFERRAM_THREADS is a test/benchmark hook (e.g. kernels_bench runs with
+    // =1); the user-facing knob is the --threads CLI flag, which calls
+    // set_pool_size() before the pool is first used and therefore wins.
     if let Ok(s) = std::env::var("INFERRAM_THREADS") {
         if let Ok(n) = s.parse::<usize>() {
             if n >= 1 {
@@ -411,7 +424,7 @@ mod tests {
 
     #[test]
     fn two_threads_mode() {
-        // INFERRAM_THREADS is read once per process; this test only checks
+        // the pool size is fixed once per process; this test only checks
         // the pool helper stays sane at whatever size was picked
         assert!(pool_size() >= 1);
     }

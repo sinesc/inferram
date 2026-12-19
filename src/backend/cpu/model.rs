@@ -380,7 +380,7 @@ pub struct Model {
     ple_conv_w: Vec<f32>,
     theta_scale: f32,
     /// tokens per prefill chunk (see dev/plans/prefill-batching-plan.md);
-    /// INFERRAM_PREFILL_BATCH overrides, default 256, minimum 1
+    /// set via the --prefill-batch CLI flag, default 256, minimum 1
     pub prefill_batch: usize,
 }
 
@@ -418,11 +418,7 @@ impl Model {
             ssm_conv_w: Vec::new(),
             ple_conv_w: Vec::new(),
             theta_scale: 0.0,
-            prefill_batch: std::env::var("INFERRAM_PREFILL_BATCH")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&n| n >= 1)
-                .unwrap_or(256),
+            prefill_batch: 256,
         };
         m.theta_scale =
             kernels::rope_theta_scale(m.arch.rope_freq_base as f64, m.arch.rope_dim_count);

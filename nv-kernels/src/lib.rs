@@ -1,7 +1,7 @@
 //! Device kernels for the inferram nvidia backend.
 //!
 //! Built separately from the host crate with the cuda-oxide toolchain
-//! (`scripts/build-nv-kernels.sh`); the resulting PTX is checked into
+//! (`dev/scripts/build-nv-kernels.sh`); the resulting PTX is checked into
 //! `artifact/` and embedded by the host at compile time, so a plain
 //! `cargo build --features nvidia` needs neither cuda-oxide nor nvcc - only
 //! a CUDA driver at runtime.

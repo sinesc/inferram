@@ -2,7 +2,7 @@
 # Decode throughput benchmark: fixed prompt, greedy, parses the tok/s line
 # from `inferram generate`. Reports the median of N runs (default 3).
 set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 INFERRAM=./target/release/inferram
 WEIGHTS="${WEIGHTS:-/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"
@@ -11,7 +11,7 @@ MAX_TOKENS="${MAX_TOKENS:-64}"
 REPEAT="${REPEAT:-3}"
 PROMPT="${PROMPT:-The capital of France is}"
 # BACKEND=cpu|nvidia (select the CUDA GPU via CUDA_VISIBLE_DEVICES, e.g.
-#   CUDA_VISIBLE_DEVICES=1 BACKEND=nvidia scripts/bench.sh)
+#   CUDA_VISIBLE_DEVICES=1 BACKEND=nvidia dev/scripts/bench.sh)
 BACKEND="${BACKEND:-cpu}"
 
 [ -x "$INFERRAM" ] || { echo "build first: scripts/build.sh"; exit 1; }

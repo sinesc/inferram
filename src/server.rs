@@ -39,6 +39,8 @@ pub struct ServerConfig {
     pub model_name: String,
     pub ctx: usize,
     pub max_tokens_default: usize,
+    /// session prefix cache (reused across requests); `--no-prefix-cache` turns it off
+    pub prefix_cache: bool,
 }
 
 // ---- job plumbing ---------------------------------------------------------------------
@@ -1013,7 +1015,7 @@ pub fn run(cfg: ServerConfig, model: Box<dyn Backend>, tok: Tokenizer) -> std::i
                 return;
             }
         };
-        if std::env::var("INFERRAM_PREFIX_CACHE").ok().as_deref() != Some("0") {
+        if cfg.prefix_cache {
             sess.enable_prefix_cache();
         }
         while let Ok(job) = job_rx.recv() {
@@ -1145,6 +1147,7 @@ mod tests {
             model_name: "test".into(),
             ctx,
             max_tokens_default: 256,
+            prefix_cache: true,
         }
     }
 

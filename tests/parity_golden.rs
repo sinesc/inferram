@@ -67,7 +67,7 @@ fn greedy_matches_golden() {
 
     for case in &cases {
         // ctx must fit prompt + generation headroom (same sizing as
-        // scripts/parity.sh); the default 16384 does not fit the 16k case
+        // dev/scripts/parity.sh); the default 16384 does not fit the 16k case
         let n_prompt = case.ids.split(',').count();
         let ctx = (n_prompt + case.expected.len() + 16).to_string();
         let out = Command::new(bin)
