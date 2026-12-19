@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use inferram::gguf::GgufFile;
 use inferram::template::{self, ChatOpts, Message, TOOL_CALL_C, TOOL_CALL_O};
 use inferram::tokenizer::Tokenizer;
+use inferram::toolcall::CallEvent;
 
 const TRUNK: &str = "/media/dennis/storage/Models/LLMs/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
 
@@ -101,10 +102,13 @@ fn streamed_tool_calls_parse() {
     );
 
     let mut ans = template::AnswerStream::new(&tok, true);
+    let mut events = Vec::new();
     for &id in &ids {
         ans.push(id);
+        events.extend(ans.take_events());
     }
     ans.finish();
+    events.extend(ans.take_events());
 
     assert_eq!(ans.reasoning(), "I should call the tool.");
     // the call bodies never leak into the answer text
@@ -122,6 +126,35 @@ fn streamed_tool_calls_parse() {
     );
     // draining empties the queue
     assert!(ans.take_calls().is_empty());
+
+    // incremental streaming: one Start per call, and each call's argument
+    // fragments concatenate to JSON that parses to the fixture arguments
+    let names: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            CallEvent::Start { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["get_weather", "search"]);
+    let mut concats = [String::new(), String::new()];
+    let mut idx = 0;
+    for e in &events {
+        match e {
+            CallEvent::Start { .. } => idx += 1,
+            CallEvent::Args { fragment } => {
+                concats[idx - 1] += fragment;
+            }
+        }
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&concats[0]).expect("call 0 json"),
+        json!({"city": "Paris", "days": 3})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&concats[1]).expect("call 1 json"),
+        json!({"q": "paris 75001", "opts": {"a": [1, 2]}})
+    );
 }
 
 #[test]

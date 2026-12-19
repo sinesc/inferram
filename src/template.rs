@@ -762,7 +762,7 @@ pub struct AnswerStream<'a> {
     tool_c: Option<u32>,
     in_think: bool,
     in_tool: bool,
-    tool_body: String,
+    tool_parser: crate::toolcall::StreamCallParser,
     reasoning: String,
     content: String,
     calls: Vec<crate::toolcall::ParsedCall>,
@@ -778,7 +778,7 @@ impl<'a> AnswerStream<'a> {
             tool_c: tok.token_id(TOOL_CALL_C),
             in_think: start_in_think,
             in_tool: false,
-            tool_body: String::new(),
+            tool_parser: crate::toolcall::StreamCallParser::new(),
             reasoning: String::new(),
             content: String::new(),
             calls: Vec::new(),
@@ -787,8 +787,9 @@ impl<'a> AnswerStream<'a> {
 
     /// Feed one sampled token; returns the (reasoning, content) pieces that
     /// became final. At most one of them is non-empty. Tool-call bodies are
-    /// routed into `tool_body` instead and never appear here; completed calls
-    /// surface through `take_calls`.
+    /// routed into the streaming call parser instead and never appear here;
+    /// completed calls surface through `take_calls`, incremental streaming
+    /// events through `take_events`.
     pub fn push(&mut self, id: u32) -> (String, String) {
         if Some(id) == self.think_o {
             self.in_think = true;
@@ -802,14 +803,15 @@ impl<'a> AnswerStream<'a> {
         if !self.in_think {
             if Some(id) == self.tool_o {
                 self.in_tool = true;
+                self.tool_parser.begin();
                 return (String::new(), String::new());
             }
             if self.in_tool && Some(id) == self.tool_c {
-                if let Some(call) = crate::toolcall::parse_call_body(&self.tool_body) {
+                if let Some(call) = crate::toolcall::parse_call_body(self.tool_parser.body()) {
                     self.calls.push(call);
                 }
                 self.in_tool = false;
-                self.tool_body.clear();
+                self.tool_parser.close();
                 return (String::new(), String::new());
             }
         }
@@ -818,7 +820,7 @@ impl<'a> AnswerStream<'a> {
             return (String::new(), String::new());
         }
         if self.in_tool {
-            self.tool_body.push_str(&piece);
+            self.tool_parser.feed(&piece);
             (String::new(), String::new())
         } else if self.in_think {
             self.reasoning.push_str(&piece);
@@ -831,14 +833,17 @@ impl<'a> AnswerStream<'a> {
 
     /// End of generation: flush a truncated trailing character into whichever
     /// block is open. A tool-call body still open at the cut is dropped with
-    /// the stream (the call never closed - see the plan's decisions).
+    /// the stream (the call never closed - see the plan's decisions); the
+    /// parser still emits whatever closing fragments are possible.
     pub fn finish(&mut self) -> (String, String) {
         let tail = self.enc.finish();
-        if tail.is_empty() {
-            return (String::new(), String::new());
-        }
         if self.in_tool {
-            self.tool_body.push_str(&tail);
+            if !tail.is_empty() {
+                self.tool_parser.feed(&tail);
+            }
+            self.tool_parser.abort();
+            (String::new(), String::new())
+        } else if tail.is_empty() {
             (String::new(), String::new())
         } else if self.in_think {
             self.reasoning.push_str(&tail);
@@ -852,6 +857,11 @@ impl<'a> AnswerStream<'a> {
     /// Completed tool calls since the last drain (open tags + close tags seen).
     pub fn take_calls(&mut self) -> Vec<crate::toolcall::ParsedCall> {
         std::mem::take(&mut self.calls)
+    }
+
+    /// Incremental tool-call streaming events since the last drain.
+    pub fn take_events(&mut self) -> Vec<crate::toolcall::CallEvent> {
+        self.tool_parser.take_events()
     }
 
     /// True while a tool-call body is open (generation cut mid-call).

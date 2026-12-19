@@ -30,7 +30,7 @@ use crate::backend::{Backend, BackendSession};
 use crate::sampler::SplitMix64;
 use crate::template::{self, ChatOpts, Message};
 use crate::tokenizer::Tokenizer;
-use crate::toolcall::ParsedCall;
+use crate::toolcall::{CallEvent, ParsedCall};
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -66,8 +66,10 @@ struct Job {
 enum Out {
     /// one decoded step; at most one field is non-empty
     Delta { reasoning: String, content: String },
-    /// one completed tool call (its open and close tags were sampled)
-    ToolCall { call: ParsedCall },
+    /// a tool call began (its `<function=NAME>` header completed)
+    ToolCallStart { index: usize, name: String },
+    /// an argument fragment of the tool call at `index`
+    ToolCallArgs { index: usize, fragment: String },
     Finished {
         text: String,
         reasoning: String,
@@ -92,6 +94,29 @@ enum Out {
         completion_tokens: usize,
         tool_calls: Vec<ParsedCall>,
     },
+}
+
+/// Drain incremental tool-call events from the answer stream onto the
+/// per-request channel. `started` counts calls begun in this response and
+/// gives each its `call_N` index.
+fn drain_events(ans: &mut template::AnswerStream, out: &Sender<Out>, started: &mut usize) {
+    for ev in ans.take_events() {
+        match ev {
+            CallEvent::Start { name } => {
+                let _ = out.send(Out::ToolCallStart {
+                    index: *started,
+                    name,
+                });
+                *started += 1;
+            }
+            CallEvent::Args { fragment } => {
+                let _ = out.send(Out::ToolCallArgs {
+                    index: started.saturating_sub(1),
+                    fragment,
+                });
+            }
+        }
+    }
 }
 
 fn stop_hit(text: &str, stop: &[String]) -> Option<usize> {
@@ -186,6 +211,9 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
     // completed tool calls, in emission order; also the source for the final
     // (non-streaming) response, so they are kept here AND sent as events
     let mut calls: Vec<ParsedCall> = Vec::new();
+    // tool calls begun (not necessarily completed) this response, for the
+    // streaming event index
+    let mut started = 0usize;
     let mut text = String::new();
     let mut finish = "length";
     let mut clipped = false;
@@ -223,9 +251,9 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
 
         let (r_piece, _c_piece) = ans.push(next);
         for call in ans.take_calls() {
-            let _ = out.send(Out::ToolCall { call: call.clone() });
             calls.push(call);
         }
+        drain_events(&mut ans, out, &mut started);
         let full = ans.content().to_string();
         let hit = stop_hit(&full, &p.stop);
         let cut = match hit {
@@ -262,6 +290,7 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
                 // finish() flushes a half-emitted character into the stored
                 // text, so read the complete strings after it.
                 let _ = ans.finish();
+                drain_events(&mut ans, out, &mut started);
                 sess.reset();
                 let _ = out.send(Out::Failed {
                     message: e.to_string(),
@@ -281,6 +310,7 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
     if !clipped {
         // release a character the length cut sliced in half, then the held tail
         let (r, _c) = ans.finish();
+        drain_events(&mut ans, out, &mut started);
         let full = ans.content().to_string();
         let tail = if full.len() > sent {
             full[sent..].to_string()
@@ -369,6 +399,27 @@ fn tool_call_json(index: usize, call: &ParsedCall) -> Value {
             "name": call.name,
             "arguments": template::py_json(&call.arguments),
         }
+    })
+}
+
+/// The first delta chunk of one streamed tool call: id, type and name.
+fn tool_start_json(index: usize, name: &str) -> Value {
+    json!({
+        "index": index,
+        "id": format!("call_{}", index),
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": "",
+        }
+    })
+}
+
+/// A follow-up delta chunk appending an argument fragment to call `index`.
+fn tool_args_json(index: usize, fragment: &str) -> Value {
+    json!({
+        "index": index,
+        "function": { "arguments": fragment }
     })
 }
 
@@ -788,7 +839,6 @@ fn serve_connection(
         stream.flush()?;
 
         let mut deltas = 0usize;
-        let mut tool_idx = 0usize;
         loop {
             match out_rx.recv() {
                 Ok(Out::Delta { reasoning, content }) => {
@@ -815,9 +865,9 @@ fn serve_connection(
                     stream.write_all(format!("data: {}\n\n", chunk).as_bytes())?;
                     stream.flush()?;
                 }
-                Ok(Out::ToolCall { call }) => {
-                    // one chunk per completed call: a valid (if coarse)
-                    // OpenAI tool-call delta; arguments are string-JSON
+                Ok(Out::ToolCallStart { index, name }) => {
+                    // first chunk of a call: id/type/name, empty arguments;
+                    // the fragments arrive as ToolCallArgs chunks
                     let chunk = json!({
                         "id": format!("chatcmpl-{}", created),
                         "object": "chat.completion.chunk",
@@ -825,11 +875,25 @@ fn serve_connection(
                         "model": cfg.model_name,
                         "choices": [{
                             "index": 0,
-                            "delta": {"tool_calls": [tool_call_json(tool_idx, &call)]},
+                            "delta": {"tool_calls": [tool_start_json(index, &name)]},
                             "finish_reason": null
                         }]
                     });
-                    tool_idx += 1;
+                    stream.write_all(format!("data: {}\n\n", chunk).as_bytes())?;
+                    stream.flush()?;
+                }
+                Ok(Out::ToolCallArgs { index, fragment }) => {
+                    let chunk = json!({
+                        "id": format!("chatcmpl-{}", created),
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": cfg.model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"tool_calls": [tool_args_json(index, &fragment)]},
+                            "finish_reason": null
+                        }]
+                    });
                     stream.write_all(format!("data: {}\n\n", chunk).as_bytes())?;
                     stream.flush()?;
                 }
@@ -897,7 +961,9 @@ fn serve_connection(
     } else {
         loop {
             match out_rx.recv() {
-                Ok(Out::Delta { .. }) | Ok(Out::ToolCall { .. }) => continue,
+                Ok(Out::Delta { .. })
+                | Ok(Out::ToolCallStart { .. })
+                | Ok(Out::ToolCallArgs { .. }) => continue,
                 Ok(Out::Finished {
                     text,
                     reasoning,
@@ -1231,5 +1297,25 @@ mod tests {
             v["function"]["arguments"],
             json!("{\"city\": \"Paris\", \"days\": 3}")
         );
+    }
+
+    #[test]
+    fn tool_start_json_shape() {
+        let v = tool_start_json(2, "search");
+        assert_eq!(v["index"], json!(2));
+        assert_eq!(v["id"], json!("call_2"));
+        assert_eq!(v["type"], json!("function"));
+        assert_eq!(v["function"]["name"], json!("search"));
+        assert_eq!(v["function"]["arguments"], json!(""));
+    }
+
+    #[test]
+    fn tool_args_json_shape() {
+        let v = tool_args_json(2, "{\"q\": \"paris");
+        assert_eq!(v["index"], json!(2));
+        assert_eq!(v["function"]["arguments"], json!("{\"q\": \"paris"));
+        // follow-up chunks carry no id/type/name (clients merge by index)
+        assert!(v.get("id").is_none());
+        assert!(v["function"].get("name").is_none());
     }
 }
