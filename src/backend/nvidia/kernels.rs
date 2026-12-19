@@ -3759,6 +3759,7 @@ impl NvKernels {
         tiles: &DeviceBuffer<u32>,
         n_tiles: u32,
         bt: u32,
+        tile_offset: u32,
     ) -> R<()> {
         if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_gateup_silu_q4k_batch: bad shape".into()));
@@ -3766,7 +3767,7 @@ impl NvKernels {
         if x.len() < bt as usize * 2048
             || act.len() < bt as usize * 8 * 512
             || sel.len() < bt as usize * 8
-            || tiles.len() < n_tiles as usize * 4
+            || tiles.len() < (tile_offset as usize + n_tiles as usize) * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q4k_batch: bad shapes".into()));
@@ -3785,7 +3786,8 @@ impl NvKernels {
         let mut p_tiles = tiles.cu_deviceptr();
         let mut p_tiles_l = tiles.len();
         let mut p_n_tiles = n_tiles;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_tile_offset = tile_offset;
+        let mut params: [*mut c_void; 14] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3799,6 +3801,7 @@ impl NvKernels {
             (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tiles_l as *mut usize).cast(),
             (&mut p_n_tiles as *mut u32).cast(),
+            (&mut p_tile_offset as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_gateup_silu_q4k_batch, blocks, &mut params)
     }
@@ -3817,6 +3820,7 @@ impl NvKernels {
         tiles: &DeviceBuffer<u32>,
         n_tiles: u32,
         bt: u32,
+        tile_offset: u32,
     ) -> R<()> {
         if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_gateup_silu_iq4xs_batch: bad shape".into()));
@@ -3824,7 +3828,7 @@ impl NvKernels {
         if x.len() < bt as usize * 2048
             || act.len() < bt as usize * 8 * 512
             || sel.len() < bt as usize * 8
-            || tiles.len() < n_tiles as usize * 4
+            || tiles.len() < (tile_offset as usize + n_tiles as usize) * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_iq4xs_batch: bad shapes".into()));
@@ -3843,7 +3847,8 @@ impl NvKernels {
         let mut p_tiles = tiles.cu_deviceptr();
         let mut p_tiles_l = tiles.len();
         let mut p_n_tiles = n_tiles;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_tile_offset = tile_offset;
+        let mut params: [*mut c_void; 14] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3857,6 +3862,7 @@ impl NvKernels {
             (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tiles_l as *mut usize).cast(),
             (&mut p_n_tiles as *mut u32).cast(),
+            (&mut p_tile_offset as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_gateup_silu_iq4xs_batch, blocks, &mut params)
     }
@@ -3875,6 +3881,7 @@ impl NvKernels {
         tiles: &DeviceBuffer<u32>,
         n_tiles: u32,
         bt: u32,
+        tile_offset: u32,
     ) -> R<()> {
         if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_gateup_silu_q5k_batch: bad shape".into()));
@@ -3882,7 +3889,7 @@ impl NvKernels {
         if x.len() < bt as usize * 2048
             || act.len() < bt as usize * 8 * 512
             || sel.len() < bt as usize * 8
-            || tiles.len() < n_tiles as usize * 4
+            || tiles.len() < (tile_offset as usize + n_tiles as usize) * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q5k_batch: bad shapes".into()));
@@ -3901,7 +3908,8 @@ impl NvKernels {
         let mut p_tiles = tiles.cu_deviceptr();
         let mut p_tiles_l = tiles.len();
         let mut p_n_tiles = n_tiles;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_tile_offset = tile_offset;
+        let mut params: [*mut c_void; 14] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3915,6 +3923,7 @@ impl NvKernels {
             (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tiles_l as *mut usize).cast(),
             (&mut p_n_tiles as *mut u32).cast(),
+            (&mut p_tile_offset as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_gateup_silu_q5k_batch, blocks, &mut params)
     }
@@ -3933,6 +3942,7 @@ impl NvKernels {
         tiles: &DeviceBuffer<u32>,
         n_tiles: u32,
         bt: u32,
+        tile_offset: u32,
     ) -> R<()> {
         if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_down_q5k_batch: bad shape".into()));
@@ -3940,7 +3950,7 @@ impl NvKernels {
         if act.len() < bt as usize * 8 * 512
             || contribs.len() < bt as usize * 8 * 2048
             || sel.len() < bt as usize * 8
-            || tiles.len() < n_tiles as usize * 4
+            || tiles.len() < (tile_offset as usize + n_tiles as usize) * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q5k_batch: bad shapes".into()));
@@ -3959,7 +3969,8 @@ impl NvKernels {
         let mut p_tiles = tiles.cu_deviceptr();
         let mut p_tiles_l = tiles.len();
         let mut p_n_tiles = n_tiles;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_tile_offset = tile_offset;
+        let mut params: [*mut c_void; 14] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3973,6 +3984,7 @@ impl NvKernels {
             (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tiles_l as *mut usize).cast(),
             (&mut p_n_tiles as *mut u32).cast(),
+            (&mut p_tile_offset as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_down_q5k_batch, blocks, &mut params)
     }
@@ -3991,6 +4003,7 @@ impl NvKernels {
         tiles: &DeviceBuffer<u32>,
         n_tiles: u32,
         bt: u32,
+        tile_offset: u32,
     ) -> R<()> {
         if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_down_q6k_batch: bad shape".into()));
@@ -3998,7 +4011,7 @@ impl NvKernels {
         if act.len() < bt as usize * 8 * 512
             || contribs.len() < bt as usize * 8 * 2048
             || sel.len() < bt as usize * 8
-            || tiles.len() < n_tiles as usize * 4
+            || tiles.len() < (tile_offset as usize + n_tiles as usize) * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q6k_batch: bad shapes".into()));
@@ -4017,7 +4030,8 @@ impl NvKernels {
         let mut p_tiles = tiles.cu_deviceptr();
         let mut p_tiles_l = tiles.len();
         let mut p_n_tiles = n_tiles;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_tile_offset = tile_offset;
+        let mut params: [*mut c_void; 14] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -4031,6 +4045,7 @@ impl NvKernels {
             (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tiles_l as *mut usize).cast(),
             (&mut p_n_tiles as *mut u32).cast(),
+            (&mut p_tile_offset as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_down_q6k_batch, blocks, &mut params)
     }

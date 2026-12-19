@@ -31,6 +31,11 @@ use crate::backend::R;
 /// `const TT` in `nv-kernels/src/lib.rs`.
 pub(crate) const MOE_PREFILL_TILE: usize = 4;
 
+/// Expert groups per launch batch while a wave's missing experts upload.
+/// Smaller batches start compute sooner and overlap more of the link transfer;
+/// larger batches reduce launch count. 8 measured best (see plan Results).
+const MOE_PREFILL_SUBWAVE: usize = 4;
+
 fn alloc_f(gpu: &Gpu, n: usize) -> R<DeviceBuffer<f32>> {
     if n == 0 {
         return DeviceBuffer::<f32>::zeroed(&gpu.stream, 0)
@@ -987,6 +992,128 @@ fn attn_step_batch(
     Ok(())
 }
 
+struct MoeBatch {
+    tile_offset: usize,
+    n_tiles: u32,
+    wait: Vec<u32>,
+}
+
+/// Append 8-entry tiles for `group_indices` (indices into `groups`) to the
+/// pinned tile array; returns the number of tiles added.
+fn pack_moe_tiles(
+    ps: &mut PrefillScratch,
+    order: &[u32],
+    groups: &[(u32, usize, usize)],
+    group_indices: &[usize],
+    tile_slots: &mut usize,
+) -> u32 {
+    let mut n_tiles = 0u32;
+    for &gi in group_indices {
+        let (_, start, end) = groups[gi];
+        let mut i = start;
+        while i < end {
+            let take = (end - i).min(MOE_PREFILL_TILE);
+            for k in 0..MOE_PREFILL_TILE {
+                ps.tiles_pinned.as_mut_slice()[*tile_slots + k] =
+                    if k < take { order[i + k] } else { u32::MAX };
+            }
+            *tile_slots += MOE_PREFILL_TILE;
+            n_tiles += 1;
+            i += take;
+        }
+    }
+    n_tiles
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_moe_batch(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    il: usize,
+    gd: u32,
+    dd: u32,
+    tile_offset: u32,
+    n_tiles: u32,
+    bt_u: u32,
+) -> R<()> {
+    let table = w.slot_table();
+    let n_expert = w.arch.n_expert as u32;
+    match gd {
+        23 => k.moe_gateup_silu_iq4xs_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.mixed,
+            &mut ps.act,
+            &ps.tiles,
+            n_tiles,
+            bt_u,
+            tile_offset,
+        )?,
+        12 => k.moe_gateup_silu_q4k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.mixed,
+            &mut ps.act,
+            &ps.tiles,
+            n_tiles,
+            bt_u,
+            tile_offset,
+        )?,
+        13 => k.moe_gateup_silu_q5k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.mixed,
+            &mut ps.act,
+            &ps.tiles,
+            n_tiles,
+            bt_u,
+            tile_offset,
+        )?,
+        d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
+    }
+    match dd {
+        13 => k.moe_down_q5k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.act,
+            &mut ps.contribs,
+            &ps.tiles,
+            n_tiles,
+            bt_u,
+            tile_offset,
+        )?,
+        14 => k.moe_down_q6k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.act,
+            &mut ps.contribs,
+            &ps.tiles,
+            n_tiles,
+            bt_u,
+            tile_offset,
+        )?,
+        d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
+    }
+    Ok(())
+}
+
 fn moe_step_batch(
     gpu: &Gpu,
     k: &NvKernels,
@@ -1101,114 +1228,133 @@ fn moe_step_batch(
         groups.push((e, start, i));
     }
     let (gd, _, dd) = w.expert_dtypes(il as u32)?;
-    let table = w.slot_table();
     let cap = w.layer_batch_slots(il as u32).max(1);
     let mut g0 = 0usize;
     while g0 < groups.len() {
         let g1 = (g0 + cap).min(groups.len());
         if g0 > 0 {
             // the previous wave's kernels must finish before this wave's
-            // evictions; the recorded event is ordered after its down kernel
+            // evictions; the recorded event is ordered after its last down
             wait_event(&ps.wave_event)?;
         }
         let wave_experts: Vec<u32> = groups[g0..g1].iter().map(|g| g.0).collect();
-        let tr = std::time::Instant::now();
-        w.expert_resident(il as u32, &wave_experts)?;
-        st.upload_ns += tr.elapsed().as_nanos() as u64;
         st.blobs += wave_experts.len() as u64;
         st.waves += 1;
-        // Build 4-entry tiles from each expert group; unused slots are
-        // u32::MAX. A wave splits only at group boundaries, so every tile's
-        // valid entries share an expert.
-        let mut tile_slots = 0usize;
-        let mut n_tiles = 0u32;
-        for &(_, start, end) in &groups[g0..g1] {
-            let mut i = start;
-            while i < end {
-                let take = (end - i).min(MOE_PREFILL_TILE);
-                for k in 0..MOE_PREFILL_TILE {
-                    ps.tiles_pinned.as_mut_slice()[tile_slots + k] =
-                        if k < take { order[i + k] } else { u32::MAX };
-                }
-                tile_slots += MOE_PREFILL_TILE;
-                n_tiles += 1;
-                i += take;
+
+        // Partition in ascending group order. Resident experts can run at once;
+        // missing experts are uploaded and launched in sub-waves while later
+        // uploads continue on the copy stream.
+        let mut resident_idx: Vec<usize> = Vec::new();
+        let mut missing_idx: Vec<usize> = Vec::new();
+        for (gi, g) in groups.iter().enumerate().take(g1).skip(g0) {
+            if w.expert_is_resident(il as u32, g.0) {
+                resident_idx.push(gi);
+            } else {
+                missing_idx.push(gi);
             }
         }
-        unsafe {
-            cuda_core::memory::memcpy_htod_async(
-                ps.tiles.cu_deviceptr(),
-                ps.tiles_pinned.as_ptr(),
-                tile_slots * std::mem::size_of::<u32>(),
-                gpu.stream.cu_stream(),
-            )
+
+        let mut batches: Vec<MoeBatch> = Vec::new();
+        let mut tile_slots = 0usize;
+        if missing_idx.is_empty() {
+            let n = pack_moe_tiles(
+                ps,
+                &order,
+                &groups,
+                &(g0..g1).collect::<Vec<_>>(),
+                &mut tile_slots,
+            );
+            batches.push(MoeBatch {
+                tile_offset: 0,
+                n_tiles: n,
+                wait: Vec::new(),
+            });
+        } else {
+            let tpost = std::time::Instant::now();
+            w.expert_resident_begin(il as u32, &wave_experts)?;
+            let mut upload_ns = tpost.elapsed().as_nanos() as u64;
+            let res = (|| -> R<()> {
+                if !resident_idx.is_empty() {
+                    let off = tile_slots / MOE_PREFILL_TILE;
+                    let n = pack_moe_tiles(ps, &order, &groups, &resident_idx, &mut tile_slots);
+                    batches.push(MoeBatch {
+                        tile_offset: off,
+                        n_tiles: n,
+                        wait: Vec::new(),
+                    });
+                }
+                for chunk in missing_idx.chunks(MOE_PREFILL_SUBWAVE) {
+                    let off = tile_slots / MOE_PREFILL_TILE;
+                    let n = pack_moe_tiles(ps, &order, &groups, chunk, &mut tile_slots);
+                    let wait: Vec<u32> = chunk.iter().map(|&gi| groups[gi].0).collect();
+                    batches.push(MoeBatch {
+                        tile_offset: off,
+                        n_tiles: n,
+                        wait,
+                    });
+                }
+                if tile_slots > 0 {
+                    unsafe {
+                        cuda_core::memory::memcpy_htod_async(
+                            ps.tiles.cu_deviceptr(),
+                            ps.tiles_pinned.as_ptr(),
+                            tile_slots * std::mem::size_of::<u32>(),
+                            gpu.stream.cu_stream(),
+                        )
+                    }
+                    .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
+                }
+                for b in &batches {
+                    if !b.wait.is_empty() {
+                        let tw = std::time::Instant::now();
+                        w.expert_resident_wait(il as u32, &b.wait)?;
+                        upload_ns += tw.elapsed().as_nanos() as u64;
+                    }
+                    launch_moe_batch(
+                        gpu,
+                        k,
+                        w,
+                        ps,
+                        il,
+                        gd,
+                        dd,
+                        b.tile_offset as u32,
+                        b.n_tiles,
+                        bt_u,
+                    )?;
+                }
+                Ok(())
+            })();
+            w.expert_resident_end(il as u32);
+            st.upload_ns += upload_ns;
+            res?;
         }
-        .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
-        match gd {
-            23 => k.moe_gateup_silu_iq4xs_batch(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.mixed,
-                &mut ps.act,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-            )?,
-            12 => k.moe_gateup_silu_q4k_batch(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.mixed,
-                &mut ps.act,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-            )?,
-            13 => k.moe_gateup_silu_q5k_batch(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.mixed,
-                &mut ps.act,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-            )?,
-            d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
-        }
-        match dd {
-            13 => k.moe_down_q5k_batch(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.act,
-                &mut ps.contribs,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-            )?,
-            14 => k.moe_down_q6k_batch(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.act,
-                &mut ps.contribs,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-            )?,
-            d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
+        if missing_idx.is_empty() {
+            if tile_slots > 0 {
+                unsafe {
+                    cuda_core::memory::memcpy_htod_async(
+                        ps.tiles.cu_deviceptr(),
+                        ps.tiles_pinned.as_ptr(),
+                        tile_slots * std::mem::size_of::<u32>(),
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
+            }
+            for b in &batches {
+                launch_moe_batch(
+                    gpu,
+                    k,
+                    w,
+                    ps,
+                    il,
+                    gd,
+                    dd,
+                    b.tile_offset as u32,
+                    b.n_tiles,
+                    bt_u,
+                )?;
+            }
         }
         ps.wave_event
             .record(&gpu.stream)

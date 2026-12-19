@@ -269,6 +269,7 @@ fn kernel_microbench() {
                             &tiles_d,
                             n_tiles,
                             bt as u32,
+                            0,
                         )
                         .expect("gateup batch");
                 },
@@ -293,6 +294,7 @@ fn kernel_microbench() {
                             &tiles_d,
                             n_tiles,
                             bt as u32,
+                            0,
                         )
                         .expect("down batch");
                 },

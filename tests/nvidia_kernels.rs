@@ -3076,9 +3076,18 @@ mod batched_prefill {
             let x = b_rand(bt * 2048, seed + 7);
             let x_dev = h2d(&gpu, &x);
             let sel_dev = DeviceBuffer::from_host(&gpu.stream, &sel).expect("sel");
-            for (label, reverse_chunks) in [("sorted", false), ("reversed_tiles", true)] {
-                let tiles = b_tiles(&sel, reverse_chunks);
+            for (label, reverse_chunks, tile_offset) in [
+                ("sorted", false, 0u32),
+                ("reversed_tiles", true, 0),
+                ("offset_sentinel", false, 1),
+            ] {
+                let mut tiles = b_tiles(&sel, reverse_chunks);
                 let n_tiles = (tiles.len() / 4) as u32;
+                if tile_offset != 0 {
+                    let mut shifted = vec![u32::MAX; 4 * tile_offset as usize];
+                    shifted.extend_from_slice(&tiles);
+                    tiles = shifted;
+                }
                 let tiles_dev = DeviceBuffer::from_host(&gpu.stream, &tiles).expect("tiles");
                 let mut act_d = zeros(&gpu, bt * K * 512);
                 match gk {
@@ -3094,6 +3103,7 @@ mod batched_prefill {
                             &tiles_dev,
                             n_tiles,
                             bt as u32,
+                            tile_offset,
                         )
                         .unwrap(),
                     "q4k" => kernels
@@ -3108,6 +3118,7 @@ mod batched_prefill {
                             &tiles_dev,
                             n_tiles,
                             bt as u32,
+                            tile_offset,
                         )
                         .unwrap(),
                     _ => kernels
@@ -3122,6 +3133,7 @@ mod batched_prefill {
                             &tiles_dev,
                             n_tiles,
                             bt as u32,
+                            tile_offset,
                         )
                         .unwrap(),
                 }
@@ -3140,6 +3152,7 @@ mod batched_prefill {
                             &tiles_dev,
                             n_tiles,
                             bt as u32,
+                            tile_offset,
                         )
                         .unwrap(),
                     _ => kernels
@@ -3154,6 +3167,7 @@ mod batched_prefill {
                             &tiles_dev,
                             n_tiles,
                             bt as u32,
+                            tile_offset,
                         )
                         .unwrap(),
                 }

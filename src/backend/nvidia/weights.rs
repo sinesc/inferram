@@ -905,10 +905,16 @@ impl NvWeights {
         self.publish(layer, expert, prio)
     }
 
-    /// Blocking demand load: used by tests and tools outside the decode loop.
-    /// The decode path never calls this - it posts misses asynchronously and lets
-    /// `moe_wait` spin on the doorbell.
-    pub fn expert_resident(&self, layer: u32, experts: &[u32]) -> R<()> {
+    /// Read-only residency probe (no recency, counters, or upload).
+    pub(crate) fn expert_is_resident(&self, layer: u32, expert: u32) -> bool {
+        self.is_resident(layer, expert)
+    }
+
+    /// Start a prefill wave: pin every expert in `experts` against eviction,
+    /// then queue all misses. Pinned wave members stay protected until
+    /// `expert_resident_end`. Posting in reverse offsets the uploader's urgent
+    /// `push_front` so sub-wave 0 is queued first.
+    pub(crate) fn expert_resident_begin(&self, layer: u32, experts: &[u32]) -> R<()> {
         {
             let mut p = self.pins.lock().unwrap();
             p.wave_layer = Some(layer);
@@ -916,21 +922,41 @@ impl NvWeights {
             p.wave_ids.extend_from_slice(experts);
         }
         let res = (|| -> R<()> {
-            for &e in experts {
+            for &e in experts.iter().rev() {
                 self.post_expert(layer, e, true)?;
-            }
-            for &e in experts {
-                self.wait_expert(layer, e)?;
             }
             Ok(())
         })();
-        {
-            let mut p = self.pins.lock().unwrap();
-            if p.wave_layer == Some(layer) {
-                p.wave_layer = None;
-                p.wave_ids.clear();
-            }
+        if res.is_err() {
+            self.expert_resident_end(layer);
         }
+        res
+    }
+
+    /// Wait for and publish `experts` (a prefix/subset of the active wave).
+    pub(crate) fn expert_resident_wait(&self, layer: u32, experts: &[u32]) -> R<()> {
+        for &e in experts {
+            self.wait_expert(layer, e)?;
+        }
+        Ok(())
+    }
+
+    /// Clear the wave pin even if a wait failed.
+    pub(crate) fn expert_resident_end(&self, layer: u32) {
+        let mut p = self.pins.lock().unwrap();
+        if p.wave_layer == Some(layer) {
+            p.wave_layer = None;
+            p.wave_ids.clear();
+        }
+    }
+
+    /// Blocking demand load: used by tests and tools outside the decode loop.
+    /// The decode path never calls this - it posts misses asynchronously and lets
+    /// `moe_wait` spin on the doorbell.
+    pub fn expert_resident(&self, layer: u32, experts: &[u32]) -> R<()> {
+        self.expert_resident_begin(layer, experts)?;
+        let res = self.expert_resident_wait(layer, experts);
+        self.expert_resident_end(layer);
         res
     }
 

@@ -5035,6 +5035,7 @@ pub fn moe_gateup_silu_q4k_batch(
     act: &mut [f32],
     tiles: &[u32],
     n_tiles: u32,
+    tile_offset: u32,
 ) {
     const TT: usize = 4;
     const SB: usize = 8;
@@ -5048,10 +5049,11 @@ pub fn moe_gateup_silu_q4k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let tile = blk / BPE;
-    if tile >= n_tiles as usize {
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
         return;
     }
+    let tile = tile_offset as usize + rel;
     let row = (blk % BPE) * RPB + tid / 32;
     let base = tile * TT;
     let t0 = tiles[base];
@@ -5118,6 +5120,7 @@ pub fn moe_gateup_silu_iq4xs_batch(
     act: &mut [f32],
     tiles: &[u32],
     n_tiles: u32,
+    tile_offset: u32,
 ) {
     const TT: usize = 4;
     const SB: usize = 8;
@@ -5131,10 +5134,11 @@ pub fn moe_gateup_silu_iq4xs_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let tile = blk / BPE;
-    if tile >= n_tiles as usize {
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
         return;
     }
+    let tile = tile_offset as usize + rel;
     let row = (blk % BPE) * RPB + tid / 32;
     let base = tile * TT;
     let t0 = tiles[base];
@@ -5201,6 +5205,7 @@ pub fn moe_gateup_silu_q5k_batch(
     act: &mut [f32],
     tiles: &[u32],
     n_tiles: u32,
+    tile_offset: u32,
 ) {
     const TT: usize = 4;
     const SB: usize = 8;
@@ -5214,10 +5219,11 @@ pub fn moe_gateup_silu_q5k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let tile = blk / BPE;
-    if tile >= n_tiles as usize {
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
         return;
     }
+    let tile = tile_offset as usize + rel;
     let row = (blk % BPE) * RPB + tid / 32;
     let base = tile * TT;
     let t0 = tiles[base];
@@ -5285,6 +5291,7 @@ pub fn moe_down_q5k_batch(
     contribs: &mut [f32],
     tiles: &[u32],
     n_tiles: u32,
+    tile_offset: u32,
 ) {
     const TT: usize = 4;
     const SB: usize = 2;
@@ -5297,10 +5304,11 @@ pub fn moe_down_q5k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let tile = blk / BPE;
-    if tile >= n_tiles as usize {
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
         return;
     }
+    let tile = tile_offset as usize + rel;
     let row = (blk % BPE) * RPB + tid / 32;
     let base = tile * TT;
     let t0 = tiles[base];
@@ -5361,6 +5369,7 @@ pub fn moe_down_q6k_batch(
     contribs: &mut [f32],
     tiles: &[u32],
     n_tiles: u32,
+    tile_offset: u32,
 ) {
     const TT: usize = 4;
     const SB: usize = 2;
@@ -5373,10 +5382,11 @@ pub fn moe_down_q6k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let tile = blk / BPE;
-    if tile >= n_tiles as usize {
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
         return;
     }
+    let tile = tile_offset as usize + rel;
     let row = (blk % BPE) * RPB + tid / 32;
     let base = tile * TT;
     let t0 = tiles[base];
