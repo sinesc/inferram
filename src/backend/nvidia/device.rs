@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use cuda_core::{CudaContext, IntoResult, Stream};
+use cuda_core::{CudaContext, DeviceBuffer, IntoResult, PinnedHostBuffer, Stream};
 
 use crate::backend::cpu::model::ModelError;
 use crate::backend::R;
@@ -173,6 +173,52 @@ pub struct Gpu {
     pub budget_bytes: usize,
     /// bytes kept back for whoever else shares the card (`--vram-reserve-mib`)
     pub reserve_bytes: usize,
+    /// measured host-to-device copy bandwidth at startup (GB/s; 0 if the
+    /// probe failed). Used to decide whether the prefill CPU share is worth it.
+    pub h2d_gbs: f32,
+}
+
+/// Measure a small pinned host-to-device copy throughput so prefill can tell
+/// a Gen4 x16 link from a narrow/Gen3 one where CPU expert offload pays.
+fn probe_h2d_gbs(ctx: &std::sync::Arc<CudaContext>, stream: &std::sync::Arc<Stream>) -> f32 {
+    const BYTES: usize = 16 * 1024 * 1024;
+    const COPIES: usize = 8;
+    let Ok(host) = PinnedHostBuffer::<u8>::zeroed(ctx, BYTES) else {
+        return 0.0;
+    };
+    let Ok(dev) = DeviceBuffer::<u8>::zeroed(stream, BYTES) else {
+        return 0.0;
+    };
+    let ptr = dev.cu_deviceptr();
+    unsafe {
+        if cuda_core::memory::memcpy_htod_async(ptr, host.as_ptr(), BYTES, stream.cu_stream())
+            .is_err()
+        {
+            return 0.0;
+        }
+    }
+    if stream.synchronize().is_err() {
+        return 0.0;
+    }
+    let t = std::time::Instant::now();
+    for _ in 0..COPIES {
+        unsafe {
+            if cuda_core::memory::memcpy_htod_async(ptr, host.as_ptr(), BYTES, stream.cu_stream())
+                .is_err()
+            {
+                return 0.0;
+            }
+        }
+    }
+    if stream.synchronize().is_err() {
+        return 0.0;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    if secs <= 0.0 {
+        0.0
+    } else {
+        (BYTES * COPIES) as f32 / (secs as f32 * 1e9)
+    }
 }
 
 impl Gpu {
@@ -208,6 +254,7 @@ impl Gpu {
             .map_err(|e| ModelError(format!("cuMemGetInfo: {e:?}")))?;
         let reserve = reserve_mib.saturating_mul(1024 * 1024);
         let budget = total.saturating_sub(reserve);
+        let h2d_gbs = probe_h2d_gbs(&ctx, &stream);
 
         Ok(Gpu {
             ctx,
@@ -217,6 +264,7 @@ impl Gpu {
             total_vram: total,
             budget_bytes: budget,
             reserve_bytes: reserve,
+            h2d_gbs,
         })
     }
 

@@ -991,6 +991,30 @@ impl NvWeights {
         Ok((g.gate.1, g.up.1, g.down.1))
     }
 
+    /// Host mmap slices of one expert's (gate, up, down) weights, for the
+    /// prefill CPU share path. The slices borrow the trunk mapping held by
+    /// `NvWeights` and stay valid for its lifetime.
+    pub fn host_expert_slices(&self, layer: usize, expert: usize) -> R<(&[u8], &[u8], &[u8])> {
+        let g = self
+            .expert_geom
+            .get(layer)
+            .and_then(|g| g.as_ref())
+            .ok_or_else(|| ModelError(format!("layer {layer}: no expert geometry")))?;
+        let gate = self
+            .trunk
+            .file_range(g.off[0] + (expert * g.gate.1) as u64, g.gate.1)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let up = self
+            .trunk
+            .file_range(g.off[1] + (expert * g.up.1) as u64, g.up.1)
+            .map_err(|e| ModelError(e.to_string()))?;
+        let down = self
+            .trunk
+            .file_range(g.off[2] + (expert * g.down.1) as u64, g.down.1)
+            .map_err(|e| ModelError(e.to_string()))?;
+        Ok((gate, up, down))
+    }
+
     /// Allocate the per-layer expert slabs against the VRAM that is free right now
     /// (free minus the reserve and the scratch allowance, minus `extra_reserved`)
     /// and size the per-layer caches to the slots that fit.

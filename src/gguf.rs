@@ -571,6 +571,25 @@ impl GgufFile {
         Ok((off as u64, len as usize))
     }
 
+    /// Bytes at an absolute file offset (bounds-checked against the mapping).
+    /// Used by the host CPU share path to read expert slices from the mmap
+    /// without re-scanning the tensor directory.
+    pub fn file_range(&self, off: u64, len: usize) -> Result<&[u8]> {
+        let start = usize::try_from(off).map_err(|_| GgufError("offset overflow".into()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| GgufError("range overflow".into()))?;
+        if end > self.mmap.len() {
+            return Err(GgufError(format!(
+                "file range {}..{} exceeds file size {}",
+                start,
+                end,
+                self.mmap.len()
+            )));
+        }
+        Ok(&self.mmap[start..end])
+    }
+
     pub fn tensor_data_range(&self, t: &TensorInfo, start_byte: u64, len: u64) -> Result<&[u8]> {
         let base = self
             .data_start

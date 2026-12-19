@@ -39,6 +39,121 @@ pub(crate) const MOE_PREFILL_TILE_TC: usize = 16;
 /// this the scalar T4 path stays bit-identical and avoids padded TC tiles.
 const MOE_PREFILL_TC_MIN_BT: usize = 32;
 
+/// Minimum batch for the host CPU share path. Below this the scalar path
+/// stays bit-exact against per-token decode.
+const MOE_CPU_SHARE_MIN_BT: usize = 32;
+
+/// Runtime knobs for the prefill CPU expert share. Environment overrides are
+/// read once:
+/// - `INFERRAM_MOE_CPU_SHARE=0|off` disables it; `1|on` forces it on; default
+///   auto enables only on narrow links (measured H2D < 15 GB/s).
+/// - `INFERRAM_MOE_CPU_SHARE_TOKENS` max routed tokens per CPU expert (6).
+/// - `INFERRAM_MOE_CPU_SHARE_EXPERTS` max CPU experts per layer (128).
+#[derive(Clone, Copy)]
+enum CpuShareMode {
+    Off,
+    On,
+    Auto,
+}
+
+#[derive(Clone, Copy)]
+struct CpuShareCfg {
+    mode: CpuShareMode,
+    max_tokens: usize,
+    max_experts: usize,
+}
+
+fn cpu_share_cfg() -> CpuShareCfg {
+    static CFG: std::sync::OnceLock<CpuShareCfg> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let mode = match std::env::var("INFERRAM_MOE_CPU_SHARE")
+            .ok()
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0") | Some("off") | Some("false") => CpuShareMode::Off,
+            Some("1") | Some("on") | Some("true") => CpuShareMode::On,
+            _ => CpuShareMode::Auto,
+        };
+        let max_tokens = std::env::var("INFERRAM_MOE_CPU_SHARE_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6usize);
+        let max_experts = std::env::var("INFERRAM_MOE_CPU_SHARE_EXPERTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128usize);
+        CpuShareCfg {
+            mode,
+            max_tokens,
+            max_experts,
+        }
+    })
+}
+
+fn cpu_share_enabled(cfg: &CpuShareCfg, gpu: &Gpu) -> bool {
+    match cfg.mode {
+        CpuShareMode::Off => false,
+        CpuShareMode::On => true,
+        CpuShareMode::Auto => gpu.h2d_gbs > 0.0 && gpu.h2d_gbs < 15.0,
+    }
+}
+
+struct CpuExpertSpec<'a> {
+    entries: Vec<u32>,
+    weights: (&'a [u8], &'a [u8], &'a [u8]),
+}
+
+struct CpuShareScratch {
+    /// pinned f32 copy of `ps.mixed` for the chunk (bt * n_embd)
+    mixed: PinnedHostBuffer<f32>,
+    /// pinned unweighted down outputs indexed by selection entry
+    /// (bt * n_expert_used * n_embd)
+    contrib: PinnedHostBuffer<f32>,
+    event: CudaEvent,
+    pending: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_cpu_expert(
+    gate: &[u8],
+    up: &[u8],
+    down: &[u8],
+    gd: u32,
+    ud: u32,
+    dd: u32,
+    mixed: &[f32],
+    entries: &[u32],
+    out: &mut [f32],
+) -> R<()> {
+    use crate::backend::cpu::kernels::{matmul_q, silu};
+    const NEMBD: usize = 2048;
+    const NFF: usize = 512;
+    let m = entries.len();
+    if m == 0 {
+        return Ok(());
+    }
+    let mut xg = vec![0.0f32; m * NEMBD];
+    for (i, &e) in entries.iter().enumerate() {
+        let t = e as usize / 8;
+        xg[i * NEMBD..(i + 1) * NEMBD].copy_from_slice(&mixed[t * NEMBD..(t + 1) * NEMBD]);
+    }
+    let mut g = vec![0.0f32; m * NFF];
+    matmul_q(gd, gate, &xg, &mut g, m, NEMBD, NFF).map_err(ModelError)?;
+    let mut u = vec![0.0f32; m * NFF];
+    matmul_q(ud, up, &xg, &mut u, m, NEMBD, NFF).map_err(ModelError)?;
+    for j in 0..m * NFF {
+        g[j] = silu(g[j]) * u[j];
+    }
+    let mut d = vec![0.0f32; m * NEMBD];
+    matmul_q(dd, down, &g, &mut d, m, NFF, NEMBD).map_err(ModelError)?;
+    for (i, &e) in entries.iter().enumerate() {
+        let o = e as usize * NEMBD;
+        out[o..o + NEMBD].copy_from_slice(&d[i * NEMBD..(i + 1) * NEMBD]);
+    }
+    Ok(())
+}
+
 /// Expert groups per launch batch while a wave's missing experts upload.
 /// Smaller batches start compute sooner and overlap more of the link transfer;
 /// larger batches reduce launch count. 8 measured best (see plan Results).
@@ -221,6 +336,8 @@ pub struct PrefillScratch {
     // token ids
     tok_ids: DeviceBuffer<u32>,
     tok_ids_pinned: PinnedHostBuffer<u32>,
+    // prefill CPU expert share (pinned host scratch)
+    cpu: Option<CpuShareScratch>,
 }
 
 impl PrefillScratch {
@@ -310,6 +427,14 @@ impl PrefillScratch {
             ple_emb_host: vec![0.0f32; a.ple_embd],
             tok_ids: alloc_u32(gpu, bt)?,
             tok_ids_pinned: alloc_pinned_u32(ctx, bt)?,
+            cpu: Some(CpuShareScratch {
+                mixed: alloc_pinned_f(ctx, bt * a.n_embd)?,
+                contrib: alloc_pinned_f(ctx, bt * a.n_expert_used * a.n_embd)?,
+                event: ctx
+                    .new_event()
+                    .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
+                pending: false,
+            }),
         })
     }
 }
@@ -1247,282 +1372,429 @@ fn moe_step_batch(
     let bt_u = bt as u32;
     let n_sel_total = bt * a.n_expert_used;
     let use_tc = bt >= MOE_PREFILL_TC_MIN_BT;
+    let cfg = cpu_share_cfg();
+    let use_cpu = cpu_share_enabled(&cfg, gpu) && bt >= MOE_CPU_SHARE_MIN_BT && cfg.max_experts > 0;
     let tile_width = if use_tc {
         MOE_PREFILL_TILE_TC
     } else {
         MOE_PREFILL_TILE
     };
-
-    // router
-    k.f32_gemm(
-        gpu,
-        w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?,
-        &ps.mixed,
-        &mut ps.logits_r,
-        a.n_embd as u32,
-        n_expert,
-        bt_u,
-    )?;
-    k.softmax_rows(gpu, &mut ps.logits_r, n_expert, bt_u)?;
-    k.moe_router_topk_batch(
-        gpu,
-        &ps.logits_r,
-        &mut ps.sel,
-        &mut ps.weights_m,
-        n_expert,
-        n_used,
-        bt_u,
-    )?;
-    // async D2H of the selections (overlapped with the shared-expert gemms)
-    unsafe {
-        cuda_core::memory::memcpy_dtoh_async(
-            ps.sel_pinned.as_mut_ptr(),
-            ps.sel.cu_deviceptr(),
-            n_sel_total * 4,
-            gpu.stream.cu_stream(),
-        )
-    }
-    .map_err(|e| ModelError(format!("router sel d2h: {e:?}")))?;
-    unsafe {
-        cuda_core::memory::memcpy_dtoh_async(
-            ps.weights_pinned.as_mut_ptr(),
-            ps.weights_m.cu_deviceptr(),
-            n_sel_total * 4,
-            gpu.stream.cu_stream(),
-        )
-    }
-    .map_err(|e| ModelError(format!("router weights d2h: {e:?}")))?;
-    ps.sel_event
-        .record(&gpu.stream)
-        .map_err(|e| ModelError(format!("router event record: {e:?}")))?;
-
-    // shared expert (overlaps the D2H)
-    k.q8_gemm(
-        gpu,
-        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
-        &ps.mixed,
-        &mut ps.g_sh,
-        (a.n_embd / 32) as u32,
-        a.n_ff_shexp as u32,
-        bt_u,
-    )?;
-    k.q8_gemm(
-        gpu,
-        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
-        &ps.mixed,
-        &mut ps.u_sh,
-        (a.n_embd / 32) as u32,
-        a.n_ff_shexp as u32,
-        bt_u,
-    )?;
-    k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
-    k.q8_gemm(
-        gpu,
-        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
-        &ps.g_sh,
-        &mut ps.sh,
-        (a.n_ff_shexp / 32) as u32,
-        a.n_embd as u32,
-        bt_u,
-    )?;
-    k.vec_dot_batch(
-        gpu,
-        &ps.mixed,
-        w.resident_f32(&format!("{b}ffn_gate_inp_shexp.weight"))?,
-        &mut ps.shgate,
-        a.n_embd as u32,
-        bt_u,
-    )?;
-    wait_event(&ps.sel_event)?;
-
-    // group the layer's selections by expert (entries sorted by expert id)
-    let sel: Vec<u32> = ps.sel_pinned.as_slice()[..n_sel_total].to_vec();
-    w.profile_record(il, &sel);
-    let mut order: Vec<u32> = (0..n_sel_total as u32).collect();
-    order.sort_by_key(|&e| sel[e as usize]);
-    let mut groups: Vec<(u32, usize, usize)> = Vec::new();
-    let mut i = 0usize;
-    while i < order.len() {
-        let e = sel[order[i] as usize];
-        let start = i;
-        while i < order.len() && sel[order[i] as usize] == e {
-            i += 1;
+    let mut cpu = ps.cpu.take().expect("prefill cpu scratch");
+    let res = (|| -> R<()> {
+        // router
+        k.f32_gemm(
+            gpu,
+            w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?,
+            &ps.mixed,
+            &mut ps.logits_r,
+            a.n_embd as u32,
+            n_expert,
+            bt_u,
+        )?;
+        k.softmax_rows(gpu, &mut ps.logits_r, n_expert, bt_u)?;
+        k.moe_router_topk_batch(
+            gpu,
+            &ps.logits_r,
+            &mut ps.sel,
+            &mut ps.weights_m,
+            n_expert,
+            n_used,
+            bt_u,
+        )?;
+        // async D2H of the selections and, when CPU share is active, the
+        // mixed activations needed by host-side experts (overlapped with the
+        // shared-expert gemms)
+        unsafe {
+            cuda_core::memory::memcpy_dtoh_async(
+                ps.sel_pinned.as_mut_ptr(),
+                ps.sel.cu_deviceptr(),
+                n_sel_total * 4,
+                gpu.stream.cu_stream(),
+            )
         }
-        groups.push((e, start, i));
-    }
-    let (gd, _, dd) = w.expert_dtypes(il as u32)?;
-    if use_tc {
-        k.quant_act_rows(
+        .map_err(|e| ModelError(format!("router sel d2h: {e:?}")))?;
+        unsafe {
+            cuda_core::memory::memcpy_dtoh_async(
+                ps.weights_pinned.as_mut_ptr(),
+                ps.weights_m.cu_deviceptr(),
+                n_sel_total * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("router weights d2h: {e:?}")))?;
+        if use_cpu {
+            unsafe {
+                cuda_core::memory::memcpy_dtoh_async(
+                    cpu.mixed.as_mut_ptr(),
+                    ps.mixed.cu_deviceptr(),
+                    bt * a.n_embd * 4,
+                    gpu.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("router mixed d2h: {e:?}")))?;
+        }
+        ps.sel_event
+            .record(&gpu.stream)
+            .map_err(|e| ModelError(format!("router event record: {e:?}")))?;
+
+        // shared expert (overlaps the D2H)
+        k.q8_gemm(
+            gpu,
+            w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+            &ps.mixed,
+            &mut ps.g_sh,
+            (a.n_embd / 32) as u32,
+            a.n_ff_shexp as u32,
+            bt_u,
+        )?;
+        k.q8_gemm(
+            gpu,
+            w.resident(&format!("{b}ffn_up_shexp.weight"))?,
+            &ps.mixed,
+            &mut ps.u_sh,
+            (a.n_embd / 32) as u32,
+            a.n_ff_shexp as u32,
+            bt_u,
+        )?;
+        k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
+        k.q8_gemm(
+            gpu,
+            w.resident(&format!("{b}ffn_down_shexp.weight"))?,
+            &ps.g_sh,
+            &mut ps.sh,
+            (a.n_ff_shexp / 32) as u32,
+            a.n_embd as u32,
+            bt_u,
+        )?;
+        k.vec_dot_batch(
             gpu,
             &ps.mixed,
-            &mut ps.qx,
-            &mut ps.qx_scale,
-            &mut ps.qx_sum,
+            w.resident_f32(&format!("{b}ffn_gate_inp_shexp.weight"))?,
+            &mut ps.shgate,
+            a.n_embd as u32,
             bt_u,
-            64,
         )?;
-    }
-    let cap = w.layer_batch_slots(il as u32).max(1);
-    let mut g0 = 0usize;
-    while g0 < groups.len() {
-        let g1 = (g0 + cap).min(groups.len());
-        if g0 > 0 {
-            // the previous wave's kernels must finish before this wave's
-            // evictions; the recorded event is ordered after its last down
-            wait_event(&ps.wave_event)?;
-        }
-        let wave_experts: Vec<u32> = groups[g0..g1].iter().map(|g| g.0).collect();
-        st.blobs += wave_experts.len() as u64;
-        st.waves += 1;
+        wait_event(&ps.sel_event)?;
 
-        // Partition in ascending group order. Resident experts can run at once;
-        // missing experts are uploaded and launched in sub-waves while later
-        // uploads continue on the copy stream.
-        let mut resident_idx: Vec<usize> = Vec::new();
-        let mut missing_idx: Vec<usize> = Vec::new();
-        for (gi, g) in groups.iter().enumerate().take(g1).skip(g0) {
-            if w.expert_is_resident(il as u32, g.0) {
-                resident_idx.push(gi);
-            } else {
-                missing_idx.push(gi);
+        // group the layer's selections by expert (entries sorted by expert id)
+        let sel: Vec<u32> = ps.sel_pinned.as_slice()[..n_sel_total].to_vec();
+        w.profile_record(il, &sel);
+        let mut order: Vec<u32> = (0..n_sel_total as u32).collect();
+        order.sort_by_key(|&e| sel[e as usize]);
+        let mut groups: Vec<(u32, usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < order.len() {
+            let e = sel[order[i] as usize];
+            let start = i;
+            while i < order.len() && sel[order[i] as usize] == e {
+                i += 1;
+            }
+            groups.push((e, start, i));
+        }
+        let (gd, ud, dd) = w.expert_dtypes(il as u32)?;
+        if use_tc {
+            k.quant_act_rows(
+                gpu,
+                &ps.mixed,
+                &mut ps.qx,
+                &mut ps.qx_scale,
+                &mut ps.qx_sum,
+                bt_u,
+                64,
+            )?;
+        }
+
+        // Pick non-resident experts with few routed tokens for the host CPU.
+        // Upload bytes saved per expert are constant, so the smallest groups
+        // give the best savings per CPU decode.
+        let mut cpu_mask = vec![false; groups.len()];
+        let mut cpu_specs: Vec<CpuExpertSpec<'_>> = Vec::new();
+        if use_cpu {
+            let mut cand: Vec<(usize, usize, u32)> = Vec::new();
+            for (gi, g) in groups.iter().enumerate() {
+                let sz = g.2 - g.1;
+                if sz <= cfg.max_tokens && !w.expert_is_resident(il as u32, g.0) {
+                    cand.push((sz, gi, g.0));
+                }
+            }
+            cand.sort_by_key(|&(sz, _, e)| (sz, e));
+            for &(_, gi, e) in cand.iter().take(cfg.max_experts) {
+                cpu_mask[gi] = true;
+                let (start, end) = (groups[gi].1, groups[gi].2);
+                let entries = order[start..end].to_vec();
+                let (gate, up, down) = w.host_expert_slices(il, e as usize)?;
+                cpu_specs.push(CpuExpertSpec {
+                    entries,
+                    weights: (gate, up, down),
+                });
             }
         }
+        let gpu_groups: Vec<(u32, usize, usize)> = groups
+            .iter()
+            .enumerate()
+            .filter(|(gi, _)| !cpu_mask[*gi])
+            .map(|(_, &g)| g)
+            .collect();
 
-        let mut batches: Vec<MoeBatch> = Vec::new();
-        let mut tile_slots = 0usize;
-        if missing_idx.is_empty() {
-            let n = pack_moe_tiles(
-                ps,
-                &order,
-                &groups,
-                &(g0..g1).collect::<Vec<_>>(),
-                &mut tile_slots,
-                tile_width,
-            );
-            batches.push(MoeBatch {
-                tile_offset: 0,
-                n_tiles: n,
-                wait: Vec::new(),
-            });
-        } else {
-            let tpost = std::time::Instant::now();
-            w.expert_resident_begin(il as u32, &wave_experts)?;
-            let mut upload_ns = tpost.elapsed().as_nanos() as u64;
-            let res = (|| -> R<()> {
-                if !resident_idx.is_empty() {
-                    let off = tile_slots / tile_width;
+        // The previous layer's sparse H2D of CPU contributions must finish
+        // before this layer's CPU workers overwrite the pinned source buffer.
+        if !cpu_specs.is_empty() && cpu.pending {
+            wait_event(&cpu.event)?;
+            cpu.pending = false;
+        }
+
+        let mixed_len = bt * a.n_embd;
+        let contrib_len = bt * a.n_expert_used * a.n_embd;
+        let cpu_entries: usize = cpu_specs.iter().map(|s| s.entries.len()).sum();
+        let cpu_debug = std::env::var_os("INFERRAM_MOE_CPU_DEBUG").is_some();
+        let scoped = std::thread::scope(|scope| -> R<()> {
+            let handle = if !cpu_specs.is_empty() {
+                let mixed_slice = &cpu.mixed.as_slice()[..mixed_len];
+                let out_slice = &mut cpu.contrib.as_mut_slice()[..contrib_len];
+                let specs = &cpu_specs;
+                Some(scope.spawn(move || -> R<()> {
+                    let t0 = std::time::Instant::now();
+                    for spec in specs.iter() {
+                        let (gate, up, down) = spec.weights;
+                        compute_cpu_expert(
+                            gate,
+                            up,
+                            down,
+                            gd,
+                            ud,
+                            dd,
+                            mixed_slice,
+                            &spec.entries,
+                            out_slice,
+                        )?;
+                    }
+                    if cpu_debug {
+                        eprintln!(
+                            "cpu-share layer {il}: {} experts, {} entries in {:.2} ms",
+                            specs.len(),
+                            specs.iter().map(|s| s.entries.len()).sum::<usize>(),
+                            t0.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    Ok(())
+                }))
+            } else {
+                None
+            };
+
+            let cap = w.layer_batch_slots(il as u32).max(1);
+            let mut g0 = 0usize;
+            while g0 < gpu_groups.len() {
+                let g1 = (g0 + cap).min(gpu_groups.len());
+                if g0 > 0 {
+                    // the previous wave's kernels must finish before this wave's
+                    // evictions; the recorded event is ordered after its last down
+                    wait_event(&ps.wave_event)?;
+                }
+                let wave_experts: Vec<u32> = gpu_groups[g0..g1].iter().map(|g| g.0).collect();
+                st.blobs += wave_experts.len() as u64;
+                st.waves += 1;
+
+                // Partition in ascending group order. Resident experts can run at once;
+                // missing experts are uploaded and launched in sub-waves while later
+                // uploads continue on the copy stream.
+                let mut resident_idx: Vec<usize> = Vec::new();
+                let mut missing_idx: Vec<usize> = Vec::new();
+                for (gi, g) in gpu_groups.iter().enumerate().take(g1).skip(g0) {
+                    if w.expert_is_resident(il as u32, g.0) {
+                        resident_idx.push(gi);
+                    } else {
+                        missing_idx.push(gi);
+                    }
+                }
+
+                let mut batches: Vec<MoeBatch> = Vec::new();
+                let mut tile_slots = 0usize;
+                if missing_idx.is_empty() {
                     let n = pack_moe_tiles(
                         ps,
                         &order,
-                        &groups,
-                        &resident_idx,
+                        &gpu_groups,
+                        &(g0..g1).collect::<Vec<_>>(),
                         &mut tile_slots,
                         tile_width,
                     );
                     batches.push(MoeBatch {
-                        tile_offset: off,
+                        tile_offset: 0,
                         n_tiles: n,
                         wait: Vec::new(),
                     });
+                } else {
+                    let tpost = std::time::Instant::now();
+                    w.expert_resident_begin(il as u32, &wave_experts)?;
+                    let mut upload_ns = tpost.elapsed().as_nanos() as u64;
+                    let res = (|| -> R<()> {
+                        if !resident_idx.is_empty() {
+                            let off = tile_slots / tile_width;
+                            let n = pack_moe_tiles(
+                                ps,
+                                &order,
+                                &gpu_groups,
+                                &resident_idx,
+                                &mut tile_slots,
+                                tile_width,
+                            );
+                            batches.push(MoeBatch {
+                                tile_offset: off,
+                                n_tiles: n,
+                                wait: Vec::new(),
+                            });
+                        }
+                        for chunk in missing_idx.chunks(MOE_PREFILL_SUBWAVE) {
+                            let off = tile_slots / tile_width;
+                            let n = pack_moe_tiles(
+                                ps,
+                                &order,
+                                &gpu_groups,
+                                chunk,
+                                &mut tile_slots,
+                                tile_width,
+                            );
+                            let wait: Vec<u32> = chunk.iter().map(|&gi| gpu_groups[gi].0).collect();
+                            batches.push(MoeBatch {
+                                tile_offset: off,
+                                n_tiles: n,
+                                wait,
+                            });
+                        }
+                        if tile_slots > 0 {
+                            unsafe {
+                                cuda_core::memory::memcpy_htod_async(
+                                    ps.tiles.cu_deviceptr(),
+                                    ps.tiles_pinned.as_ptr(),
+                                    tile_slots * std::mem::size_of::<u32>(),
+                                    gpu.stream.cu_stream(),
+                                )
+                            }
+                            .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
+                        }
+                        for b in &batches {
+                            if !b.wait.is_empty() {
+                                let tw = std::time::Instant::now();
+                                w.expert_resident_wait(il as u32, &b.wait)?;
+                                upload_ns += tw.elapsed().as_nanos() as u64;
+                            }
+                            launch_moe_batch(
+                                gpu,
+                                k,
+                                w,
+                                ps,
+                                il,
+                                gd,
+                                dd,
+                                b.tile_offset as u32,
+                                b.n_tiles,
+                                bt_u,
+                                use_tc,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    w.expert_resident_end(il as u32);
+                    st.upload_ns += upload_ns;
+                    res?;
                 }
-                for chunk in missing_idx.chunks(MOE_PREFILL_SUBWAVE) {
-                    let off = tile_slots / tile_width;
-                    let n = pack_moe_tiles(ps, &order, &groups, chunk, &mut tile_slots, tile_width);
-                    let wait: Vec<u32> = chunk.iter().map(|&gi| groups[gi].0).collect();
-                    batches.push(MoeBatch {
-                        tile_offset: off,
-                        n_tiles: n,
-                        wait,
-                    });
+                if missing_idx.is_empty() {
+                    if tile_slots > 0 {
+                        unsafe {
+                            cuda_core::memory::memcpy_htod_async(
+                                ps.tiles.cu_deviceptr(),
+                                ps.tiles_pinned.as_ptr(),
+                                tile_slots * std::mem::size_of::<u32>(),
+                                gpu.stream.cu_stream(),
+                            )
+                        }
+                        .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
+                    }
+                    for b in &batches {
+                        launch_moe_batch(
+                            gpu,
+                            k,
+                            w,
+                            ps,
+                            il,
+                            gd,
+                            dd,
+                            b.tile_offset as u32,
+                            b.n_tiles,
+                            bt_u,
+                            use_tc,
+                        )?;
+                    }
                 }
-                if tile_slots > 0 {
+                ps.wave_event
+                    .record(&gpu.stream)
+                    .map_err(|e| ModelError(format!("wave event record: {e:?}")))?;
+                g0 = g1;
+            }
+
+            if let Some(handle) = handle {
+                match handle.join() {
+                    Ok(r) => r?,
+                    Err(_) => return Err(ModelError("cpu share worker panicked".into())),
+                }
+            }
+            Ok(())
+        });
+        scoped?;
+
+        // Upload the CPU-computed entries into their contribution slots on the
+        // compute stream; weighted_add below consumes them in stream order.
+        if !cpu_specs.is_empty() {
+            for spec in &cpu_specs {
+                for &e in &spec.entries {
+                    let eu = e as usize;
                     unsafe {
                         cuda_core::memory::memcpy_htod_async(
-                            ps.tiles.cu_deviceptr(),
-                            ps.tiles_pinned.as_ptr(),
-                            tile_slots * std::mem::size_of::<u32>(),
+                            ps.contribs.cu_deviceptr() + (eu * 2048 * 4) as u64,
+                            cpu.contrib.as_ptr().add(eu * 2048),
+                            2048 * 4,
                             gpu.stream.cu_stream(),
                         )
                     }
-                    .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
+                    .map_err(|e| ModelError(format!("cpu contribs h2d: {e:?}")))?;
                 }
-                for b in &batches {
-                    if !b.wait.is_empty() {
-                        let tw = std::time::Instant::now();
-                        w.expert_resident_wait(il as u32, &b.wait)?;
-                        upload_ns += tw.elapsed().as_nanos() as u64;
-                    }
-                    launch_moe_batch(
-                        gpu,
-                        k,
-                        w,
-                        ps,
-                        il,
-                        gd,
-                        dd,
-                        b.tile_offset as u32,
-                        b.n_tiles,
-                        bt_u,
-                        use_tc,
-                    )?;
-                }
-                Ok(())
-            })();
-            w.expert_resident_end(il as u32);
-            st.upload_ns += upload_ns;
-            res?;
-        }
-        if missing_idx.is_empty() {
-            if tile_slots > 0 {
-                unsafe {
-                    cuda_core::memory::memcpy_htod_async(
-                        ps.tiles.cu_deviceptr(),
-                        ps.tiles_pinned.as_ptr(),
-                        tile_slots * std::mem::size_of::<u32>(),
-                        gpu.stream.cu_stream(),
-                    )
-                }
-                .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
             }
-            for b in &batches {
-                launch_moe_batch(
-                    gpu,
-                    k,
-                    w,
-                    ps,
-                    il,
-                    gd,
-                    dd,
-                    b.tile_offset as u32,
-                    b.n_tiles,
-                    bt_u,
-                    use_tc,
-                )?;
-            }
+            cpu.event
+                .record(&gpu.stream)
+                .map_err(|e| ModelError(format!("cpu event record: {e:?}")))?;
+            cpu.pending = true;
         }
-        ps.wave_event
-            .record(&gpu.stream)
-            .map_err(|e| ModelError(format!("wave event record: {e:?}")))?;
-        g0 = g1;
-    }
-    k.weighted_add_batch(
-        gpu,
-        &mut ps.block_out,
-        &ps.contribs,
-        &ps.weights_m,
-        n_used,
-        a.n_embd as u32,
-        bt_u,
-    )?;
-    k.shared_add_batch(
-        gpu,
-        &mut ps.block_out,
-        &ps.sh,
-        &ps.shgate,
-        a.n_embd as u32,
-        bt_u,
-    )?;
-    Ok(())
+        if cpu_debug {
+            eprintln!(
+                "cpu-share layer {il}: total {} experts, {} entries, gpu groups {}",
+                cpu_specs.len(),
+                cpu_entries,
+                gpu_groups.len()
+            );
+        }
+
+        k.weighted_add_batch(
+            gpu,
+            &mut ps.block_out,
+            &ps.contribs,
+            &ps.weights_m,
+            n_used,
+            a.n_embd as u32,
+            bt_u,
+        )?;
+        k.shared_add_batch(
+            gpu,
+            &mut ps.block_out,
+            &ps.sh,
+            &ps.shgate,
+            a.n_embd as u32,
+            bt_u,
+        )?;
+        Ok(())
+    })();
+    ps.cpu = Some(cpu);
+    res
 }
 
 /// PLE step for one position of the chunk: copies the position's residual row
