@@ -126,6 +126,67 @@ fn kernel_microbench() {
         }
     }
 
+    // ---- tensor-core q8_gemm vs scalar q8_gemm at prefill batch sizes
+    {
+        let shapes = [
+            (8192usize, 8u32, "tc q8 hc_up 8192x256"),
+            (8192, 64, "tc q8 attn_q 8192x2048"),
+            (4096, 64, "tc q8 gdn_z 4096x2048"),
+            (2048, 128, "tc q8 attn_out/ssm_out 2048x4096"),
+            (256, 256, "tc q8 hc_down 256x8192"),
+            (2048, 16, "tc q8 shexp_down 2048x512"),
+            (512, 64, "tc q8 k/v 512x2048"),
+        ];
+        for bt in [32usize, 64, 128, 256] {
+            for (rows, nb, label) in shapes {
+                let wbytes = rows * nb as usize * 34;
+                let flops = 2.0 * rows as f64 * bt as f64 * nb as f64 * 32.0;
+                let w = DeviceBuffer::<u8>::zeroed(&gpu.stream, wbytes).expect("w");
+                let x = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * nb as usize * 32).expect("x");
+                let mut out = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * rows).expect("out");
+                let time = |tc: bool, out: &mut DeviceBuffer<f32>| -> f64 {
+                    for _ in 0..2 {
+                        if tc {
+                            kernels
+                                .q8_gemm_tc(&gpu, &w, &x, out, nb, rows as u32, bt as u32)
+                                .expect("q8_gemm_tc");
+                        } else {
+                            kernels
+                                .q8_gemm_scalar(&gpu, &w, &x, out, nb, rows as u32, bt as u32)
+                                .expect("q8_gemm_scalar");
+                        }
+                    }
+                    let iters = if rows * bt > 1_000_000 { 10 } else { 20 };
+                    let e0 = ev(&gpu);
+                    let e1 = ev(&gpu);
+                    e0.record(&gpu.stream).expect("rec");
+                    for _ in 0..iters {
+                        if tc {
+                            kernels
+                                .q8_gemm_tc(&gpu, &w, &x, out, nb, rows as u32, bt as u32)
+                                .expect("q8_gemm_tc");
+                        } else {
+                            kernels
+                                .q8_gemm_scalar(&gpu, &w, &x, out, nb, rows as u32, bt as u32)
+                                .expect("q8_gemm_scalar");
+                        }
+                    }
+                    e1.record(&gpu.stream).expect("rec");
+                    let ms = e0.elapsed_ms(&e1).expect("elapsed");
+                    ms as f64 * 1000.0 / iters as f64
+                };
+                let us_s = time(false, &mut out);
+                let us_t = time(true, &mut out);
+                eprintln!(
+                    "{label:40} bt={bt:3} scalar {us_s:8.1} us  tc {us_t:8.1} us  ratio {:.2}x  {:.2} TF/s  {:.0} GB/s",
+                    us_s / us_t,
+                    flops / (us_t * 1e6),
+                    wbytes as f64 / (us_t * 1e3)
+                );
+            }
+        }
+    }
+
     // ---- batched MoE kernels: tiled grouped prefill, bt=16/128/256
     {
         const NEXP: usize = 64;

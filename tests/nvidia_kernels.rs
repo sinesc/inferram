@@ -2701,6 +2701,46 @@ mod batched_prefill {
                 b_close(&out, &want, &format!("q8_gemm rows={rows} nb={nb} bt={bt}"));
             }
         }
+        // q8_gemm dispatch: small shapes stay on the bit-exact scalar path
+        for &(rows, nb, bt) in &[(33usize, 8usize, 64usize), (64, 8, 16)] {
+            let n_in = nb * 32;
+            let (w, _) = q8_inputs(rows, n_in);
+            let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("w");
+            let mut x = Vec::with_capacity(bt * n_in);
+            for t in 0..bt {
+                x.extend_from_slice(&b_rand(n_in, (rows * 71 + t * 13) as u32));
+            }
+            let x_dev = h2d(&gpu, &x);
+            let mut got = zeros(&gpu, bt * rows);
+            let mut want = zeros(&gpu, bt * rows);
+            kernels
+                .q8_gemm(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut got,
+                    nb as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("q8_gemm dispatch");
+            kernels
+                .q8_gemm_scalar(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut want,
+                    nb as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("q8_gemm scalar");
+            b_exact(
+                &got.to_host_vec(&gpu.stream).expect("d2h"),
+                &want.to_host_vec(&gpu.stream).expect("d2h"),
+                &format!("q8_gemm scalar fallback rows={rows} nb={nb} bt={bt}"),
+            );
+        }
         // f32_gemm (router shape)
         {
             let (rows, n_in, bt) = (256usize, 2048usize, 5usize);
@@ -2773,6 +2813,132 @@ mod batched_prefill {
                 want.extend_from_slice(&yt.to_host_vec(&gpu.stream).expect("d2h"));
             }
             b_close(&out, &want, "bf16_gemm");
+        }
+    }
+
+    #[test]
+    fn q8_gemm_tc_matches_scalar() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+
+        // Exact-integer layout test: f16 scale 1.0 and integer payloads and
+        // activations, all exact in BF16 and the integer dot exact in F32.
+        for &(rows, nb, bt) in &[(64usize, 1usize, 17usize), (64, 8, 32), (130, 8, 65)] {
+            let n_in = nb * 32;
+            let mut w = Vec::with_capacity(rows * nb * 34);
+            for r in 0..rows {
+                for b in 0..nb {
+                    w.extend_from_slice(&0x3C00u16.to_le_bytes());
+                    for j in 0..32 {
+                        let v = (((r * 7 + b * 32 + j * 3) % 31) as i32 - 15) as i8;
+                        w.push(v as u8);
+                    }
+                }
+            }
+            let mut x = Vec::with_capacity(bt * n_in);
+            for t in 0..bt {
+                for k in 0..n_in {
+                    x.push((((t * 5 + k * 7) % 17) as f32) - 8.0);
+                }
+            }
+            let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("w");
+            let x_dev = h2d(&gpu, &x);
+            let mut got = zeros(&gpu, bt * rows);
+            let mut want = zeros(&gpu, bt * rows);
+            kernels
+                .q8_gemm_tc(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut got,
+                    nb as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("q8_gemm_tc exact");
+            kernels
+                .q8_gemm_scalar(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut want,
+                    nb as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("q8_gemm_scalar exact");
+            b_exact(
+                &got.to_host_vec(&gpu.stream).expect("d2h"),
+                &want.to_host_vec(&gpu.stream).expect("d2h"),
+                &format!("q8_gemm_tc exact rows={rows} nb={nb} bt={bt}"),
+            );
+        }
+
+        // Random Q8_0 data: BF16 roundoff only; compare RMS relative error.
+        for &(rows, nb, bt) in &[
+            (64usize, 8usize, 17usize),
+            (65, 8, 32),
+            (64, 64, 64),
+            (130, 8, 65),
+            (65, 64, 130),
+        ] {
+            let n_in = nb * 32;
+            let (w, _) = q8_inputs(rows, n_in);
+            let w_dev = DeviceBuffer::from_host(&gpu.stream, &w).expect("w");
+            let mut x = Vec::with_capacity(bt * n_in);
+            for t in 0..bt {
+                x.extend_from_slice(&b_rand(n_in, (rows * 97 + nb * 11 + t * 5) as u32));
+            }
+            let x_dev = h2d(&gpu, &x);
+            let mut got = zeros(&gpu, bt * rows);
+            let mut want = zeros(&gpu, bt * rows);
+            kernels
+                .q8_gemm_tc(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut got,
+                    nb as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("q8_gemm_tc random");
+            kernels
+                .q8_gemm_scalar(
+                    &gpu,
+                    &w_dev,
+                    &x_dev,
+                    &mut want,
+                    nb as u32,
+                    rows as u32,
+                    bt as u32,
+                )
+                .expect("q8_gemm_scalar random");
+            let got = got.to_host_vec(&gpu.stream).expect("d2h");
+            let want = want.to_host_vec(&gpu.stream).expect("d2h");
+            let (mut d2, mut r2, mut maxd) = (0.0f64, 0.0f64, 0.0f32);
+            for (&g, &w) in got.iter().zip(&want) {
+                assert!(
+                    g.is_finite() && w.is_finite(),
+                    "non-finite q8_gemm_tc output"
+                );
+                let d = (g - w) as f64;
+                d2 += d * d;
+                r2 += (w as f64) * (w as f64);
+                maxd = maxd.max((g - w).abs());
+            }
+            let rms_rel = (d2 / r2.max(1e-30)).sqrt();
+            eprintln!(
+                "q8_gemm_tc rows={rows} nb={nb} bt={bt}: rms_rel={rms_rel:.3e}, max|d|={maxd:.3e}"
+            );
+            assert!(
+                rms_rel <= 5e-3,
+                "q8_gemm_tc rows={rows} nb={nb} bt={bt}: rms_rel {rms_rel} > 5e-3"
+            );
         }
     }
 

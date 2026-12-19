@@ -103,6 +103,7 @@ pub struct NvKernels {
     rope_batch: Function,
     moe_router_topk_batch: Function,
     q8_gemm: Function,
+    q8_gemm_tc: Function,
     moe_gateup_silu_q4k_batch: Function,
     moe_gateup_silu_iq4xs_batch: Function,
     moe_gateup_silu_q5k_batch: Function,
@@ -121,6 +122,34 @@ fn q8_seg(rows: usize, nb: usize) -> usize {
         seg *= 2;
     }
     seg
+}
+
+/// Validate q8_gemm shapes and return `(rows, nb, bt)` as usize.
+fn q8_gemm_check(
+    w_len: usize,
+    x_len: usize,
+    out_len: usize,
+    nb: u32,
+    rows: u32,
+    bt: u32,
+) -> R<(usize, usize, usize)> {
+    if bt == 0 || rows == 0 || nb == 0 {
+        return Err(ModelError("q8_gemm: empty shape".into()));
+    }
+    let (rows_u, nb_u, bt_u) = (rows as usize, nb as usize, bt as usize);
+    if w_len < rows_u * nb_u * 34 {
+        return Err(ModelError(format!(
+            "q8_gemm: w has {w_len} bytes, need {}",
+            rows_u * nb_u * 34
+        )));
+    }
+    if x_len < bt_u * nb_u * 32 {
+        return Err(ModelError("q8_gemm: x too short".into()));
+    }
+    if out_len < bt_u * rows_u {
+        return Err(ModelError("q8_gemm: out too short".into()));
+    }
+    Ok((rows_u, nb_u, bt_u))
 }
 
 impl NvKernels {
@@ -211,6 +240,7 @@ impl NvKernels {
             rope_batch: resolve("rope_batch")?,
             moe_router_topk_batch: resolve("moe_router_topk_batch")?,
             q8_gemm: resolve("q8_gemm")?,
+            q8_gemm_tc: resolve("q8_gemm_tc")?,
             moe_gateup_silu_q4k_batch: resolve("moe_gateup_silu_q4k_batch")?,
             moe_gateup_silu_iq4xs_batch: resolve("moe_gateup_silu_iq4xs_batch")?,
             moe_gateup_silu_q5k_batch: resolve("moe_gateup_silu_q5k_batch")?,
@@ -3546,8 +3576,9 @@ impl NvKernels {
         self.launch(gpu, &self.moe_router_topk_batch, blocks, &mut params)
     }
 
-    /// Batched Q8_0 gemv: `out[t*rows + r] = dot(w[r], x[t])`. Bit-identical
-    /// per (t, r) to `q8_gemv`; same `seg` split and fold.
+    /// Batched Q8_0 gemm: `out[t*rows + r] = dot(w[r], x[t])`. Dispatches to
+    /// the BF16 tensor-core kernel for large shapes (`bt >= 32`, `rows >= 64`)
+    /// and to the bit-exact scalar kernel otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn q8_gemm(
         &self,
@@ -3559,7 +3590,7 @@ impl NvKernels {
         rows: u32,
         bt: u32,
     ) -> R<()> {
-        self.q8_gemm_raw(gpu, w.cu_deviceptr(), w.len(), x, out, nb, rows, bt)
+        self.q8_gemm_dispatch(gpu, w.cu_deviceptr(), w.len(), x, out, nb, rows, bt)
     }
 
     /// Pointer-based `q8_gemm` for slices of a larger resident buffer.
@@ -3575,11 +3606,44 @@ impl NvKernels {
         rows: u32,
         bt: u32,
     ) -> R<()> {
-        self.q8_gemm_raw(gpu, w, w_len, x, out, nb, rows, bt)
+        self.q8_gemm_dispatch(gpu, w, w_len, x, out, nb, rows, bt)
+    }
+
+    /// Explicit scalar Q8_0 gemm path (bit-exact per token, used by tests and
+    /// for small shapes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_gemm_scalar(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (rows_u, nb_u, bt_u) = q8_gemm_check(w.len(), x.len(), out.len(), nb, rows, bt)?;
+        self.q8_gemm_scalar_launch(gpu, w.cu_deviceptr(), w.len(), x, out, rows_u, nb_u, bt_u)
+    }
+
+    /// Explicit BF16 tensor-core Q8_0 gemm path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_gemm_tc(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (rows_u, nb_u, bt_u) = q8_gemm_check(w.len(), x.len(), out.len(), nb, rows, bt)?;
+        self.q8_gemm_tc_launch(gpu, w.cu_deviceptr(), w.len(), x, out, rows_u, nb_u, bt_u)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn q8_gemm_raw(
+    fn q8_gemm_dispatch(
         &self,
         gpu: &Gpu,
         w: cuda_core::sys::CUdeviceptr,
@@ -3590,22 +3654,33 @@ impl NvKernels {
         rows: u32,
         bt: u32,
     ) -> R<()> {
-        if bt == 0 || rows == 0 || nb == 0 {
-            return Err(ModelError("q8_gemm: empty shape".into()));
+        let (rows_u, nb_u, bt_u) = q8_gemm_check(w_len, x.len(), out.len(), nb, rows, bt)?;
+        let tc_blocks = bt_u.div_ceil(64) * rows_u.div_ceil(64);
+        // Tensor cores need enough M x N tiles to fill the card; below this
+        // or on the small-row projections (e.g. HC down 256x8192, k/v 512x2048)
+        // the scalar warp kernel is faster (measured on both cards).
+        if rows_u >= 1024 && bt_u >= 32 && tc_blocks >= 64 {
+            self.q8_gemm_tc_launch(gpu, w, w_len, x, out, rows_u, nb_u, bt_u)
+        } else {
+            self.q8_gemm_scalar_launch(gpu, w, w_len, x, out, rows_u, nb_u, bt_u)
         }
-        let (rows_u, nb_u, bt_u) = (rows as usize, nb as usize, bt as usize);
-        if w_len < rows_u * nb_u * 34 {
-            return Err(ModelError(format!(
-                "q8_gemm: w has {w_len} bytes, need {}",
-                rows_u * nb_u * 34
-            )));
-        }
-        if x.len() < bt_u * nb_u * 32 {
-            return Err(ModelError("q8_gemm: x too short".into()));
-        }
-        if out.len() < bt_u * rows_u {
-            return Err(ModelError("q8_gemm: out too short".into()));
-        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q8_gemm_scalar_launch(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        rows_u: usize,
+        nb_u: usize,
+        bt_u: usize,
+    ) -> R<()> {
+        let nb = nb_u as u32;
+        let rows = rows_u as u32;
+        let bt = bt_u as u32;
         let seg = q8_seg(rows_u, nb_u) as u32;
         let ntiles = bt_u.div_ceil(8);
         let blocks = (rows_u * ntiles).div_ceil(8 / seg as usize) as u32;
@@ -3632,6 +3707,42 @@ impl NvKernels {
             (&mut p_seg as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q8_gemm, blocks, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q8_gemm_tc_launch(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        rows_u: usize,
+        nb_u: usize,
+        bt_u: usize,
+    ) -> R<()> {
+        let blocks = (bt_u.div_ceil(64) * rows_u.div_ceil(64)) as u32;
+        let mut p_w = w;
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_nb = nb_u as u32;
+        let mut p_rows = rows_u as u32;
+        let mut p_bt = bt_u as u32;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_rows as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemm_tc, blocks, &mut params)
     }
 
     /// Batched prefill launcher (`moe_gateup_silu_q4k_batch`), 4-token tiles.

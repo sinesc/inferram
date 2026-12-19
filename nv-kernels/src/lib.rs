@@ -20,9 +20,10 @@
 
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32, SystemAtomicU32};
 use cuda_device::barrier::nanosleep;
+use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::fence::threadfence_system;
 use cuda_device::vector::F32x2;
-use cuda_device::{SharedArray, device, kernel, thread, warp};
+use cuda_device::{SharedArray, device, kernel, thread, warp, wmma};
 
 // Indices into the host-written decode state slice (see forward.rs DecState).
 const DS_TOK: usize = 0;
@@ -3776,6 +3777,166 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                 unsafe { out[(b0 + 7) * rows + row0 + 3] = acc; }
             }
         }
+    }
+}
+
+/// Tensor-core batched Q8_0 GEMM: `out[t*rows + r] = dot(dequant(w[r,:]), x[t,:])`
+/// using BF16 inputs and FP32 accumulation (`mma.sync.m16n8k16.f32.bf16.bf16.f32`).
+/// Block = 64 tokens x 64 rows; 8 warps cover 4 M slices x 2 N slices (each
+/// warp 16 tokens x 32 rows, four m16n8k16 N-subtiles). Q8_0 weights and F32
+/// activations are converted to BF16 in shared memory once per 32-element K
+/// block; the shared row stride is 20 u32 (40 BF16) so the fragment loads for
+/// rows 0..7 hit all 32 banks without conflicts. Padded M/N lanes are zero and
+/// not written. Host dispatch only selects this for bt >= 32 and rows >= 64.
+#[kernel]
+pub fn q8_gemm_tc(
+    w: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    nb: u32,
+    rows: u32,
+    bt: u32,
+) {
+    const STRIDE: usize = 20;
+    static mut SA: SharedArray<u32, 1280> = SharedArray::UNINIT;
+    static mut SW: SharedArray<u32, 1280> = SharedArray::UNINIT;
+
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let wid = tid / 32;
+    let lane = tid % 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rows = rows as usize;
+    let bt = bt as usize;
+    let nb = nb as usize;
+
+    let n_m = (bt + 63) / 64;
+    let n_n = (rows + 63) / 64;
+    let m_tile = blk % n_m;
+    let n_tile = blk / n_m;
+    if n_tile >= n_n {
+        return;
+    }
+    let warp_m = wid / 2;
+    let warp_n = wid % 2;
+    let m0 = m_tile * 64;
+    let n0 = n_tile * 64;
+
+    let mut c0 = [0.0f32; 4];
+    let mut c1 = [0.0f32; 4];
+    let mut c2 = [0.0f32; 4];
+    let mut c3 = [0.0f32; 4];
+
+    let mut b = 0usize;
+    while b < nb {
+        // Weight dequant: 4 threads per output row, 8 elements each.
+        let row = tid / 4;
+        let qs = tid % 4;
+        let wrow = n0 + row;
+        let sw = row * STRIDE + qs * 4;
+        if wrow < rows {
+            let off = (wrow * nb + b) * 34;
+            let d = f16_bits_to_f32(load_u16(w, off));
+            let pay = off + 2 + qs * 8;
+            let mut m = 0;
+            while m < 4 {
+                let p = load_u16(w, pay + 2 * m);
+                let lo = (p & 0xff) as u8 as i8 as f32 * d;
+                let hi = (p >> 8) as u8 as i8 as f32 * d;
+                unsafe { SW[sw + m] = cvt_bf16x2_f32(lo, hi); }
+                m += 1;
+            }
+        } else {
+            let mut m = 0;
+            while m < 4 {
+                unsafe { SW[sw + m] = 0; }
+                m += 1;
+            }
+        }
+        // Activation conversion: 256 threads x 4 pairs = 64 tokens x 16 pairs.
+        let mut it = 0;
+        while it < 4 {
+            let pidx = it * 256 + tid;
+            let tok = pidx / 16;
+            let kp = pidx % 16;
+            let gtok = m0 + tok;
+            let v = if gtok < bt {
+                let o = gtok * (nb * 32) + b * 32 + kp * 2;
+                let lo = unsafe { x[o] };
+                let hi = unsafe { x[o + 1] };
+                cvt_bf16x2_f32(lo, hi)
+            } else {
+                0
+            };
+            unsafe { SA[tok * STRIDE + kp] = v; }
+            it += 1;
+        }
+        thread::sync_threads();
+
+        let r0 = warp_m * 16 + group;
+        let wr0 = warp_n * 32 + group;
+        let mut kk = 0;
+        while kk < 2 {
+            let ap = kk * 8 + tig;
+            let a = unsafe {
+                [
+                    SA[r0 * STRIDE + ap],
+                    SA[(r0 + 8) * STRIDE + ap],
+                    SA[r0 * STRIDE + ap + 4],
+                    SA[(r0 + 8) * STRIDE + ap + 4],
+                ]
+            };
+            let b0 = unsafe { [SW[wr0 * STRIDE + ap], SW[wr0 * STRIDE + ap + 4]] };
+            c0 = unsafe { wmma::mma_m16n8k16_f32_bf16(c0, a, b0) };
+            let b1 = unsafe {
+                [
+                    SW[(wr0 + 8) * STRIDE + ap],
+                    SW[(wr0 + 8) * STRIDE + ap + 4],
+                ]
+            };
+            c1 = unsafe { wmma::mma_m16n8k16_f32_bf16(c1, a, b1) };
+            let b2 = unsafe {
+                [
+                    SW[(wr0 + 16) * STRIDE + ap],
+                    SW[(wr0 + 16) * STRIDE + ap + 4],
+                ]
+            };
+            c2 = unsafe { wmma::mma_m16n8k16_f32_bf16(c2, a, b2) };
+            let b3 = unsafe {
+                [
+                    SW[(wr0 + 24) * STRIDE + ap],
+                    SW[(wr0 + 24) * STRIDE + ap + 4],
+                ]
+            };
+            c3 = unsafe { wmma::mma_m16n8k16_f32_bf16(c3, a, b3) };
+            kk += 1;
+        }
+        thread::sync_threads();
+        b += 1;
+    }
+
+    // Epilogue: C fragment register j is at (group + 8*(j>=2), tig*2 + j&1).
+    let tok_base = m0 + warp_m * 16 + group;
+    let n_base = n0 + warp_n * 32;
+    let mut j = 0;
+    while j < 4 {
+        let tok = tok_base + if j >= 2 { 8 } else { 0 };
+        let col = tig * 2 + (j & 1);
+        if tok < bt {
+            let mut write = |ns: usize, val: f32| {
+                let row = n_base + ns * 8 + col;
+                if row < rows {
+                    unsafe { out[tok * rows + row] = val; }
+                }
+            };
+            write(0, c0[j]);
+            write(1, c1[j]);
+            write(2, c2[j]);
+            write(3, c3[j]);
+        }
+        j += 1;
     }
 }
 

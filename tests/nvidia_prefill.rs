@@ -36,6 +36,38 @@ fn compare(got: &[f32], want: &[f32]) -> (f32, usize) {
 }
 
 #[cfg(feature = "nvidia")]
+fn rms_rel(got: &[f32], want: &[f32]) -> f64 {
+    let (mut d2, mut r2) = (0.0f64, 0.0f64);
+    for (&g, &w) in got.iter().zip(want) {
+        let d = (g - w) as f64;
+        d2 += d * d;
+        r2 += (w as f64) * (w as f64);
+    }
+    (d2 / r2.max(1e-30)).sqrt()
+}
+
+#[cfg(feature = "nvidia")]
+fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0
+}
+
+#[cfg(feature = "nvidia")]
+fn assert_tc_close(got: &[f32], want: &[f32], what: &str) {
+    let (maxd, eq) = compare(got, want);
+    let rel = rms_rel(got, want);
+    eprintln!(
+        "{what}: max|d|={maxd:.3e}, rms_rel={rel:.3e}, bit-equal {eq}/{}",
+        got.len()
+    );
+    assert_eq!(argmax(got), argmax(want), "{what}: argmax differs");
+    assert!(rel <= 2e-1, "{what}: rms_rel {rel} > 2e-1");
+}
+
+#[cfg(feature = "nvidia")]
 #[test]
 fn prefill_batch_matches_per_token_decode() {
     if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
@@ -84,24 +116,38 @@ fn prefill_batch_matches_per_token_decode() {
         nv.set_prefill_batch(bs);
         let mut s = nv.new_session(512).expect("session");
         let got = nv.forward(&mut *s, &prompt).expect("batched fwd");
-        let (maxd, eq) = compare(&got, &want);
-        eprintln!(
-            "batch={bs}: prompt logits max|d|={maxd:.3e}, bit-equal {eq}/{}",
-            got.len()
-        );
-        assert!(
-            maxd <= 2e-4,
-            "batch={bs} prefill logits diverge: max|d| {maxd}"
-        );
-        let got_next = nv
-            .forward(&mut *s, &[next_tok])
-            .expect("decode after batch");
-        let (maxd_n, eq_n) = compare(&got_next, &want_next);
-        eprintln!(
-            "batch={bs}: decode-after-prefill max|d|={maxd_n:.3e}, bit-equal {eq_n}/{}",
-            got_next.len()
-        );
-        assert!(maxd_n <= 2e-4, "batch={bs} state diverges: max|d| {maxd_n}");
+        if bs < 32 {
+            let (maxd, eq) = compare(&got, &want);
+            eprintln!(
+                "batch={bs}: prompt logits max|d|={maxd:.3e}, bit-equal {eq}/{}",
+                got.len()
+            );
+            assert_eq!(eq, got.len(), "batch={bs} scalar prefill not bit-equal");
+            let got_next = nv
+                .forward(&mut *s, &[next_tok])
+                .expect("decode after batch");
+            let (maxd_n, eq_n) = compare(&got_next, &want_next);
+            eprintln!(
+                "batch={bs}: decode-after-prefill max|d|={maxd_n:.3e}, bit-equal {eq_n}/{}",
+                got_next.len()
+            );
+            assert_eq!(
+                eq_n,
+                got_next.len(),
+                "batch={bs} scalar state not bit-equal"
+            );
+        } else {
+            // bt >= 32 and large rows take the BF16 tensor-core GEMM path.
+            assert_tc_close(&got, &want, &format!("batch={bs} prompt"));
+            let got_next = nv
+                .forward(&mut *s, &[next_tok])
+                .expect("decode after batch");
+            assert_tc_close(
+                &got_next,
+                &want_next,
+                &format!("batch={bs} decode-after-prefill"),
+            );
+        }
     }
     // Force the wave split inside a layer (32 slots < unique experts of a
     // 64-token chunk) so the per-wave tile staging path is exercised too.
@@ -111,15 +157,7 @@ fn prefill_batch_matches_per_token_decode() {
     nv.weights().set_slot_capacity(32).expect("shrink cache");
     let mut s_tiny = nv.new_session(512).expect("tiny session");
     let got = nv.forward(&mut *s_tiny, &prompt).expect("tiny-wave fwd");
-    let (maxd, eq) = compare(&got, &want);
-    eprintln!(
-        "batch=64 tiny-wave: prompt logits max|d|={maxd:.3e}, bit-equal {eq}/{}",
-        got.len()
-    );
-    assert!(
-        maxd <= 2e-4,
-        "batch=64 tiny-wave prefill logits diverge: max|d| {maxd}"
-    );
+    assert_tc_close(&got, &want, "batch=64 tiny-wave prompt");
     nv.set_prefill_batch(16);
     eprintln!("PASS prefill_batch_matches_per_token_decode");
 }
@@ -162,12 +200,10 @@ fn prefill_long_context_matches_per_token() {
     }
     let mut s = nv.new_session(4096).expect("session");
     let got = nv.forward(&mut *s, &prompt).expect("batched fwd");
-    let (maxd, eq) = compare(&got, &want);
-    eprintln!(
-        "long-context default batch={}: max|d|={maxd:.3e}, bit-equal {eq}/{}",
-        nv.prefill_batch(),
-        got.len()
+    assert_tc_close(
+        &got,
+        &want,
+        &format!("long-context default batch={}", nv.prefill_batch()),
     );
-    assert!(maxd <= 2e-4, "long-context prefill diverges: max|d| {maxd}");
     eprintln!("PASS prefill_long_context_matches_per_token");
 }
