@@ -402,6 +402,14 @@ impl Backend for NvidiaBackend {
                 self.weights.prefetch_failures()
             ),
             {
+                let (miss, blocks, bytes, fallback) = kv::staging_stats();
+                format!(
+                    "host kv: {miss} selected cells outside ring | {} blocks / {:.1} MiB staged | {fallback} host-fallback cells",
+                    blocks,
+                    bytes as f64 / mib as f64
+                )
+            },
+            {
                 let (sels, margin) = forward::qsa_stats();
                 let margin = if margin.is_nan() {
                     "n/a".to_string()

@@ -5228,9 +5228,11 @@ fn kv_write_u16(row: *mut u8, off: usize, v: u16) {
 }
 
 #[inline]
-fn kv_host_row_ptr<'a>(
+fn kv_row_ptr<'a>(
     host: &'a [u8],
     ring: &'a [u8],
+    stage_kv: &'a [u8],
+    stage_table: &[u32],
     row_bytes: usize,
     ring_mask: usize,
     ring_start: u32,
@@ -5241,11 +5243,24 @@ fn kv_host_row_ptr<'a>(
     if !ring.is_empty() && valid {
         let slot = (cell as usize) & ring_mask;
         // SAFETY: slot < ring len / row_bytes (power-of-two ring <= cap)
-        unsafe { ring.as_ptr().add(slot * row_bytes) }
-    } else {
-        // SAFETY: cell < cap (host backing covers cap)
-        unsafe { host.as_ptr().add(cell as usize * row_bytes) }
+        return unsafe { ring.as_ptr().add(slot * row_bytes) };
     }
+    // Staged old blocks: block directory entry -> slot in stage_kv. A block
+    // that is not staged (or the empty table) falls through to mapped host.
+    let block = (cell as usize) / 64;
+    if !stage_kv.is_empty() && block < stage_table.len() {
+        let slot = unsafe { *stage_table.as_ptr().add(block) };
+        if slot != u32::MAX {
+            let stride = 64 * row_bytes;
+            let off = (slot as usize) * stride + ((cell as usize) & 63) * row_bytes;
+            if off + row_bytes <= stage_kv.len() {
+                // SAFETY: slot/offset bounds checked against stage_kv length
+                return unsafe { stage_kv.as_ptr().add(off) };
+            }
+        }
+    }
+    // SAFETY: cell < cap (host backing covers cap)
+    unsafe { host.as_ptr().add(cell as usize * row_bytes) }
 }
 
 #[inline]
@@ -5544,6 +5559,8 @@ pub fn attend_dense_host(
     qg: &[f32],
     host_kv: &[u8],
     ring_kv: &[u8],
+    stage_kv: &[u8],
+    stage_table: &[u32],
     cells: &[u32],
     out: &mut [f32],
     state: &[u32],
@@ -5590,7 +5607,7 @@ pub fn attend_dense_host(
     let mut c = warp;
     while c < n_cells {
         let cc = if use_cells { unsafe { cells[c] } } else { c as u32 };
-        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let row = kv_row_ptr(host_kv, ring_kv, stage_kv, stage_table, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
         let mut partial = 0.0f32;
         let mut j = 0;
         while j < 8 {
@@ -5637,7 +5654,7 @@ pub fn attend_dense_host(
     while c < n_cells {
         let p = unsafe { SCORES[c] };
         let cc = if use_cells { unsafe { cells[c] } } else { c as u32 };
-        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let row = kv_row_ptr(host_kv, ring_kv, stage_kv, stage_table, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
         let vf = kv_v_elem(row, elems, kv_off + tid, format);
         acc += p * vf;
         c += 1;
@@ -5652,6 +5669,8 @@ pub fn attend_batch_host(
     qg: &[f32],
     host_kv: &[u8],
     ring_kv: &[u8],
+    stage_kv: &[u8],
+    stage_table: &[u32],
     cells: &[u32],
     counts: &[u32],
     out: &mut [f32],
@@ -5699,7 +5718,7 @@ pub fn attend_batch_host(
     let mut c = warp;
     while c < n_cells {
         let cc = if use_cells { unsafe { cells[cbase + c] } } else { c as u32 };
-        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let row = kv_row_ptr(host_kv, ring_kv, stage_kv, stage_table, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
         let mut partial = 0.0f32;
         let mut j = 0;
         while j < 8 {
@@ -5746,7 +5765,7 @@ pub fn attend_batch_host(
     while c < n_cells {
         let p = unsafe { SCORES[c] };
         let cc = if use_cells { unsafe { cells[cbase + c] } } else { c as u32 };
-        let row = kv_host_row_ptr(host_kv, ring_kv, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
+        let row = kv_row_ptr(host_kv, ring_kv, stage_kv, stage_table, row_bytes, ring_mask as usize, ring_start, ring_end, cc);
         let vf = kv_v_elem(row, elems, kv_off + tid, format);
         acc += p * vf;
         c += 1;

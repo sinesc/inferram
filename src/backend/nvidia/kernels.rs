@@ -1321,6 +1321,8 @@ impl NvKernels {
         qg: &DeviceBuffer<f32>,
         host_kv: &MappedBytes,
         ring_kv: &DeviceBuffer<u8>,
+        stage_kv: &DeviceBuffer<u8>,
+        stage_table: &DeviceBuffer<u32>,
         cells: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
         state: &DeviceBuffer<u32>,
@@ -1343,6 +1345,7 @@ impl NvKernels {
             || out.len() < n_head as usize * HD
             || host_kv.len() < row_bytes
             || ring_kv.len() < row_bytes
+            || (!stage_table.is_empty() && stage_kv.len() < 64 * row_bytes)
             || state.len() < 4
         {
             return Err(ModelError("attend_dense_host: bad shapes".into()));
@@ -1353,6 +1356,10 @@ impl NvKernels {
         let mut p_hl = host_kv.len();
         let mut p_r = ring_kv.cu_deviceptr();
         let mut p_rl = ring_kv.len();
+        let mut p_sk = stage_kv.cu_deviceptr();
+        let mut p_skl = stage_kv.len();
+        let mut p_stt = stage_table.cu_deviceptr();
+        let mut p_sttl = stage_table.len();
         let mut p_c = cells.cu_deviceptr();
         let mut p_cl = cells.len();
         let mut p_o = out.cu_deviceptr();
@@ -1365,13 +1372,17 @@ impl NvKernels {
         let mut p_gqa = gqa_group;
         let mut p_mask = ring_mask;
         let mut p_fmt = format;
-        let mut params: [*mut c_void; 18] = [
+        let mut params: [*mut c_void; 22] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_hl as *mut usize).cast(),
             (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_rl as *mut usize).cast(),
+            (&mut p_sk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_skl as *mut usize).cast(),
+            (&mut p_stt as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sttl as *mut usize).cast(),
             (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_cl as *mut usize).cast(),
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3835,6 +3846,8 @@ impl NvKernels {
         qg: &DeviceBuffer<f32>,
         host_kv: &MappedBytes,
         ring_kv: &DeviceBuffer<u8>,
+        stage_kv: &DeviceBuffer<u8>,
+        stage_table: &DeviceBuffer<u32>,
         cells: &DeviceBuffer<u32>,
         counts: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
@@ -3862,6 +3875,7 @@ impl NvKernels {
             || out.len() < btu * nh * 256
             || host_kv.len() < row_bytes
             || ring_kv.len() < row_bytes
+            || (!stage_table.is_empty() && stage_kv.len() < 64 * row_bytes)
         {
             return Err(ModelError("attend_batch_host: bad shapes".into()));
         }
@@ -3881,6 +3895,10 @@ impl NvKernels {
         let mut p_hl = host_kv.len();
         let mut p_r = ring_kv.cu_deviceptr();
         let mut p_rl = ring_kv.len();
+        let mut p_sk = stage_kv.cu_deviceptr();
+        let mut p_skl = stage_kv.len();
+        let mut p_stt = stage_table.cu_deviceptr();
+        let mut p_sttl = stage_table.len();
         let mut p_c = cells.cu_deviceptr();
         let mut p_cl = cells.len();
         let mut p_cnt = counts.cu_deviceptr();
@@ -3897,13 +3915,17 @@ impl NvKernels {
         let mut p_rs = ring_start;
         let mut p_re = ring_end;
         let mut p_fmt = format;
-        let mut params: [*mut c_void; 22] = [
+        let mut params: [*mut c_void; 26] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_hl as *mut usize).cast(),
             (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_rl as *mut usize).cast(),
+            (&mut p_sk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_skl as *mut usize).cast(),
+            (&mut p_stt as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sttl as *mut usize).cast(),
             (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_cl as *mut usize).cast(),
             (&mut p_cnt as *mut cuda_core::sys::CUdeviceptr).cast(),

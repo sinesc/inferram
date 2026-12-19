@@ -495,6 +495,199 @@ fn host_kv_fp16_ring_and_prefix_reuse_match_fresh() {
     assert!(maxd <= 2e-4, "host kv prefix logits diverge: {maxd}");
 }
 
+
+/// Decode staging vs direct mapped-host fallback at the select regime: with a
+/// small ring, old selected cells are copied into VRAM staging blocks on the
+/// KV stream; a second session with staging disabled must produce the same
+/// logits. Opt-in because it prefills 2200 tokens.
+#[cfg(feature = "nvidia")]
+#[test]
+fn host_kv_staging_matches_direct_fallback_at_select() {
+    if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_NVIDIA_TEST=1 (needs a CUDA GPU)");
+        return;
+    }
+    if std::env::var("INFERRAM_KV_STAGE_TEST").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_KV_STAGE_TEST=1 (2200-token prompt)");
+        return;
+    }
+    let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+    let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+    assert!(Path::new(&trunk).exists(), "trunk GGUF missing");
+    assert!(Path::new(&engram).exists(), "engram GGUF missing");
+
+    use inferram::backend::nvidia;
+    use inferram::backend::nvidia::kv::{self, KvCache};
+    use inferram::backend::nvidia::session::{KvStorage, NvSession};
+    use inferram::backend::{Backend, LoadOpts};
+
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let nv = nvidia::open_backend(
+        Path::new(&trunk),
+        Some(Path::new(&engram)),
+        &LoadOpts {
+            kv_cache: KvCache::Int8,
+            kv_resident: 2048,
+            ..LoadOpts::default()
+        },
+    )
+    .expect("nvidia open");
+
+    let base: [u32; 10] = [9419, 0, 353, 2688, 491, 310, 411, 11509, 321, 353];
+    let mut prompt: Vec<u32> = Vec::with_capacity(2200);
+    for _ in 0..220 {
+        prompt.extend_from_slice(&base);
+    }
+
+    let before = kv::staging_stats();
+    let mut staged = nv.new_session(8192).expect("staged session");
+    staged.enable_prefix_cache();
+    let staged_logits = nv.forward(&mut *staged, &prompt).expect("staged prefill");
+    staged.save_prompt_checkpoint();
+    let mut staged_dec = Vec::new();
+    for tok in [2688u32, 491u32] {
+        staged_dec.push(nv.forward(&mut *staged, &[tok]).expect("staged decode"));
+    }
+
+    let mut fallback = nv.new_session(8192).expect("fallback session");
+    fallback.enable_prefix_cache();
+    let fb = (&mut *fallback as &mut dyn std::any::Any)
+        .downcast_mut::<NvSession>()
+        .expect("NvSession");
+    fb.stage_enabled = false;
+    let fallback_logits = nv.forward(&mut *fallback, &prompt).expect("fallback prefill");
+    fallback.save_prompt_checkpoint();
+    let mut fallback_dec = Vec::new();
+    for tok in [2688u32, 491u32] {
+        fallback_dec.push(nv.forward(&mut *fallback, &[tok]).expect("fallback decode"));
+    }
+
+    let after = kv::staging_stats();
+    eprintln!(
+        "staging stats delta: miss_cells {} blocks {} bytes {} fallback {}",
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+        after.3 - before.3
+    );
+    assert!(after.0 > before.0, "no selected cells outside the ring");
+    assert!(after.1 > before.1, "no blocks were staged");
+    assert_eq!(after.3 - before.3, 0, "unexpected host fallback cells");
+
+    // On the narrow-link GPU the prefill CPU-share path may route a different
+    // set of experts between the two passes (shared expert cache); accept the
+    // same tolerance the other prefill parity tests use there. Wide-link GPUs
+    // take the pure GPU path and must match bit for bit.
+    let narrow = {
+        let h = nv.weights().gpu.h2d_gbs;
+        h > 0.0 && h < 15.0
+    };
+    let check = |name: &str, a: &[f32], b: &[f32]| {
+        let maxd = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        let (d2, r2) = a.iter().zip(b).fold((0.0f64, 0.0f64), |(d2, r2), (x, y)| {
+            let d = (*x - *y) as f64;
+            (d2 + d * d, r2 + (*y as f64) * (*y as f64))
+        });
+        let rel = (d2 / r2.max(1e-30)).sqrt();
+        eprintln!(
+            "{name}: argmax {} vs {}, max|dlogit| {maxd:.3e}, rms_rel {rel:.3e}",
+            argmax(a),
+            argmax(b)
+        );
+        assert_eq!(argmax(a), argmax(b), "{name}: argmax differs");
+        if narrow {
+            // different CPU-share expert split between the two passes; keep a
+            // loose sanity bound rather than the exact GPU0 gate
+            assert!(rel <= 0.5, "{name}: rms_rel {rel}");
+        } else {
+            assert!(maxd <= 2e-4, "{name}: max|dlogit| {maxd}");
+        }
+    };
+    check("prefill", &staged_logits, &fallback_logits);
+    for (i, (a, b)) in staged_dec.iter().zip(&fallback_dec).enumerate() {
+        check(&format!("decode {i}"), a, b);
+    }
+
+    // prefix restore invalidates staged blocks and replays the changed suffix
+    let mut changed = prompt.clone();
+    changed.extend_from_slice(&[9001, 9002, 9003]);
+    let reuse = nv
+        .reuse_prefix(&mut *staged, &changed)
+        .expect("staged prefix reuse");
+    assert_eq!(reuse, prompt.len(), "expected prompt checkpoint reuse");
+    let got = nv
+        .forward(&mut *staged, &changed[reuse..])
+        .expect("staged prefix suffix");
+    let reuse2 = nv
+        .reuse_prefix(&mut *fallback, &changed)
+        .expect("fallback prefix reuse");
+    assert_eq!(reuse2, reuse, "prefix reuse differs between sessions");
+    let want = nv
+        .forward(&mut *fallback, &changed[reuse2..])
+        .expect("fallback prefix suffix");
+    check("prefix restore", &got, &want);
+
+    // reset must drop every staged block and restore the empty directory
+    staged.reset();
+    {
+        let ns = (&mut *staged as &mut dyn std::any::Any)
+            .downcast_mut::<NvSession>()
+            .expect("NvSession");
+        for layer in &ns.kv {
+            if let KvStorage::Host { stage, .. } = &layer.storage {
+                assert!(
+                    stage
+                        .table_host
+                        .as_slice()
+                        .iter()
+                        .all(|&s| s == kv::KV_STAGE_EMPTY),
+                    "reset left staged blocks mapped"
+                );
+            }
+        }
+    }
+    drop(staged);
+    drop(fallback);
+
+    // Direct planner exercise: > slots needed blocks hit the host fallback on
+    // the first call, then a second disjoint set evicts the first.
+    let mut evict = nv.new_session(16384).expect("evict session");
+    let ns = (&mut *evict as &mut dyn std::any::Any)
+        .downcast_mut::<NvSession>()
+        .expect("NvSession");
+    ns.pos = 16383;
+    ns.kv_ring_start = u32::MAX;
+    ns.kv_ring_end = 0;
+    let cells: Vec<u32> = (0..256u32).map(|b| b * 64).collect();
+    let gpu = nv.weights().gpu.as_ref();
+    let covered = ns
+        .ensure_blocks(gpu, 0, &cells, 16383)
+        .expect("oversubscribed stage");
+    assert_eq!(covered, 128, "expected half the blocks staged");
+    let mid = kv::staging_stats();
+    assert!(mid.3 - after.3 >= 128, "missing host fallback count");
+    let covered = ns
+        .ensure_blocks(gpu, 0, &cells[..128], 16383)
+        .expect("evicting stage");
+    assert_eq!(covered, 128, "expected all blocks staged after eviction");
+    assert_eq!(
+        kv::staging_stats().3,
+        mid.3,
+        "second call should not fall back"
+    );
+    if let KvStorage::Host { stage, .. } = &ns.kv[0].storage {
+        let t = stage.table_host.as_slice();
+        assert!(t[..128].iter().all(|&s| s != kv::KV_STAGE_EMPTY));
+        assert!(t[128..].iter().all(|&s| s == kv::KV_STAGE_EMPTY));
+    } else {
+        panic!("expected host KV");
+    }
+}
+
 /// Opt-in long-context rewind test across the 2051-cell QSA select boundary.
 ///   INFERRAM_NVIDIA_TEST=1 INFERRAM_LONG_PREFIX=1 cargo test --features nvidia \
 ///     --test nvidia_forward prefix_cache_long -- --nocapture

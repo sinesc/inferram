@@ -232,6 +232,8 @@ pub struct Gpu {
     pub stream: Arc<Stream>,
     /// H2D staging stream for expert uploads
     pub copy_stream: Arc<Stream>,
+    /// dedicated H2D stream for old-KV block staging (independent of expert uploads)
+    pub kv_stream: Arc<Stream>,
     pub device_name: String,
     pub total_vram: usize,
     /// informational: total_vram - reserve (NOT what the cache is sized from,
@@ -309,6 +311,9 @@ impl Gpu {
         let copy_stream = stream
             .fork()
             .map_err(|e| ModelError(format!("stream fork: {e:?}")))?;
+        let kv_stream = stream
+            .fork()
+            .map_err(|e| ModelError(format!("kv stream fork: {e:?}")))?;
 
         // the shim queries the current context's device; `free` is only used
         // for the informational budget here, capacity decisions re-measure it
@@ -326,6 +331,7 @@ impl Gpu {
             ctx,
             stream,
             copy_stream,
+            kv_stream,
             device_name,
             total_vram: total,
             budget_bytes: budget,

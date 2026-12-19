@@ -21,6 +21,7 @@ which GPU the `nvidia` backend uses, e.g. `CUDA_VISIBLE_DEVICES=1`.
 | `INFERRAM_QSA_DUMP=<file>` | Trace device QSA selections (per-step block scores and selected cells) to a file. |
 | `INFERRAM_GDN_WY=0` | Disable the WY-form chunked GDN path (falls back to the per-token path). Verification aid; the WY path is not bit-identical to per-token. |
 | `INFERRAM_NVIDIA_GRAPH=0` | Disable CUDA graph capture/replay (eager control path). |
+| `INFERRAM_KV_STAGE=0` | Disable host-backed KV old-block decode staging (read mapped host rows directly; A/B verification aid). |
 | `INFERRAM_MOE_CPU_DEBUG=1` | Log MoE CPU-share counts and timings. |
 | `INFERRAM_SEED=<N>` | Default RNG seed for `serve` (reproducibility hook; default `0`). A per-request `seed` field still overrides it. There is deliberately no `--seed` CLI flag. |
 | `INFERRAM_NVIDIA_NOWAIT=1` | Skip the MoE wait budget in the expert cache (debug). |
@@ -61,6 +62,7 @@ targets, not by the shipped binary.
 | `INFERRAM_INCLUDE_LONG=1` | Include long-context (>4096-token) cases in the parity golden test. |
 | `INFERRAM_LONG_PREFILL=1` | Run the long-context (QSA selection) nvidia prefill case (~30-60 s). |
 | `INFERRAM_LONG_PREFIX=1` | Run the long prefix-cache reuse nvidia test (2060-token prompt). |
+| `INFERRAM_KV_STAGE_TEST=1` | Run the host-backed KV decode-staging match test (2200-token prompt). |
 | `INFERRAM_NVIDIA_TEST=1` | Run the nvidia load + cache-accounting test (needs a free GPU). |
 | `INFERRAM_VRAM_PROBE=1` | Run the VRAM-wall probe that finds where the driver refuses memory. |
 | `INFERRAM_NVIDIA_CROSSOVER=1` | Run the ~5 min CPU/GPU 2051-cell crossover comparison. |

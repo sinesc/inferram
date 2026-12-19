@@ -594,7 +594,9 @@ impl<'a> Forward<'a> {
             }
             weights.t_issue_add(_tl.elapsed().as_nanos() as u64);
             if seg < qsa.len() {
-                host_select_cells(gpu, weights, scratch, pos, qsa[seg])?;
+                let il = qsa[seg];
+                let (kv_slot, _) = attn_slots_before(a, il);
+                host_select_cells(gpu, weights, scratch, sess, kv_slot, pos, il)?;
             }
         }
         Self::graph_tail(gpu, kernels, weights, scratch, sess, seq, tt0)
@@ -653,7 +655,7 @@ impl<'a> Forward<'a> {
                     select,
                 )?;
                 if select {
-                    host_select_cells(gpu, weights, scratch, pos, il)?;
+                    host_select_cells(gpu, weights, scratch, sess, kv_slot, pos, il)?;
                 }
                 attn_post(
                     gpu,
@@ -1698,7 +1700,7 @@ fn attn_pre(
                 a.head_dim as u32,
             )?;
         }
-        KvStorage::Host { host, ring } => {
+        KvStorage::Host { host, ring, .. } => {
             if format == KvFormat::Int8 {
                 k.kv_append_host_q8_state(
                     gpu,
@@ -1731,7 +1733,15 @@ fn attn_pre(
 
 /// Host QSA cell selection between `attn_pre` and `attn_post`: waits for the
 /// block scores, selects the cells, and uploads the fixed-width cell list.
-fn host_select_cells(gpu: &Gpu, w: &NvWeights, s: &mut Scratch, pos: usize, il: usize) -> R<()> {
+fn host_select_cells(
+    gpu: &Gpu,
+    w: &NvWeights,
+    s: &mut Scratch,
+    sess: &mut NvSession,
+    kv_slot: usize,
+    pos: usize,
+    il: usize,
+) -> R<()> {
     let a = &w.arch;
     let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
     if ratio == 0 {
@@ -1775,6 +1785,7 @@ fn host_select_cells(gpu: &Gpu, w: &NvWeights, s: &mut Scratch, pos: usize, il: 
         )
     }
     .map_err(|e| ModelError(format!("qsa cells h2d: {e:?}")))?;
+    sess.ensure_blocks(gpu, kv_slot, &sel, pos)?;
     Ok(())
 }
 
@@ -1814,12 +1825,14 @@ fn attn_post(
                 a.gqa_group as u32,
             )?;
         }
-        KvStorage::Host { host, ring } => {
+        KvStorage::Host { host, ring, stage } => {
             k.attend_dense_host(
                 gpu,
                 &s.qg,
                 host,
                 ring,
+                &stage.blocks,
+                &stage.table,
                 cell_buf,
                 &mut s.attn_gated,
                 &s.state,

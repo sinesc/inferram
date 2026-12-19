@@ -5,6 +5,8 @@
 //! pinned, device-mapped host memory and keep a sliding VRAM ring of the most
 //! recent `kv_resident` cells per full-attention layer.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::arch::Arch;
 use crate::backend::R;
 use crate::backend::cpu::model::ModelError;
@@ -63,6 +65,85 @@ impl KvFormat {
 
 pub const DEFAULT_KV_RESIDENT: usize = 32768;
 
+/// Old-cell staging granularity: contiguous 64-cell blocks copied from the
+/// pinned host backing into per-layer VRAM staging slots on the KV stream.
+pub const KV_STAGE_BLOCK: usize = 64;
+/// Maximum staging slots per full-attention layer (clamped by cap/64).
+pub const KV_STAGE_SLOTS: usize = 128;
+/// Table entry for a block that is not currently staged.
+pub const KV_STAGE_EMPTY: u32 = u32::MAX;
+
+/// Number of staged blocks a host-backed session of `cap` positions can hold
+/// per full-attention layer (never more than the number of blocks).
+pub fn stage_slots(cap: usize) -> usize {
+    KV_STAGE_SLOTS.min(cap.div_ceil(KV_STAGE_BLOCK).max(1))
+}
+
+/// Number of block-directory entries per layer (one per 64-cell block).
+pub fn stage_table_entries(cap: usize) -> usize {
+    cap.div_ceil(KV_STAGE_BLOCK).max(1)
+}
+
+/// Whether a session can ever enter the QSA select regime where old-cell
+/// staging is used (a short-cap session stays dense and needs no staging VRAM).
+pub fn staging_eligible(arch: &Arch, cap: usize) -> bool {
+    let ratio_max = arch.compress_ratios.iter().copied().max().unwrap_or(0);
+    if ratio_max == 0 || arch.indexer_top_k == 0 {
+        return false;
+    }
+    let width = arch.indexer_top_k + ratio_max - 1;
+    cap > width
+}
+
+/// VRAM bytes for per-layer decode staging (staged block rows + block tables).
+pub fn kv_stage_vram_bytes(
+    arch: &Arch,
+    cap: usize,
+    host_backed: bool,
+    format: KvFormat,
+) -> usize {
+    if !host_backed || !staging_eligible(arch, cap) {
+        return 0;
+    }
+    let row = format.row_bytes(arch.n_head_kv, arch.head_dim);
+    let slots = stage_slots(cap);
+    let table = stage_table_entries(cap) * std::mem::size_of::<u32>();
+    let n_full = (0..arch.n_layer)
+        .filter(|&il| !arch.recurrent[il])
+        .count();
+    n_full * (slots * KV_STAGE_BLOCK * row + table)
+}
+
+/// Cumulative decode-selection staging counters (process lifetime).
+pub static KV_MISS_CELLS: AtomicU64 = AtomicU64::new(0);
+pub static KV_STAGED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+pub static KV_STAGED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static KV_FALLBACK_CELLS: AtomicU64 = AtomicU64::new(0);
+
+/// (selected cells outside the VRAM ring, blocks copied, bytes copied,
+/// selected cells left on the direct host fallback)
+pub fn staging_stats() -> (u64, u64, u64, u64) {
+    (
+        KV_MISS_CELLS.load(Ordering::Relaxed),
+        KV_STAGED_BLOCKS.load(Ordering::Relaxed),
+        KV_STAGED_BYTES.load(Ordering::Relaxed),
+        KV_FALLBACK_CELLS.load(Ordering::Relaxed),
+    )
+}
+
+pub fn note_staging(miss_cells: u64, blocks: u64, bytes: u64, fallback_cells: u64) {
+    if miss_cells > 0 {
+        KV_MISS_CELLS.fetch_add(miss_cells, Ordering::Relaxed);
+    }
+    if blocks > 0 {
+        KV_STAGED_BLOCKS.fetch_add(blocks, Ordering::Relaxed);
+        KV_STAGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+    if fallback_cells > 0 {
+        KV_FALLBACK_CELLS.fetch_add(fallback_cells, Ordering::Relaxed);
+    }
+}
+
 pub fn validate_kv_resident(n: usize) -> R<()> {
     if n == 0 || !n.is_power_of_two() {
         return Err(ModelError(format!(
@@ -74,6 +155,16 @@ pub fn validate_kv_resident(n: usize) -> R<()> {
 
 pub fn is_host_backed(cap: usize, kv_resident: usize) -> bool {
     cap > kv_resident
+}
+
+/// Decode old-KV staging can be disabled with `INFERRAM_KV_STAGE=0` for A/B
+/// testing (it then reads mapped host memory directly).
+pub fn stage_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("INFERRAM_KV_STAGE") {
+        Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")),
+        Err(_) => true,
+    })
 }
 
 /// VRAM bytes for host-backed KV with an explicit ring size, or full device

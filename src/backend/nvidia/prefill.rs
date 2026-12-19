@@ -824,11 +824,13 @@ fn attend_batch_dispatch(
         KvStorage::Device { k: kbuf, v: vbuf } => k.attend_batch(
             gpu, qg, kbuf, vbuf, cells, counts, out, pos0, width, n_head, n_kv, gqa_group, bt,
         ),
-        KvStorage::Host { host, ring } => k.attend_batch_host(
+        KvStorage::Host { host, ring, stage } => k.attend_batch_host(
             gpu,
             qg,
             host,
             ring,
+            &stage.blocks,
+            &stage.table,
             cells,
             counts,
             out,
@@ -976,7 +978,7 @@ fn attn_step_batch(
                 bt_u,
             )?;
         }
-        KvStorage::Host { host, ring } => {
+        KvStorage::Host { host, ring, .. } => {
             if format == KvFormat::Int8 {
                 k.kv_append_host_q8_batch(
                     gpu,

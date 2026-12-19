@@ -2,10 +2,11 @@
 //! state + conv history, QSA indexer caches, PLE conv history. Mirrors the
 //! CPU `Session` layout exactly; all buffers live in VRAM and are zeroed.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use cuda_core::{DeviceBuffer, IntoResult, Stream};
+use cuda_core::{CudaEvent, DeviceBuffer, IntoResult, PinnedHostBuffer, Stream};
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
@@ -47,6 +48,7 @@ pub fn session_vram_bytes(
         format,
         kv_resident,
     );
+    bytes += kv::kv_stage_vram_bytes(arch, cap, host_backed, format);
     for il in 0..arch.n_layer {
         if arch.recurrent[il] {
             bytes += arch.ssm_state_elems * 4; // f32 state
@@ -65,6 +67,45 @@ pub fn session_vram_bytes(
     bytes
 }
 
+/// Per-layer decode staging for old KV blocks outside the VRAM ring.
+/// `table` is a dense block directory (block id -> slot id or KV_STAGE_EMPTY),
+/// `blocks` holds the copied 64-cell block rows.
+pub struct KvStage {
+    pub blocks: DeviceBuffer<u8>,
+    pub table: DeviceBuffer<u32>,
+    pub table_host: PinnedHostBuffer<u32>,
+    pub slot_block: Vec<u32>,
+    pub slot_stamp: Vec<u64>,
+    pub clock: u64,
+    pub dirty: bool,
+}
+
+impl KvStage {
+    fn invalidate(&mut self, stream: &Arc<Stream>) -> R<()> {
+        if self.table_host.is_empty() {
+            return Ok(());
+        }
+        let table_bytes = std::mem::size_of_val(self.table_host.as_slice());
+        self.table_host
+            .as_mut_slice()
+            .fill(kv::KV_STAGE_EMPTY);
+        self.slot_block.fill(kv::KV_STAGE_EMPTY);
+        self.slot_stamp.fill(0);
+        self.clock = 0;
+        self.dirty = false;
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                self.table.cu_deviceptr(),
+                self.table_host.as_ptr(),
+                table_bytes,
+                stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("kv stage table invalidate: {e:?}")))?;
+        Ok(())
+    }
+}
+
 pub enum KvStorage {
     Device {
         k: DeviceBuffer<u16>,
@@ -73,6 +114,7 @@ pub enum KvStorage {
     Host {
         host: MappedBytes,
         ring: DeviceBuffer<u8>,
+        stage: KvStage,
     },
 }
 
@@ -120,6 +162,13 @@ pub struct NvSession {
     /// encoded as start > end.
     pub kv_ring_start: u32,
     pub kv_ring_end: u32,
+    /// row stride in bytes of one KV cell
+    pub kv_row_bytes: usize,
+    /// whether decode old-KV staging is enabled for this process
+    pub stage_enabled: bool,
+    /// decode staging event/stream for old KV blocks
+    kv_stage_event: CudaEvent,
+    kv_stream: Arc<Stream>,
     /// per-QSA-layer raw keys + pooled blocks
     pub indexer: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
     /// per-GDN-layer (state, conv history)
@@ -207,8 +256,45 @@ impl NvSession {
                         .map_err(|e| ModelError(format!("host kv alloc: {e}")))?;
                     let ring = DeviceBuffer::zeroed(&gpu.stream, ring_cells * row_bytes)
                         .map_err(|e| ModelError(format!("kv ring alloc: {e:?}")))?;
+                    let eligible = kv::staging_eligible(arch, cap);
+                    let slots = if eligible { kv::stage_slots(cap) } else { 0 };
+                    let entries = if eligible {
+                        kv::stage_table_entries(cap)
+                    } else {
+                        0
+                    };
+                    let stage_blocks = DeviceBuffer::zeroed(
+                        &gpu.stream,
+                        slots * kv::KV_STAGE_BLOCK * row_bytes,
+                    )
+                    .map_err(|e| ModelError(format!("kv stage blocks alloc: {e:?}")))?;
+                    let stage_table = DeviceBuffer::zeroed(&gpu.stream, entries)
+                        .map_err(|e| ModelError(format!("kv stage table alloc: {e:?}")))?;
+                    let mut table_host = PinnedHostBuffer::<u32>::zeroed(&gpu.ctx, entries)
+                        .map_err(|e| ModelError(format!("kv stage table host alloc: {e:?}")))?;
+                    if entries > 0 {
+                        table_host.as_mut_slice().fill(kv::KV_STAGE_EMPTY);
+                        unsafe {
+                            cuda_core::memory::memcpy_htod_async(
+                                stage_table.cu_deviceptr(),
+                                table_host.as_ptr(),
+                                entries * std::mem::size_of::<u32>(),
+                                gpu.stream.cu_stream(),
+                            )
+                        }
+                        .map_err(|e| ModelError(format!("kv stage table init: {e:?}")))?;
+                    }
+                    let stage = KvStage {
+                        blocks: stage_blocks,
+                        table: stage_table,
+                        table_host,
+                        slot_block: vec![kv::KV_STAGE_EMPTY; slots],
+                        slot_stamp: vec![0; slots],
+                        clock: 0,
+                        dirty: false,
+                    };
                     kv.push(KvLayer {
-                        storage: KvStorage::Host { host, ring },
+                        storage: KvStorage::Host { host, ring, stage },
                     });
                 } else {
                     kv.push(KvLayer {
@@ -240,6 +326,13 @@ impl NvSession {
             )
             .map_err(|e| ModelError(format!("ple hist alloc: {e:?}")))?
         };
+        if host_backed {
+            // finish the initial stage-table H2D before a later kv_stream upload
+            // can reuse table_host
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("kv stage init sync: {e:?}")))?;
+        }
         let scratch = crate::backend::nvidia::forward::Scratch::new(gpu, arch, cap)?;
         let pbatch = if batch >= 2 {
             Some(crate::backend::nvidia::prefill::PrefillScratch::new(
@@ -258,6 +351,13 @@ impl NvSession {
             kv_ring_mask: if host_backed { (kv_resident - 1) as u32 } else { 0 },
             kv_ring_start: u32::MAX,
             kv_ring_end: 0,
+            kv_row_bytes: row_bytes,
+            stage_enabled: kv::stage_enabled(),
+            kv_stage_event: gpu
+                .ctx
+                .new_event()
+                .map_err(|e| ModelError(format!("kv stage event: {e:?}")))?,
+            kv_stream: Arc::clone(&gpu.kv_stream),
             indexer,
             ssm,
             ple_hist,
@@ -313,31 +413,223 @@ impl NvSession {
     /// Restore the recurrent/PLE state and position metadata from a reserved
     /// snapshot slot, then truncate the token history to that position.
     pub fn restore_checkpoint(&mut self, slot: usize, ckpt_pos: usize, n_prev: usize) -> R<()> {
-        let NvSession {
-            prefix,
-            ssm,
-            ple_hist,
-            indexer,
-            stream,
-            ctx,
-            pos,
-            ple_toks,
-            kv_ring_start,
-            kv_ring_end,
-            ..
-        } = self;
-        let cache = prefix.as_mut().expect("prefix cache");
-        restore_recurrent_state(stream, ctx, ssm, ple_hist, indexer, &cache.slots[slot].data)?;
-        *pos = ckpt_pos;
-        *kv_ring_start = u32::MAX;
-        *kv_ring_end = 0;
-        ple_toks.clear();
-        let start = ckpt_pos.saturating_sub(n_prev);
-        for &t in &cache.history[start..ckpt_pos] {
-            ple_toks.push_back(t);
+        {
+            let NvSession {
+                prefix,
+                ssm,
+                ple_hist,
+                indexer,
+                stream,
+                ctx,
+                pos,
+                ple_toks,
+                kv_ring_start,
+                kv_ring_end,
+                ..
+            } = self;
+            let cache = prefix.as_mut().expect("prefix cache");
+            restore_recurrent_state(stream, ctx, ssm, ple_hist, indexer, &cache.slots[slot].data)?;
+            *pos = ckpt_pos;
+            *kv_ring_start = u32::MAX;
+            *kv_ring_end = 0;
+            ple_toks.clear();
+            let start = ckpt_pos.saturating_sub(n_prev);
+            for &t in &cache.history[start..ckpt_pos] {
+                ple_toks.push_back(t);
+            }
+            cache.restore_meta(ckpt_pos);
         }
-        cache.restore_meta(ckpt_pos);
+        self.invalidate_stages()
+    }
+
+    /// Drop all staged old-KV blocks after a reset/rewind and upload the empty
+    /// block directory on the compute stream.
+    fn invalidate_stages(&mut self) -> R<()> {
+        if !self.kv_host_backed {
+            return Ok(());
+        }
+        self.kv_stream
+            .synchronize()
+            .map_err(|e| ModelError(format!("kv stream sync: {e:?}")))?;
+        let stream = Arc::clone(&self.stream);
+        for layer in &mut self.kv {
+            if let KvStorage::Host { stage, .. } = &mut layer.storage {
+                stage.invalidate(&stream)?;
+            }
+        }
+        stream
+            .synchronize()
+            .map_err(|e| ModelError(format!("kv stage table init sync: {e:?}")))?;
         Ok(())
+    }
+
+    /// Stage the 64-cell old blocks needed by `cells` for one attention layer
+    /// into its VRAM stage slots on the dedicated KV stream. Cells still in
+    /// the resident ring are ignored; cells whose block cannot be staged stay
+    /// on the direct mapped-host fallback. Returns the number of selected
+    /// cells outside the ring that ended up staged.
+    pub fn ensure_blocks(
+        &mut self,
+        gpu: &Gpu,
+        kv_slot: usize,
+        cells: &[u32],
+        pos: usize,
+    ) -> R<usize> {
+        if !self.kv_host_backed || !self.stage_enabled || cells.is_empty() {
+            return Ok(0);
+        }
+        let stage_empty = match &self.kv[kv_slot].storage {
+            KvStorage::Host { stage, .. } => stage.table_host.is_empty(),
+            KvStorage::Device { .. } => true,
+        };
+        if stage_empty {
+            return Ok(0);
+        }
+        let cap = self.cap;
+        let row_bytes = self.kv_row_bytes;
+        let ring_start = self.kv_ring_start;
+        let ring_end = self.kv_ring_end;
+        let event = &self.kv_stage_event;
+        let kv_stream = Arc::clone(&self.kv_stream);
+        let layer = &mut self.kv[kv_slot];
+        let KvStorage::Host { host, stage, .. } = &mut layer.storage else {
+            return Ok(0);
+        };
+        let block_bytes = kv::KV_STAGE_BLOCK * row_bytes;
+        let table_len = stage.table_host.as_slice().len();
+
+        // Count selected cells per old 64-cell block. Only completely written
+        // blocks are staged: future appends can still add rows to the tail
+        // block, while a completed block's host rows never change (until a
+        // reset/restore clears the directory).
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        let mut miss_cells = 0u64;
+        for &cell in cells {
+            let in_ring = ring_start <= ring_end && cell >= ring_start && cell <= ring_end;
+            if in_ring {
+                continue;
+            }
+            miss_cells += 1;
+            let block = cell / kv::KV_STAGE_BLOCK as u32;
+            let block_end = (block as usize + 1) * kv::KV_STAGE_BLOCK;
+            if (block as usize) < table_len && block_end <= pos + 1 {
+                *counts.entry(block).or_insert(0) += 1;
+            }
+        }
+        let needed: HashSet<u32> = counts.keys().copied().collect();
+        // Touch already-staged needed blocks and collect misses.
+        let slots = stage.slot_block.len();
+        let mut missing: Vec<(u32, u32)> = Vec::new();
+        for (&block, &count) in &counts {
+            let mapped = stage.table_host.as_slice()[block as usize];
+            if mapped != kv::KV_STAGE_EMPTY && (mapped as usize) < slots {
+                let slot = mapped as usize;
+                stage.clock += 1;
+                stage.slot_stamp[slot] = stage.clock;
+            } else {
+                missing.push((block, count));
+            }
+        }
+        // Prefer blocks contributing more selected cells, then newer blocks
+        // (closer to the ring, more likely to stay hot).
+        missing.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+
+        let mut staged_blocks = 0u64;
+        let mut staged_bytes = 0u64;
+        for (block, _) in missing {
+            let slot = if let Some(free) = stage
+                .slot_block
+                .iter()
+                .position(|&b| b == kv::KV_STAGE_EMPTY)
+            {
+                free
+            } else {
+                // Evict the least-recently-used slot whose block is not needed
+                // by this attention call; if every slot is pinned by this call
+                // we stop and let the remaining cells use the host fallback.
+                let mut best: Option<(usize, u64)> = None;
+                for i in 0..slots {
+                    if needed.contains(&stage.slot_block[i]) {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, ts)| stage.slot_stamp[i] < ts) {
+                        best = Some((i, stage.slot_stamp[i]));
+                    }
+                }
+                match best {
+                    Some((i, _)) => i,
+                    None => break,
+                }
+            };
+            let old = stage.slot_block[slot];
+            if old != kv::KV_STAGE_EMPTY {
+                stage.table_host.as_mut_slice()[old as usize] = kv::KV_STAGE_EMPTY;
+            }
+            let rows = (cap - block as usize * kv::KV_STAGE_BLOCK)
+                .min(kv::KV_STAGE_BLOCK);
+            let src = unsafe {
+                host.host_ptr()
+                    .add(block as usize * kv::KV_STAGE_BLOCK * row_bytes)
+            };
+            let dst = stage.blocks.cu_deviceptr()
+                + (slot as u64) * (block_bytes as u64);
+            unsafe {
+                cuda_core::memory::memcpy_htod_async(
+                    dst,
+                    src as *const c_void,
+                    rows * row_bytes,
+                    kv_stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("kv stage block copy: {e:?}")))?;
+            stage.slot_block[slot] = block;
+            stage.clock += 1;
+            stage.slot_stamp[slot] = stage.clock;
+            stage.table_host.as_mut_slice()[block as usize] = slot as u32;
+            stage.dirty = true;
+            staged_blocks += 1;
+            staged_bytes += (rows * row_bytes) as u64;
+        }
+        let mut fallback_cells = 0u64;
+        let mut staged_cells = 0u64;
+        for &cell in cells {
+            let in_ring = ring_start <= ring_end && cell >= ring_start && cell <= ring_end;
+            if in_ring {
+                continue;
+            }
+            let block = cell / kv::KV_STAGE_BLOCK as u32;
+            let mapped = if (block as usize) < table_len {
+                stage.table_host.as_slice()[block as usize]
+            } else {
+                kv::KV_STAGE_EMPTY
+            };
+            if mapped != kv::KV_STAGE_EMPTY && (mapped as usize) < slots {
+                staged_cells += 1;
+            } else {
+                fallback_cells += 1;
+            }
+        }
+        kv::note_staging(miss_cells, staged_blocks, staged_bytes, fallback_cells);
+        if stage.dirty {
+            let table_bytes = std::mem::size_of_val(stage.table_host.as_slice());
+            unsafe {
+                cuda_core::memory::memcpy_htod_async(
+                    stage.table.cu_deviceptr(),
+                    stage.table_host.as_ptr(),
+                    table_bytes,
+                    kv_stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("kv stage table upload: {e:?}")))?;
+            stage.dirty = false;
+            event
+                .record(&kv_stream)
+                .map_err(|e| ModelError(format!("kv stage event record: {e:?}")))?;
+            gpu.stream
+                .wait_event(event)
+                .map_err(|e| ModelError(format!("kv stage wait: {e:?}")))?;
+        }
+        Ok(staged_cells as usize)
     }
 }
 
@@ -539,6 +831,9 @@ impl BackendSession for NvSession {
         self.kv_ring_end = 0;
         if let Some(p) = &mut self.prefix {
             p.clear_metadata();
+        }
+        if let Err(e) = self.invalidate_stages() {
+            eprintln!("FATAL: session reset KV stage: {e}");
         }
     }
 
