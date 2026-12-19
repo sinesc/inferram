@@ -126,16 +126,15 @@ fn kernel_microbench() {
         }
     }
 
-    // ---- batched MoE kernels: bt=16 tokens (128 entries) over 32 experts
+    // ---- batched MoE kernels: tiled grouped prefill, bt=16/128/256
     {
-        const NEXP: usize = 32;
-        const BT: usize = 16;
+        const NEXP: usize = 64;
         const K: usize = 8;
         let (gsb, dsb) = (144usize, 176usize);
         let gbytes = 512 * 8 * gsb;
         let dbytes = 2048 * 2 * dsb;
         let mut keep: Vec<DeviceBuffer<u8>> = Vec::new();
-        let mut table_vals = vec![0u64; 256 * 3];
+        let mut table_vals = vec![0u64; NEXP * 3];
         for e in 0..NEXP {
             let gate = DeviceBuffer::<u8>::zeroed(&gpu.stream, gbytes).expect("g");
             let up = DeviceBuffer::<u8>::zeroed(&gpu.stream, gbytes).expect("u");
@@ -148,16 +147,12 @@ fn kernel_microbench() {
             keep.push(down);
         }
         let table = DeviceBuffer::from_host(&gpu.stream, &table_vals).expect("table");
-        let sel_ids: Vec<u32> = (0..BT * K).map(|i| ((i * 37) % NEXP) as u32).collect();
-        let sel = DeviceBuffer::from_host(&gpu.stream, &sel_ids).expect("sel");
-        let mut entries: Vec<u32> = (0..(BT * K) as u32).collect();
-        entries.sort_by_key(|&e| sel_ids[e as usize]);
-        let entries_d = DeviceBuffer::from_host(&gpu.stream, &entries).expect("entries");
-        let x = DeviceBuffer::<f32>::zeroed(&gpu.stream, BT * 2048).expect("x");
-        let mut act = DeviceBuffer::<f32>::zeroed(&gpu.stream, BT * K * 512).expect("act");
+        let max_bt = 256usize;
+        let sel_ids: Vec<u32> = (0..max_bt * K).map(|i| ((i * 37) % NEXP) as u32).collect();
+        let x = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * 2048).expect("x");
+        let mut act = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * K * 512).expect("act");
         let mut contribs =
-            DeviceBuffer::<f32>::zeroed(&gpu.stream, BT * K * 2048).expect("contribs");
-        let n_entries = (BT * K) as u32;
+            DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * K * 2048).expect("contribs");
         let time = |launch: &dyn Fn(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>),
                     act: &mut DeviceBuffer<f32>,
                     contribs: &mut DeviceBuffer<f32>|
@@ -175,54 +170,79 @@ fn kernel_microbench() {
             let ms = e0.elapsed_ms(&e1).expect("elapsed");
             ms as f64 * 1000.0 / 20.0
         };
-        let us = time(
-            &|act, _contribs| {
-                kernels
-                    .moe_gateup_silu_q4k_batch(
-                        &gpu,
-                        &table,
-                        &sel,
-                        0,
-                        NEXP as u32,
-                        &x,
-                        act,
-                        &entries_d,
-                        n_entries,
-                        BT as u32,
-                    )
-                    .expect("gateup batch");
-            },
-            &mut act,
-            &mut contribs,
-        );
-        eprintln!(
-            "moe_gateup_silu_q4k_batch (bt=16, 128 entries, 32 experts) {us:9.2} us  ({:.1} us/token)",
-            us / BT as f64
-        );
-        let us = time(
-            &|act, contribs| {
-                kernels
-                    .moe_down_q5k_batch(
-                        &gpu,
-                        &table,
-                        &sel,
-                        0,
-                        NEXP as u32,
-                        act,
-                        contribs,
-                        &entries_d,
-                        n_entries,
-                        BT as u32,
-                    )
-                    .expect("down batch");
-            },
-            &mut act,
-            &mut contribs,
-        );
-        eprintln!(
-            "moe_down_q5k_batch  (bt=16, 128 entries, 32 experts) {us:9.2} us  ({:.1} us/token)",
-            us / BT as f64
-        );
+        for bt in [16usize, 128, 256] {
+            let sel_vec = &sel_ids[..bt * K];
+            let sel = DeviceBuffer::from_host(&gpu.stream, sel_vec).expect("sel");
+            let mut order: Vec<u32> = (0..(bt * K) as u32).collect();
+            order.sort_by_key(|&e| sel_vec[e as usize]);
+            let mut tiles: Vec<u32> = Vec::new();
+            let mut i = 0usize;
+            while i < order.len() {
+                let eid = sel_vec[order[i] as usize];
+                let start = i;
+                while i < order.len() && sel_vec[order[i] as usize] == eid {
+                    i += 1;
+                }
+                let mut j = start;
+                while j < i {
+                    let take = (i - j).min(4);
+                    for k in 0..4 {
+                        tiles.push(if k < take { order[j + k] } else { u32::MAX });
+                    }
+                    j += take;
+                }
+            }
+            let n_tiles = (tiles.len() / 4) as u32;
+            let tiles_d = DeviceBuffer::from_host(&gpu.stream, &tiles).expect("tiles");
+            let us = time(
+                &|act, _contribs| {
+                    kernels
+                        .moe_gateup_silu_q4k_batch(
+                            &gpu,
+                            &table,
+                            &sel,
+                            0,
+                            NEXP as u32,
+                            &x,
+                            act,
+                            &tiles_d,
+                            n_tiles,
+                            bt as u32,
+                        )
+                        .expect("gateup batch");
+                },
+                &mut act,
+                &mut contribs,
+            );
+            eprintln!(
+                "moe_gateup_silu_q4k_batch (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
+                us / bt as f64
+            );
+            let us = time(
+                &|act, contribs| {
+                    kernels
+                        .moe_down_q5k_batch(
+                            &gpu,
+                            &table,
+                            &sel,
+                            0,
+                            NEXP as u32,
+                            act,
+                            contribs,
+                            &tiles_d,
+                            n_tiles,
+                            bt as u32,
+                        )
+                        .expect("down batch");
+                },
+                &mut act,
+                &mut contribs,
+            );
+            eprintln!(
+                "moe_down_q5k_batch  (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
+                us / bt as f64
+            );
+        }
     }
 
     // ---- fused MoE kernels: 8 experts, real geometry

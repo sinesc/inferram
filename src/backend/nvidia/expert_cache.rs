@@ -139,17 +139,33 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
     /// The decode thread uses this to pick a victim that the token in flight did
     /// not select (those ids may be the ones a waiting kernel is about to read).
     pub fn coldest_except(&self, excluded: &[K]) -> Option<u64> {
+        self.coldest_except_extra(excluded, &[])
+    }
+
+    /// Like `coldest_except`, also excluding `extra` (the prefill wave's experts,
+    /// which must stay resident until that wave's kernels have run).
+    pub fn coldest_except_extra(&self, excluded: &[K], extra: &[K]) -> Option<u64> {
         self.order
             .iter()
-            .find(|(_, _, k)| !excluded.contains(k))
+            .find(|(_, _, k)| !excluded.contains(k) && !extra.contains(k))
             .map(|(p, _, _)| *p)
     }
 
     /// Evict up to `n` coldest entries whose key is not in `excluded`.
     pub fn evict_coldest_except(&mut self, n: usize, excluded: &[K]) -> Vec<(K, V)> {
+        self.evict_coldest_except_extra(n, excluded, &[])
+    }
+
+    /// Like `evict_coldest_except`, also excluding `extra`.
+    pub fn evict_coldest_except_extra(
+        &mut self,
+        n: usize,
+        excluded: &[K],
+        extra: &[K],
+    ) -> Vec<(K, V)> {
         let mut out = Vec::with_capacity(n.min(self.entries.len()));
         while out.len() < n {
-            match self.evict_first(|k| !excluded.contains(k)) {
+            match self.evict_first(|k| !excluded.contains(k) && !extra.contains(k)) {
                 Some(kv) => out.push(kv),
                 None => break,
             }

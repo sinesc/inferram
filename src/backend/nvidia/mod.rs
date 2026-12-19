@@ -44,11 +44,12 @@ pub mod uploader;
 #[cfg(feature = "nvidia")]
 pub mod weights;
 
-/// Default prefill chunk size (tokens per batched forward chunk). Measured on
-/// the 601-token probe prompt: ~49 distinct experts per layer at B=16 (slab
-/// holds ~142-149), upload traffic ~15 MB/token from B=8 up; larger values
-/// stay available with `--prefill-batch`.
-pub const DEFAULT_PREFILL_BATCH: usize = 16;
+/// Default prefill chunk size (tokens per batched forward chunk). With the
+/// 4-token tiled MoE prefill kernels the 601-token probe is fastest at the
+/// 256 cap on both GPUs (GPU0 322 -> 490 tok/s, GPU1 104 -> 123 tok/s vs B=16;
+/// B=128 is within 1-3%). Per-layer unique experts stay ~98 at B=256 (slab
+/// holds ~142-149), so upload traffic/token rises only ~15 -> ~17.5 MB.
+pub const DEFAULT_PREFILL_BATCH: usize = 256;
 /// Sanity cap for `--prefill-batch` (bounds the per-session prefill scratch,
 /// ~401 KiB/token).
 pub const MAX_PREFILL_BATCH: usize = 256;

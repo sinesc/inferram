@@ -3634,7 +3634,7 @@ impl NvKernels {
         self.launch(gpu, &self.q8_gemm, blocks, &mut params)
     }
 
-    /// Batched prefill launcher (`moe_gateup_silu_q4k_batch`).
+    /// Batched prefill launcher (`moe_gateup_silu_q4k_batch`), 4-token tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_gateup_silu_q4k_batch(
         &self,
@@ -3645,22 +3645,22 @@ impl NvKernels {
         n_expert: u32,
         x: &DeviceBuffer<f32>,
         act: &mut DeviceBuffer<f32>,
-        entries: &DeviceBuffer<u32>,
-        n_entries: u32,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
         bt: u32,
     ) -> R<()> {
-        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+        if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_gateup_silu_q4k_batch: bad shape".into()));
         }
         if x.len() < bt as usize * 2048
             || act.len() < bt as usize * 8 * 512
             || sel.len() < bt as usize * 8
-            || entries.len() < n_entries as usize
+            || tiles.len() < n_tiles as usize * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q4k_batch: bad shapes".into()));
         }
-        let blocks = n_entries * 64;
+        let blocks = n_tiles * 64;
         let mut p_table = table.cu_deviceptr();
         let mut p_table_l = table.len();
         let mut p_sel = sel.cu_deviceptr();
@@ -3671,9 +3671,10 @@ impl NvKernels {
         let mut p_x_l = x.len();
         let mut p_act = act.cu_deviceptr();
         let mut p_act_l = act.len();
-        let mut p_entries = entries.cu_deviceptr();
-        let mut p_entries_l = entries.len();
-        let mut params: [*mut c_void; 12] = [
+        let mut p_tiles = tiles.cu_deviceptr();
+        let mut p_tiles_l = tiles.len();
+        let mut p_n_tiles = n_tiles;
+        let mut params: [*mut c_void; 13] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3684,13 +3685,14 @@ impl NvKernels {
             (&mut p_x_l as *mut usize).cast(),
             (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_act_l as *mut usize).cast(),
-            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
-            (&mut p_entries_l as *mut usize).cast(),
+            (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tiles_l as *mut usize).cast(),
+            (&mut p_n_tiles as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_gateup_silu_q4k_batch, blocks, &mut params)
     }
 
-    /// Batched prefill launcher (`moe_gateup_silu_iq4xs_batch`).
+    /// Batched prefill launcher (`moe_gateup_silu_iq4xs_batch`), 4-token tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_gateup_silu_iq4xs_batch(
         &self,
@@ -3701,22 +3703,22 @@ impl NvKernels {
         n_expert: u32,
         x: &DeviceBuffer<f32>,
         act: &mut DeviceBuffer<f32>,
-        entries: &DeviceBuffer<u32>,
-        n_entries: u32,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
         bt: u32,
     ) -> R<()> {
-        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+        if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_gateup_silu_iq4xs_batch: bad shape".into()));
         }
         if x.len() < bt as usize * 2048
             || act.len() < bt as usize * 8 * 512
             || sel.len() < bt as usize * 8
-            || entries.len() < n_entries as usize
+            || tiles.len() < n_tiles as usize * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_iq4xs_batch: bad shapes".into()));
         }
-        let blocks = n_entries * 64;
+        let blocks = n_tiles * 64;
         let mut p_table = table.cu_deviceptr();
         let mut p_table_l = table.len();
         let mut p_sel = sel.cu_deviceptr();
@@ -3727,9 +3729,10 @@ impl NvKernels {
         let mut p_x_l = x.len();
         let mut p_act = act.cu_deviceptr();
         let mut p_act_l = act.len();
-        let mut p_entries = entries.cu_deviceptr();
-        let mut p_entries_l = entries.len();
-        let mut params: [*mut c_void; 12] = [
+        let mut p_tiles = tiles.cu_deviceptr();
+        let mut p_tiles_l = tiles.len();
+        let mut p_n_tiles = n_tiles;
+        let mut params: [*mut c_void; 13] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3740,13 +3743,14 @@ impl NvKernels {
             (&mut p_x_l as *mut usize).cast(),
             (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_act_l as *mut usize).cast(),
-            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
-            (&mut p_entries_l as *mut usize).cast(),
+            (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tiles_l as *mut usize).cast(),
+            (&mut p_n_tiles as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_gateup_silu_iq4xs_batch, blocks, &mut params)
     }
 
-    /// Batched prefill launcher (`moe_gateup_silu_q5k_batch`).
+    /// Batched prefill launcher (`moe_gateup_silu_q5k_batch`), 4-token tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_gateup_silu_q5k_batch(
         &self,
@@ -3757,22 +3761,22 @@ impl NvKernels {
         n_expert: u32,
         x: &DeviceBuffer<f32>,
         act: &mut DeviceBuffer<f32>,
-        entries: &DeviceBuffer<u32>,
-        n_entries: u32,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
         bt: u32,
     ) -> R<()> {
-        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+        if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_gateup_silu_q5k_batch: bad shape".into()));
         }
         if x.len() < bt as usize * 2048
             || act.len() < bt as usize * 8 * 512
             || sel.len() < bt as usize * 8
-            || entries.len() < n_entries as usize
+            || tiles.len() < n_tiles as usize * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_gateup_silu_q5k_batch: bad shapes".into()));
         }
-        let blocks = n_entries * 64;
+        let blocks = n_tiles * 64;
         let mut p_table = table.cu_deviceptr();
         let mut p_table_l = table.len();
         let mut p_sel = sel.cu_deviceptr();
@@ -3783,9 +3787,10 @@ impl NvKernels {
         let mut p_x_l = x.len();
         let mut p_act = act.cu_deviceptr();
         let mut p_act_l = act.len();
-        let mut p_entries = entries.cu_deviceptr();
-        let mut p_entries_l = entries.len();
-        let mut params: [*mut c_void; 12] = [
+        let mut p_tiles = tiles.cu_deviceptr();
+        let mut p_tiles_l = tiles.len();
+        let mut p_n_tiles = n_tiles;
+        let mut params: [*mut c_void; 13] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3796,13 +3801,14 @@ impl NvKernels {
             (&mut p_x_l as *mut usize).cast(),
             (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_act_l as *mut usize).cast(),
-            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
-            (&mut p_entries_l as *mut usize).cast(),
+            (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tiles_l as *mut usize).cast(),
+            (&mut p_n_tiles as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_gateup_silu_q5k_batch, blocks, &mut params)
     }
 
-    /// Batched prefill launcher (`moe_down_q5k_batch`).
+    /// Batched prefill launcher (`moe_down_q5k_batch`), 4-token tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_down_q5k_batch(
         &self,
@@ -3813,22 +3819,22 @@ impl NvKernels {
         n_expert: u32,
         act: &DeviceBuffer<f32>,
         contribs: &mut DeviceBuffer<f32>,
-        entries: &DeviceBuffer<u32>,
-        n_entries: u32,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
         bt: u32,
     ) -> R<()> {
-        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+        if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_down_q5k_batch: bad shape".into()));
         }
         if act.len() < bt as usize * 8 * 512
             || contribs.len() < bt as usize * 8 * 2048
             || sel.len() < bt as usize * 8
-            || entries.len() < n_entries as usize
+            || tiles.len() < n_tiles as usize * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q5k_batch: bad shapes".into()));
         }
-        let blocks = n_entries * 256;
+        let blocks = n_tiles * 256;
         let mut p_table = table.cu_deviceptr();
         let mut p_table_l = table.len();
         let mut p_sel = sel.cu_deviceptr();
@@ -3839,9 +3845,10 @@ impl NvKernels {
         let mut p_act_l = act.len();
         let mut p_contribs = contribs.cu_deviceptr();
         let mut p_contribs_l = contribs.len();
-        let mut p_entries = entries.cu_deviceptr();
-        let mut p_entries_l = entries.len();
-        let mut params: [*mut c_void; 12] = [
+        let mut p_tiles = tiles.cu_deviceptr();
+        let mut p_tiles_l = tiles.len();
+        let mut p_n_tiles = n_tiles;
+        let mut params: [*mut c_void; 13] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3852,13 +3859,14 @@ impl NvKernels {
             (&mut p_act_l as *mut usize).cast(),
             (&mut p_contribs as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_contribs_l as *mut usize).cast(),
-            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
-            (&mut p_entries_l as *mut usize).cast(),
+            (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tiles_l as *mut usize).cast(),
+            (&mut p_n_tiles as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_down_q5k_batch, blocks, &mut params)
     }
 
-    /// Batched prefill launcher (`moe_down_q6k_batch`).
+    /// Batched prefill launcher (`moe_down_q6k_batch`), 4-token tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_down_q6k_batch(
         &self,
@@ -3869,22 +3877,22 @@ impl NvKernels {
         n_expert: u32,
         act: &DeviceBuffer<f32>,
         contribs: &mut DeviceBuffer<f32>,
-        entries: &DeviceBuffer<u32>,
-        n_entries: u32,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
         bt: u32,
     ) -> R<()> {
-        if bt == 0 || n_expert == 0 || n_entries == 0 || n_entries > bt * 8 {
+        if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
             return Err(ModelError("moe_down_q6k_batch: bad shape".into()));
         }
         if act.len() < bt as usize * 8 * 512
             || contribs.len() < bt as usize * 8 * 2048
             || sel.len() < bt as usize * 8
-            || entries.len() < n_entries as usize
+            || tiles.len() < n_tiles as usize * 4
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
             return Err(ModelError("moe_down_q6k_batch: bad shapes".into()));
         }
-        let blocks = n_entries * 256;
+        let blocks = n_tiles * 256;
         let mut p_table = table.cu_deviceptr();
         let mut p_table_l = table.len();
         let mut p_sel = sel.cu_deviceptr();
@@ -3895,9 +3903,10 @@ impl NvKernels {
         let mut p_act_l = act.len();
         let mut p_contribs = contribs.cu_deviceptr();
         let mut p_contribs_l = contribs.len();
-        let mut p_entries = entries.cu_deviceptr();
-        let mut p_entries_l = entries.len();
-        let mut params: [*mut c_void; 12] = [
+        let mut p_tiles = tiles.cu_deviceptr();
+        let mut p_tiles_l = tiles.len();
+        let mut p_n_tiles = n_tiles;
+        let mut params: [*mut c_void; 13] = [
             (&mut p_table as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_table_l as *mut usize).cast(),
             (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3908,8 +3917,9 @@ impl NvKernels {
             (&mut p_act_l as *mut usize).cast(),
             (&mut p_contribs as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_contribs_l as *mut usize).cast(),
-            (&mut p_entries as *mut cuda_core::sys::CUdeviceptr).cast(),
-            (&mut p_entries_l as *mut usize).cast(),
+            (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tiles_l as *mut usize).cast(),
+            (&mut p_n_tiles as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_down_q6k_batch, blocks, &mut params)
     }

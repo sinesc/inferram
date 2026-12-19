@@ -157,6 +157,10 @@ struct PinState {
     n_used: usize,
     sel: Vec<[u32; MAX_USED]>,
     missed: Vec<u32>,
+    /// Prefill wave currently being made resident for this layer: its experts
+    /// must not be evicted by another post in the same wave.
+    wave_layer: Option<u32>,
+    wave_ids: Vec<u32>,
 }
 
 impl PinState {
@@ -167,6 +171,8 @@ impl PinState {
             n_used,
             sel: vec![[0; MAX_USED]; n_layer],
             missed: vec![0; n_layer],
+            wave_layer: None,
+            wave_ids: Vec::new(),
         }
     }
 
@@ -189,6 +195,14 @@ impl PinState {
                 ids: [0; MAX_USED],
                 n: 0,
             }
+        }
+    }
+
+    fn wave_for(&self, layer: usize) -> &[u32] {
+        if self.wave_layer == Some(layer as u32) {
+            &self.wave_ids
+        } else {
+            &[]
         }
     }
 }
@@ -737,7 +751,10 @@ impl NvWeights {
             parts[i] = (geom.off[i] + expert as u64 * per[i] as u64, per[i]);
         }
         let prio = self.profile_prio(li, expert as usize);
-        let pins = self.pins.lock().unwrap().pins_for(li);
+        let (pins, wave) = {
+            let p = self.pins.lock().unwrap();
+            (p.pins_for(li), p.wave_for(li).to_vec())
+        };
         let n_used = self.arch.n_expert_used;
 
         let mut st = self.cache.lock().unwrap();
@@ -768,7 +785,7 @@ impl NvWeights {
             if !pins.may_evict {
                 return Ok(Post::PinBlocked);
             }
-            match l.lru.coldest_except(&pins.ids[..pins.n]) {
+            match l.lru.coldest_except_extra(&pins.ids[..pins.n], &wave) {
                 Some(cold) if prio > cold => true,
                 _ => return Ok(Post::NotAdmitted),
             }
@@ -779,7 +796,9 @@ impl NvWeights {
             if !pins.may_evict {
                 return Ok(Post::PinBlocked);
             }
-            let evicted = l.lru.evict_coldest_except(1, &pins.ids[..pins.n]);
+            let evicted = l
+                .lru
+                .evict_coldest_except_extra(1, &pins.ids[..pins.n], &wave);
             match evicted.into_iter().next() {
                 Some((old_expert, old_slot)) => {
                     self.invalidate(layer, old_expert)?;
@@ -816,7 +835,13 @@ impl NvWeights {
 
     /// Move a finished upload from `inflight` into the resident set.
     fn publish(&self, layer: u32, expert: u32, prio: u64) -> R<()> {
-        let pins = self.pins.lock().unwrap().pins_for(layer as usize);
+        let (pins, wave) = {
+            let p = self.pins.lock().unwrap();
+            (
+                p.pins_for(layer as usize),
+                p.wave_for(layer as usize).to_vec(),
+            )
+        };
         let mut st = self.cache.lock().unwrap();
         let Some(l) = st.layers.get_mut(layer as usize).and_then(|l| l.as_mut()) else {
             return Ok(());
@@ -828,9 +853,9 @@ impl NvWeights {
         // does not evict - unless the capacity shrank while the upload was running
         let evicted = l.lru.insert(expert, slot, prio);
         for (old_expert, old_slot) in evicted {
-            if pins.may_evict && pins.ids[..pins.n].contains(&old_expert) {
-                // unreachable by construction: the token in flight still needs this
-                // expert, and its slot has already been handed to someone else
+            if pins.ids[..pins.n].contains(&old_expert) || wave.contains(&old_expert) {
+                // unreachable by construction: the token or prefill wave still
+                // needs this expert, and its slot has been handed to someone else
                 return Err(ModelError(format!(
                     "layer {layer}: publish evicted pinned expert {old_expert}"
                 )));
@@ -884,13 +909,29 @@ impl NvWeights {
     /// The decode path never calls this - it posts misses asynchronously and lets
     /// `moe_wait` spin on the doorbell.
     pub fn expert_resident(&self, layer: u32, experts: &[u32]) -> R<()> {
-        for &e in experts {
-            self.post_expert(layer, e, true)?;
+        {
+            let mut p = self.pins.lock().unwrap();
+            p.wave_layer = Some(layer);
+            p.wave_ids.clear();
+            p.wave_ids.extend_from_slice(experts);
         }
-        for &e in experts {
-            self.wait_expert(layer, e)?;
+        let res = (|| -> R<()> {
+            for &e in experts {
+                self.post_expert(layer, e, true)?;
+            }
+            for &e in experts {
+                self.wait_expert(layer, e)?;
+            }
+            Ok(())
+        })();
+        {
+            let mut p = self.pins.lock().unwrap();
+            if p.wave_layer == Some(layer) {
+                p.wave_layer = None;
+                p.wave_ids.clear();
+            }
         }
-        Ok(())
+        res
     }
 
     /// How many distinct experts a prefill wave can make resident in this

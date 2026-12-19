@@ -2632,6 +2632,17 @@ mod batched_prefill {
         );
     }
 
+    fn b_exact(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{what}[{i}]: {g} vs {w} not bit-equal"
+            );
+        }
+    }
+
     fn h2d(gpu: &Gpu, v: &[f32]) -> DeviceBuffer<f32> {
         DeviceBuffer::from_host(&gpu.stream, v).expect("h2d f32")
     }
@@ -2789,6 +2800,36 @@ mod batched_prefill {
         v
     }
 
+    fn b_tiles(sel: &[u32], reverse_chunks: bool) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..sel.len() as u32).collect();
+        order.sort_by_key(|&e| sel[e as usize]);
+        let mut tiles: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while i < order.len() {
+            let eid = sel[order[i] as usize];
+            let start = i;
+            while i < order.len() && sel[order[i] as usize] == eid {
+                i += 1;
+            }
+            let mut j = start;
+            while j < i {
+                let take = (i - j).min(4);
+                for k in 0..4 {
+                    tiles.push(if k < take { order[j + k] } else { u32::MAX });
+                }
+                j += take;
+            }
+        }
+        if reverse_chunks {
+            let mut rev = Vec::with_capacity(tiles.len());
+            for chunk in tiles.as_chunks::<4>().0.iter().rev() {
+                rev.extend_from_slice(chunk);
+            }
+            tiles = rev;
+        }
+        tiles
+    }
+
     #[test]
     fn batched_moe_kernels_match_single_token() {
         if skip_msg() {
@@ -2814,10 +2855,19 @@ mod batched_prefill {
             ("q5k", "q6k", 176, 512 * 8 * 176, 210, 2048 * 2 * 210, 208),
         ];
         for (gk, dk, gsb, gbytes, dsb, dbytes, doff) in combos {
-            let (bt, seed) = (4usize, 11u32);
-            let sel: Vec<u32> = (0..bt * K)
-                .map(|i| ((i * 37 + seed as usize * 11) % NEXP) as u32)
-                .collect();
+            let (bt, seed) = (8usize, 11u32);
+            // Group sizes 1, 2, 3, 4, 5, 8 and 9, each twice (total bt*K = 64),
+            // scrambled across entry positions so sorting is non-trivial.
+            let counts = [1usize, 2, 3, 4, 5, 8, 9, 1, 2, 3, 4, 5, 8, 9];
+            let mut sel = vec![0u32; bt * K];
+            let mut pos = 0usize;
+            for (eid, &c) in counts.iter().enumerate() {
+                for _ in 0..c {
+                    sel[(pos * 37) % (bt * K)] = eid as u32;
+                    pos += 1;
+                }
+            }
+            assert_eq!(pos, bt * K);
             let mut uniq: Vec<u32> = sel.clone();
             uniq.sort();
             uniq.dedup();
@@ -2860,13 +2910,10 @@ mod batched_prefill {
             let x = b_rand(bt * 2048, seed + 7);
             let x_dev = h2d(&gpu, &x);
             let sel_dev = DeviceBuffer::from_host(&gpu.stream, &sel).expect("sel");
-            let mut sorted: Vec<u32> = (0..(bt * K) as u32).collect();
-            sorted.sort_by_key(|&e| sel[e as usize]);
-            let mut shuffled = sorted.clone();
-            shuffled.reverse();
-
-            for (label, entries) in [("sorted", &sorted), ("shuffled", &shuffled)] {
-                let entries_dev = DeviceBuffer::from_host(&gpu.stream, entries).expect("entries");
+            for (label, reverse_chunks) in [("sorted", false), ("reversed_tiles", true)] {
+                let tiles = b_tiles(&sel, reverse_chunks);
+                let n_tiles = (tiles.len() / 4) as u32;
+                let tiles_dev = DeviceBuffer::from_host(&gpu.stream, &tiles).expect("tiles");
                 let mut act_d = zeros(&gpu, bt * K * 512);
                 match gk {
                     "iq4xs" => kernels
@@ -2878,8 +2925,8 @@ mod batched_prefill {
                             NEXP as u32,
                             &x_dev,
                             &mut act_d,
-                            &entries_dev,
-                            (bt * K) as u32,
+                            &tiles_dev,
+                            n_tiles,
                             bt as u32,
                         )
                         .unwrap(),
@@ -2892,8 +2939,8 @@ mod batched_prefill {
                             NEXP as u32,
                             &x_dev,
                             &mut act_d,
-                            &entries_dev,
-                            (bt * K) as u32,
+                            &tiles_dev,
+                            n_tiles,
                             bt as u32,
                         )
                         .unwrap(),
@@ -2906,8 +2953,8 @@ mod batched_prefill {
                             NEXP as u32,
                             &x_dev,
                             &mut act_d,
-                            &entries_dev,
-                            (bt * K) as u32,
+                            &tiles_dev,
+                            n_tiles,
                             bt as u32,
                         )
                         .unwrap(),
@@ -2924,8 +2971,8 @@ mod batched_prefill {
                             NEXP as u32,
                             &act_d,
                             &mut contribs_d,
-                            &entries_dev,
-                            (bt * K) as u32,
+                            &tiles_dev,
+                            n_tiles,
                             bt as u32,
                         )
                         .unwrap(),
@@ -2938,8 +2985,8 @@ mod batched_prefill {
                             NEXP as u32,
                             &act_d,
                             &mut contribs_d,
-                            &entries_dev,
-                            (bt * K) as u32,
+                            &tiles_dev,
+                            n_tiles,
                             bt as u32,
                         )
                         .unwrap(),
@@ -2988,7 +3035,7 @@ mod batched_prefill {
                     let act_t_host = act_t.to_host_vec(&gpu.stream).unwrap();
                     for slot in 0..K {
                         let entry = t * K + slot;
-                        b_close(
+                        b_exact(
                             &act[entry * 512..(entry + 1) * 512],
                             &act_t_host[slot * 512..(slot + 1) * 512],
                             &format!("gateup {gk} {label} t={t} slot={slot}"),
@@ -3022,7 +3069,7 @@ mod batched_prefill {
                     let contribs_t_host = contribs_t.to_host_vec(&gpu.stream).unwrap();
                     for slot in 0..K {
                         let entry = t * K + slot;
-                        b_close(
+                        b_exact(
                             &contribs[entry * 2048..(entry + 1) * 2048],
                             &contribs_t_host[slot * 2048..(slot + 1) * 2048],
                             &format!("down {dk} {label} t={t} slot={slot}"),

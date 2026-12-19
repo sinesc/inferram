@@ -1802,6 +1802,317 @@ fn iq4xs_row_dot(w: &[u8], off: usize, x: &[f32], p: usize, nsb: usize) -> f32 {
     acc
 }
 
+/// Q4_K row dot against four token activations at once. Same super-block
+/// loop and per-token term order as `q4k_row_dot`; the weight decode is shared
+/// across the four tokens.
+#[device]
+fn q4k_row_dot_t4(
+    w: &[u8],
+    off: usize,
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    p: usize,
+    nsb: usize,
+) -> (f32, f32, f32, f32) {
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 144;
+        let d = f16_bits_to_f32(load_u16(w, o));
+        let dmin = f16_bits_to_f32(load_u16(w, o + 2));
+        let sw0 = load_u32(w, o + 4);
+        let sw1 = load_u32(w, o + 8);
+        let sw2 = load_u32(w, o + 12);
+        let q0 = sw0 as u8;
+        let q1 = (sw0 >> 8) as u8;
+        let q2 = (sw0 >> 16) as u8;
+        let q3 = (sw0 >> 24) as u8;
+        let q4 = sw1 as u8;
+        let q5 = (sw1 >> 8) as u8;
+        let q6 = (sw1 >> 16) as u8;
+        let q7 = (sw1 >> 24) as u8;
+        let q8 = sw2 as u8;
+        let q9 = (sw2 >> 8) as u8;
+        let q10 = (sw2 >> 16) as u8;
+        let q11 = (sw2 >> 24) as u8;
+        let ds0 = d * (q0 & 63) as f32;
+        let dm0 = dmin * (q4 & 63) as f32;
+        let ds1 = d * (q1 & 63) as f32;
+        let dm1 = dmin * (q5 & 63) as f32;
+        let ds2 = d * (q2 & 63) as f32;
+        let dm2 = dmin * (q6 & 63) as f32;
+        let ds3 = d * (q3 & 63) as f32;
+        let dm3 = dmin * (q7 & 63) as f32;
+        let ds4 = d * ((q8 & 15) | ((q0 >> 6) << 4)) as f32;
+        let dm4 = dmin * ((q8 >> 4) | ((q4 >> 6) << 4)) as f32;
+        let ds5 = d * ((q9 & 15) | ((q1 >> 6) << 4)) as f32;
+        let dm5 = dmin * ((q9 >> 4) | ((q5 >> 6) << 4)) as f32;
+        let ds6 = d * ((q10 & 15) | ((q2 >> 6) << 4)) as f32;
+        let dm6 = dmin * ((q10 >> 4) | ((q6 >> 6) << 4)) as f32;
+        let ds7 = d * ((q11 & 15) | ((q3 >> 6) << 4)) as f32;
+        let dm7 = dmin * ((q11 >> 4) | ((q7 >> 6) << 4)) as f32;
+        let xb = sb * 256 + p;
+        let b0 = w[o + 16 + p];
+        let v0 = ds0 * (b0 & 15) as f32 - dm0;
+        a0 += v0 * x0[xb];
+        a1 += v0 * x1[xb];
+        a2 += v0 * x2[xb];
+        a3 += v0 * x3[xb];
+        let v1 = ds1 * (b0 >> 4) as f32 - dm1;
+        a0 += v1 * x0[xb + 32];
+        a1 += v1 * x1[xb + 32];
+        a2 += v1 * x2[xb + 32];
+        a3 += v1 * x3[xb + 32];
+        let b1 = w[o + 48 + p];
+        let v2 = ds2 * (b1 & 15) as f32 - dm2;
+        a0 += v2 * x0[xb + 64];
+        a1 += v2 * x1[xb + 64];
+        a2 += v2 * x2[xb + 64];
+        a3 += v2 * x3[xb + 64];
+        let v3 = ds3 * (b1 >> 4) as f32 - dm3;
+        a0 += v3 * x0[xb + 96];
+        a1 += v3 * x1[xb + 96];
+        a2 += v3 * x2[xb + 96];
+        a3 += v3 * x3[xb + 96];
+        let b2 = w[o + 80 + p];
+        let v4 = ds4 * (b2 & 15) as f32 - dm4;
+        a0 += v4 * x0[xb + 128];
+        a1 += v4 * x1[xb + 128];
+        a2 += v4 * x2[xb + 128];
+        a3 += v4 * x3[xb + 128];
+        let v5 = ds5 * (b2 >> 4) as f32 - dm5;
+        a0 += v5 * x0[xb + 160];
+        a1 += v5 * x1[xb + 160];
+        a2 += v5 * x2[xb + 160];
+        a3 += v5 * x3[xb + 160];
+        let b3 = w[o + 112 + p];
+        let v6 = ds6 * (b3 & 15) as f32 - dm6;
+        a0 += v6 * x0[xb + 192];
+        a1 += v6 * x1[xb + 192];
+        a2 += v6 * x2[xb + 192];
+        a3 += v6 * x3[xb + 192];
+        let v7 = ds7 * (b3 >> 4) as f32 - dm7;
+        a0 += v7 * x0[xb + 224];
+        a1 += v7 * x1[xb + 224];
+        a2 += v7 * x2[xb + 224];
+        a3 += v7 * x3[xb + 224];
+        sb += 1;
+    }
+    (a0, a1, a2, a3)
+}
+
+/// Q5_K row dot against four token activations at once.
+#[device]
+fn q5k_row_dot_t4(
+    w: &[u8],
+    off: usize,
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    p: usize,
+    nsb: usize,
+) -> (f32, f32, f32, f32) {
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 176;
+        let d = f16_bits_to_f32(load_u16(w, o));
+        let dmin = f16_bits_to_f32(load_u16(w, o + 2));
+        let qh = w[o + 16 + p];
+        let sw0 = load_u32(w, o + 4);
+        let sw1 = load_u32(w, o + 8);
+        let sw2 = load_u32(w, o + 12);
+        let q0 = sw0 as u8;
+        let q1 = (sw0 >> 8) as u8;
+        let q2 = (sw0 >> 16) as u8;
+        let q3 = (sw0 >> 24) as u8;
+        let q4 = sw1 as u8;
+        let q5 = (sw1 >> 8) as u8;
+        let q6 = (sw1 >> 16) as u8;
+        let q7 = (sw1 >> 24) as u8;
+        let q8 = sw2 as u8;
+        let q9 = (sw2 >> 8) as u8;
+        let q10 = (sw2 >> 16) as u8;
+        let q11 = (sw2 >> 24) as u8;
+        let ds0 = d * (q0 & 63) as f32;
+        let dm0 = dmin * (q4 & 63) as f32;
+        let ds1 = d * (q1 & 63) as f32;
+        let dm1 = dmin * (q5 & 63) as f32;
+        let ds2 = d * (q2 & 63) as f32;
+        let dm2 = dmin * (q6 & 63) as f32;
+        let ds3 = d * (q3 & 63) as f32;
+        let dm3 = dmin * (q7 & 63) as f32;
+        let ds4 = d * ((q8 & 15) | ((q0 >> 6) << 4)) as f32;
+        let dm4 = dmin * ((q8 >> 4) | ((q4 >> 6) << 4)) as f32;
+        let ds5 = d * ((q9 & 15) | ((q1 >> 6) << 4)) as f32;
+        let dm5 = dmin * ((q9 >> 4) | ((q5 >> 6) << 4)) as f32;
+        let ds6 = d * ((q10 & 15) | ((q2 >> 6) << 4)) as f32;
+        let dm6 = dmin * ((q10 >> 4) | ((q6 >> 6) << 4)) as f32;
+        let ds7 = d * ((q11 & 15) | ((q3 >> 6) << 4)) as f32;
+        let dm7 = dmin * ((q11 >> 4) | ((q7 >> 6) << 4)) as f32;
+        let xb = sb * 256 + p;
+        let b0 = w[o + 48 + p];
+        let h0 = ((qh & 1) << 4) as u8;
+        let h1 = (((qh >> 1) & 1) << 4) as u8;
+        let v0 = ds0 * ((b0 & 15) | h0) as f32 - dm0;
+        a0 += v0 * x0[xb];
+        a1 += v0 * x1[xb];
+        a2 += v0 * x2[xb];
+        a3 += v0 * x3[xb];
+        let v1 = ds1 * ((b0 >> 4) | h1) as f32 - dm1;
+        a0 += v1 * x0[xb + 32];
+        a1 += v1 * x1[xb + 32];
+        a2 += v1 * x2[xb + 32];
+        a3 += v1 * x3[xb + 32];
+        let b1 = w[o + 80 + p];
+        let h2 = (((qh >> 2) & 1) << 4) as u8;
+        let h3 = (((qh >> 3) & 1) << 4) as u8;
+        let v2 = ds2 * ((b1 & 15) | h2) as f32 - dm2;
+        a0 += v2 * x0[xb + 64];
+        a1 += v2 * x1[xb + 64];
+        a2 += v2 * x2[xb + 64];
+        a3 += v2 * x3[xb + 64];
+        let v3 = ds3 * ((b1 >> 4) | h3) as f32 - dm3;
+        a0 += v3 * x0[xb + 96];
+        a1 += v3 * x1[xb + 96];
+        a2 += v3 * x2[xb + 96];
+        a3 += v3 * x3[xb + 96];
+        let b2 = w[o + 112 + p];
+        let h4 = (((qh >> 4) & 1) << 4) as u8;
+        let h5 = (((qh >> 5) & 1) << 4) as u8;
+        let v4 = ds4 * ((b2 & 15) | h4) as f32 - dm4;
+        a0 += v4 * x0[xb + 128];
+        a1 += v4 * x1[xb + 128];
+        a2 += v4 * x2[xb + 128];
+        a3 += v4 * x3[xb + 128];
+        let v5 = ds5 * ((b2 >> 4) | h5) as f32 - dm5;
+        a0 += v5 * x0[xb + 160];
+        a1 += v5 * x1[xb + 160];
+        a2 += v5 * x2[xb + 160];
+        a3 += v5 * x3[xb + 160];
+        let b3 = w[o + 144 + p];
+        let h6 = (((qh >> 6) & 1) << 4) as u8;
+        let h7 = (((qh >> 7) & 1) << 4) as u8;
+        let v6 = ds6 * ((b3 & 15) | h6) as f32 - dm6;
+        a0 += v6 * x0[xb + 192];
+        a1 += v6 * x1[xb + 192];
+        a2 += v6 * x2[xb + 192];
+        a3 += v6 * x3[xb + 192];
+        let v7 = ds7 * ((b3 >> 4) | h7) as f32 - dm7;
+        a0 += v7 * x0[xb + 224];
+        a1 += v7 * x1[xb + 224];
+        a2 += v7 * x2[xb + 224];
+        a3 += v7 * x3[xb + 224];
+        sb += 1;
+    }
+    (a0, a1, a2, a3)
+}
+
+/// Q6_K row dot against four token activations at once.
+#[device]
+fn q6k_row_dot_t4(
+    w: &[u8],
+    off: usize,
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    p: usize,
+    nsb: usize,
+) -> (f32, f32, f32, f32) {
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 210;
+        let d = f16_bits_to_f32(read_u16_le(w, o + 208));
+        let mut t = 0;
+        while t < 8 {
+            let n = t / 4;
+            let m = t % 4;
+            let a = w[o + 64 * n + p];
+            let c = w[o + 64 * n + 32 + p];
+            let h = w[o + 128 + 32 * n + p];
+            let raw = if m == 0 {
+                (a & 15) | ((h & 3) << 4)
+            } else if m == 1 {
+                (c & 15) | (((h >> 2) & 3) << 4)
+            } else if m == 2 {
+                (a >> 4) | (((h >> 4) & 3) << 4)
+            } else {
+                (c >> 4) | (((h >> 6) & 3) << 4)
+            };
+            let q = (raw as i32) - 32;
+            let s = 8 * n + (p >> 4) + 2 * m;
+            let v = (d * w[o + 192 + s] as i8 as f32) * q as f32;
+            let xb = sb * 256 + t * 32 + p;
+            a0 += v * x0[xb];
+            a1 += v * x1[xb];
+            a2 += v * x2[xb];
+            a3 += v * x3[xb];
+            t += 1;
+        }
+        sb += 1;
+    }
+    (a0, a1, a2, a3)
+}
+
+/// IQ4_XS row dot against four token activations at once.
+#[device]
+fn iq4xs_row_dot_t4(
+    w: &[u8],
+    off: usize,
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    p: usize,
+    nsb: usize,
+) -> (f32, f32, f32, f32) {
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut sb = 0;
+    while sb < nsb {
+        let o = off + sb * 136;
+        let d = f16_bits_to_f32(read_u16_le(w, o));
+        let sh = read_u16_le(w, o + 2);
+        let mut ib = 0;
+        while ib < 8 {
+            let ls = (((w[o + 4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) as i32)
+                | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+            let dl = d * ((ls - 32) as f32);
+            let q = w[o + 8 + 16 * ib + (p & 15)];
+            let n = if p < 16 {
+                (q & 15) as usize
+            } else {
+                (q >> 4) as usize
+            };
+            let v = dl * KVALUES_IQ4NL[n] as f32;
+            let xb = sb * 256 + 32 * ib + p;
+            a0 += v * x0[xb];
+            a1 += v * x1[xb];
+            a2 += v * x2[xb];
+            a3 += v * x3[xb];
+            ib += 1;
+        }
+        sb += 1;
+    }
+    (a0, a1, a2, a3)
+}
+
 /// Fused gate+up+silu for all experts of one MoE layer (Q4_K variant).
 /// qwen4exp geometry: n_embd = 2048 (8 super-blocks per row), n_ff_exp = 512
 /// output rows per expert, n_expert_used = 8.
@@ -4549,8 +4860,9 @@ pub fn moe_router_topk_batch(
     }
 }
 
-/// Batched fused gate+up+silu (Q4_K): `entries[e] = tok * 8 + slot` (sorted by
-/// expert for locality). Same body as `moe_gateup_silu_q4k`; output
+/// Batched fused gate+up+silu (Q4_K): `tiles` holds 4-entry tiles (token*8+slot,
+/// all valid entries of one tile share an expert), unused slots `u32::MAX`.
+/// Same per-token arithmetic as `moe_gateup_silu_q4k`; output
 /// `act[entry * 512 + row]`.
 #[kernel]
 pub fn moe_gateup_silu_q4k_batch(
@@ -4560,8 +4872,10 @@ pub fn moe_gateup_silu_q4k_batch(
     n_expert: u32,
     x: &[f32],
     act: &mut [f32],
-    entries: &[u32],
+    tiles: &[u32],
+    n_tiles: u32,
 ) {
+    const TT: usize = 4;
     const SB: usize = 8;
     const ROWS: usize = 512;
     const RPB: usize = 8;
@@ -4573,26 +4887,62 @@ pub fn moe_gateup_silu_q4k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let ei = blk / BPE;
-    if ei >= entries.len() {
+    let tile = blk / BPE;
+    if tile >= n_tiles as usize {
         return;
     }
     let row = (blk % BPE) * RPB + tid / 32;
-    let entry = entries[ei] as usize;
-    let eid = unsafe { sel[entry] } as usize;
-    let tok = entry / NEXP;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let t1 = tiles[base + 1];
+    let t2 = tiles[base + 2];
+    let t3 = tiles[base + 3];
+    let ok1 = t1 != u32::MAX;
+    let ok2 = t2 != u32::MAX;
+    let ok3 = t3 != u32::MAX;
+    let e0 = t0 as usize;
+    let e1 = if ok1 { t1 as usize } else { 0 };
+    let e2 = if ok2 { t2 as usize } else { 0 };
+    let e3 = if ok3 { t3 as usize } else { 0 };
+    let eid = unsafe { sel[e0] } as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
     if table[tbase] == 0 {
         return;
     }
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
-    let xr = unsafe { core::slice::from_raw_parts(x.as_ptr().add(tok * NIN), NIN) };
+    let xp = x.as_ptr();
+    let x0 = unsafe { core::slice::from_raw_parts(xp.add((e0 / NEXP) * NIN), NIN) };
+    let x1 = unsafe { core::slice::from_raw_parts(xp.add((e1 / NEXP) * NIN), NIN) };
+    let x2 = unsafe { core::slice::from_raw_parts(xp.add((e2 / NEXP) * NIN), NIN) };
+    let x3 = unsafe { core::slice::from_raw_parts(xp.add((e3 / NEXP) * NIN), NIN) };
     let ro = row * SB * 144;
-    let pg = warp::reduce_sum_f32(q4k_row_dot(w, ro, xr, lane, SB));
-    let pu = warp::reduce_sum_f32(q4k_row_dot(u, ro, xr, lane, SB));
+    let (g0, g1, g2, g3) = q4k_row_dot_t4(w, ro, x0, x1, x2, x3, lane, SB);
+    let (u0, u1, u2, u3) = q4k_row_dot_t4(u, ro, x0, x1, x2, x3, lane, SB);
+    let r0 = warp::reduce_sum_f32(g0);
+    let r1 = warp::reduce_sum_f32(g1);
+    let r2 = warp::reduce_sum_f32(g2);
+    let r3 = warp::reduce_sum_f32(g3);
+    let s0 = warp::reduce_sum_f32(u0);
+    let s1 = warp::reduce_sum_f32(u1);
+    let s2 = warp::reduce_sum_f32(u2);
+    let s3 = warp::reduce_sum_f32(u3);
     if lane == 0 {
-        unsafe { act[entry * ROWS + row] = pg * (1.0 / (1.0 + (-pg).exp())) * pu };
+        unsafe {
+            act[e0 * ROWS + row] = r0 * (1.0 / (1.0 + (-r0).exp())) * s0;
+            if ok1 {
+                act[e1 * ROWS + row] = r1 * (1.0 / (1.0 + (-r1).exp())) * s1;
+            }
+            if ok2 {
+                act[e2 * ROWS + row] = r2 * (1.0 / (1.0 + (-r2).exp())) * s2;
+            }
+            if ok3 {
+                act[e3 * ROWS + row] = r3 * (1.0 / (1.0 + (-r3).exp())) * s3;
+            }
+        }
     }
 }
 
@@ -4605,8 +4955,10 @@ pub fn moe_gateup_silu_iq4xs_batch(
     n_expert: u32,
     x: &[f32],
     act: &mut [f32],
-    entries: &[u32],
+    tiles: &[u32],
+    n_tiles: u32,
 ) {
+    const TT: usize = 4;
     const SB: usize = 8;
     const ROWS: usize = 512;
     const RPB: usize = 8;
@@ -4618,26 +4970,62 @@ pub fn moe_gateup_silu_iq4xs_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let ei = blk / BPE;
-    if ei >= entries.len() {
+    let tile = blk / BPE;
+    if tile >= n_tiles as usize {
         return;
     }
     let row = (blk % BPE) * RPB + tid / 32;
-    let entry = entries[ei] as usize;
-    let eid = unsafe { sel[entry] } as usize;
-    let tok = entry / NEXP;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let t1 = tiles[base + 1];
+    let t2 = tiles[base + 2];
+    let t3 = tiles[base + 3];
+    let ok1 = t1 != u32::MAX;
+    let ok2 = t2 != u32::MAX;
+    let ok3 = t3 != u32::MAX;
+    let e0 = t0 as usize;
+    let e1 = if ok1 { t1 as usize } else { 0 };
+    let e2 = if ok2 { t2 as usize } else { 0 };
+    let e3 = if ok3 { t3 as usize } else { 0 };
+    let eid = unsafe { sel[e0] } as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
     if table[tbase] == 0 {
         return;
     }
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
-    let xr = unsafe { core::slice::from_raw_parts(x.as_ptr().add(tok * NIN), NIN) };
+    let xp = x.as_ptr();
+    let x0 = unsafe { core::slice::from_raw_parts(xp.add((e0 / NEXP) * NIN), NIN) };
+    let x1 = unsafe { core::slice::from_raw_parts(xp.add((e1 / NEXP) * NIN), NIN) };
+    let x2 = unsafe { core::slice::from_raw_parts(xp.add((e2 / NEXP) * NIN), NIN) };
+    let x3 = unsafe { core::slice::from_raw_parts(xp.add((e3 / NEXP) * NIN), NIN) };
     let ro = row * SB * 136;
-    let pg = warp::reduce_sum_f32(iq4xs_row_dot(w, ro, xr, lane, SB));
-    let pu = warp::reduce_sum_f32(iq4xs_row_dot(u, ro, xr, lane, SB));
+    let (g0, g1, g2, g3) = iq4xs_row_dot_t4(w, ro, x0, x1, x2, x3, lane, SB);
+    let (u0, u1, u2, u3) = iq4xs_row_dot_t4(u, ro, x0, x1, x2, x3, lane, SB);
+    let r0 = warp::reduce_sum_f32(g0);
+    let r1 = warp::reduce_sum_f32(g1);
+    let r2 = warp::reduce_sum_f32(g2);
+    let r3 = warp::reduce_sum_f32(g3);
+    let s0 = warp::reduce_sum_f32(u0);
+    let s1 = warp::reduce_sum_f32(u1);
+    let s2 = warp::reduce_sum_f32(u2);
+    let s3 = warp::reduce_sum_f32(u3);
     if lane == 0 {
-        unsafe { act[entry * ROWS + row] = pg * (1.0 / (1.0 + (-pg).exp())) * pu };
+        unsafe {
+            act[e0 * ROWS + row] = r0 * (1.0 / (1.0 + (-r0).exp())) * s0;
+            if ok1 {
+                act[e1 * ROWS + row] = r1 * (1.0 / (1.0 + (-r1).exp())) * s1;
+            }
+            if ok2 {
+                act[e2 * ROWS + row] = r2 * (1.0 / (1.0 + (-r2).exp())) * s2;
+            }
+            if ok3 {
+                act[e3 * ROWS + row] = r3 * (1.0 / (1.0 + (-r3).exp())) * s3;
+            }
+        }
     }
 }
 
@@ -4650,8 +5038,10 @@ pub fn moe_gateup_silu_q5k_batch(
     n_expert: u32,
     x: &[f32],
     act: &mut [f32],
-    entries: &[u32],
+    tiles: &[u32],
+    n_tiles: u32,
 ) {
+    const TT: usize = 4;
     const SB: usize = 8;
     const ROWS: usize = 512;
     const RPB: usize = 8;
@@ -4663,26 +5053,62 @@ pub fn moe_gateup_silu_q5k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let ei = blk / BPE;
-    if ei >= entries.len() {
+    let tile = blk / BPE;
+    if tile >= n_tiles as usize {
         return;
     }
     let row = (blk % BPE) * RPB + tid / 32;
-    let entry = entries[ei] as usize;
-    let eid = unsafe { sel[entry] } as usize;
-    let tok = entry / NEXP;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let t1 = tiles[base + 1];
+    let t2 = tiles[base + 2];
+    let t3 = tiles[base + 3];
+    let ok1 = t1 != u32::MAX;
+    let ok2 = t2 != u32::MAX;
+    let ok3 = t3 != u32::MAX;
+    let e0 = t0 as usize;
+    let e1 = if ok1 { t1 as usize } else { 0 };
+    let e2 = if ok2 { t2 as usize } else { 0 };
+    let e3 = if ok3 { t3 as usize } else { 0 };
+    let eid = unsafe { sel[e0] } as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
     if table[tbase] == 0 {
         return;
     }
     let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
     let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
-    let xr = unsafe { core::slice::from_raw_parts(x.as_ptr().add(tok * NIN), NIN) };
+    let xp = x.as_ptr();
+    let x0 = unsafe { core::slice::from_raw_parts(xp.add((e0 / NEXP) * NIN), NIN) };
+    let x1 = unsafe { core::slice::from_raw_parts(xp.add((e1 / NEXP) * NIN), NIN) };
+    let x2 = unsafe { core::slice::from_raw_parts(xp.add((e2 / NEXP) * NIN), NIN) };
+    let x3 = unsafe { core::slice::from_raw_parts(xp.add((e3 / NEXP) * NIN), NIN) };
     let ro = row * SB * 176;
-    let pg = warp::reduce_sum_f32(q5k_row_dot(w, ro, xr, lane, SB));
-    let pu = warp::reduce_sum_f32(q5k_row_dot(u, ro, xr, lane, SB));
+    let (g0, g1, g2, g3) = q5k_row_dot_t4(w, ro, x0, x1, x2, x3, lane, SB);
+    let (u0, u1, u2, u3) = q5k_row_dot_t4(u, ro, x0, x1, x2, x3, lane, SB);
+    let r0 = warp::reduce_sum_f32(g0);
+    let r1 = warp::reduce_sum_f32(g1);
+    let r2 = warp::reduce_sum_f32(g2);
+    let r3 = warp::reduce_sum_f32(g3);
+    let s0 = warp::reduce_sum_f32(u0);
+    let s1 = warp::reduce_sum_f32(u1);
+    let s2 = warp::reduce_sum_f32(u2);
+    let s3 = warp::reduce_sum_f32(u3);
     if lane == 0 {
-        unsafe { act[entry * ROWS + row] = pg * (1.0 / (1.0 + (-pg).exp())) * pu };
+        unsafe {
+            act[e0 * ROWS + row] = r0 * (1.0 / (1.0 + (-r0).exp())) * s0;
+            if ok1 {
+                act[e1 * ROWS + row] = r1 * (1.0 / (1.0 + (-r1).exp())) * s1;
+            }
+            if ok2 {
+                act[e2 * ROWS + row] = r2 * (1.0 / (1.0 + (-r2).exp())) * s2;
+            }
+            if ok3 {
+                act[e3 * ROWS + row] = r3 * (1.0 / (1.0 + (-r3).exp())) * s3;
+            }
+        }
     }
 }
 
@@ -4696,8 +5122,10 @@ pub fn moe_down_q5k_batch(
     n_expert: u32,
     act: &[f32],
     contribs: &mut [f32],
-    entries: &[u32],
+    tiles: &[u32],
+    n_tiles: u32,
 ) {
+    const TT: usize = 4;
     const SB: usize = 2;
     const ROWS: usize = 2048;
     const RPB: usize = 8;
@@ -4708,22 +5136,56 @@ pub fn moe_down_q5k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let ei = blk / BPE;
-    if ei >= entries.len() {
+    let tile = blk / BPE;
+    if tile >= n_tiles as usize {
         return;
     }
     let row = (blk % BPE) * RPB + tid / 32;
-    let entry = entries[ei] as usize;
-    let eid = unsafe { sel[entry] } as usize;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let t1 = tiles[base + 1];
+    let t2 = tiles[base + 2];
+    let t3 = tiles[base + 3];
+    let ok1 = t1 != u32::MAX;
+    let ok2 = t2 != u32::MAX;
+    let ok3 = t3 != u32::MAX;
+    let e0 = t0 as usize;
+    let e1 = if ok1 { t1 as usize } else { 0 };
+    let e2 = if ok2 { t2 as usize } else { 0 };
+    let e3 = if ok3 { t3 as usize } else { 0 };
+    let eid = unsafe { sel[e0] } as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
     if table[tbase + 2] == 0 {
         return;
     }
     let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
-    let xa = unsafe { core::slice::from_raw_parts(act.as_ptr().add(entry * NIN), NIN) };
-    let pd = warp::reduce_sum_f32(q5k_row_dot(w, row * SB * 176, xa, lane, SB));
+    let ap = act.as_ptr();
+    let x0 = unsafe { core::slice::from_raw_parts(ap.add(e0 * NIN), NIN) };
+    let x1 = unsafe { core::slice::from_raw_parts(ap.add(e1 * NIN), NIN) };
+    let x2 = unsafe { core::slice::from_raw_parts(ap.add(e2 * NIN), NIN) };
+    let x3 = unsafe { core::slice::from_raw_parts(ap.add(e3 * NIN), NIN) };
+    let ro = row * SB * 176;
+    let (d0, d1, d2, d3) = q5k_row_dot_t4(w, ro, x0, x1, x2, x3, lane, SB);
+    let p0 = warp::reduce_sum_f32(d0);
+    let p1 = warp::reduce_sum_f32(d1);
+    let p2 = warp::reduce_sum_f32(d2);
+    let p3 = warp::reduce_sum_f32(d3);
     if lane == 0 {
-        unsafe { contribs[entry * ROWS + row] = pd };
+        unsafe {
+            contribs[e0 * ROWS + row] = p0;
+            if ok1 {
+                contribs[e1 * ROWS + row] = p1;
+            }
+            if ok2 {
+                contribs[e2 * ROWS + row] = p2;
+            }
+            if ok3 {
+                contribs[e3 * ROWS + row] = p3;
+            }
+        }
     }
 }
 
@@ -4736,8 +5198,10 @@ pub fn moe_down_q6k_batch(
     n_expert: u32,
     act: &[f32],
     contribs: &mut [f32],
-    entries: &[u32],
+    tiles: &[u32],
+    n_tiles: u32,
 ) {
+    const TT: usize = 4;
     const SB: usize = 2;
     const ROWS: usize = 2048;
     const RPB: usize = 8;
@@ -4748,21 +5212,55 @@ pub fn moe_down_q6k_batch(
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
-    let ei = blk / BPE;
-    if ei >= entries.len() {
+    let tile = blk / BPE;
+    if tile >= n_tiles as usize {
         return;
     }
     let row = (blk % BPE) * RPB + tid / 32;
-    let entry = entries[ei] as usize;
-    let eid = unsafe { sel[entry] } as usize;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let t1 = tiles[base + 1];
+    let t2 = tiles[base + 2];
+    let t3 = tiles[base + 3];
+    let ok1 = t1 != u32::MAX;
+    let ok2 = t2 != u32::MAX;
+    let ok3 = t3 != u32::MAX;
+    let e0 = t0 as usize;
+    let e1 = if ok1 { t1 as usize } else { 0 };
+    let e2 = if ok2 { t2 as usize } else { 0 };
+    let e3 = if ok3 { t3 as usize } else { 0 };
+    let eid = unsafe { sel[e0] } as usize;
     let tbase = (layer as usize * n_expert as usize + eid) * 3;
     if table[tbase + 2] == 0 {
         return;
     }
     let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
-    let xa = unsafe { core::slice::from_raw_parts(act.as_ptr().add(entry * NIN), NIN) };
-    let pd = warp::reduce_sum_f32(q6k_row_dot(w, row * SB * 210, xa, lane, SB));
+    let ap = act.as_ptr();
+    let x0 = unsafe { core::slice::from_raw_parts(ap.add(e0 * NIN), NIN) };
+    let x1 = unsafe { core::slice::from_raw_parts(ap.add(e1 * NIN), NIN) };
+    let x2 = unsafe { core::slice::from_raw_parts(ap.add(e2 * NIN), NIN) };
+    let x3 = unsafe { core::slice::from_raw_parts(ap.add(e3 * NIN), NIN) };
+    let ro = row * SB * 210;
+    let (d0, d1, d2, d3) = q6k_row_dot_t4(w, ro, x0, x1, x2, x3, lane, SB);
+    let p0 = warp::reduce_sum_f32(d0);
+    let p1 = warp::reduce_sum_f32(d1);
+    let p2 = warp::reduce_sum_f32(d2);
+    let p3 = warp::reduce_sum_f32(d3);
     if lane == 0 {
-        unsafe { contribs[entry * ROWS + row] = pd };
+        unsafe {
+            contribs[e0 * ROWS + row] = p0;
+            if ok1 {
+                contribs[e1 * ROWS + row] = p1;
+            }
+            if ok2 {
+                contribs[e2 * ROWS + row] = p2;
+            }
+            if ok3 {
+                contribs[e3 * ROWS + row] = p3;
+            }
+        }
     }
 }

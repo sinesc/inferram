@@ -48,10 +48,10 @@ fn prefill_batch_matches_per_token_decode() {
     assert!(Path::new(&engram).exists(), "engram GGUF missing");
 
     use inferram::backend::nvidia;
-    use inferram::backend::LoadOpts;
+    use inferram::backend::{Backend, LoadOpts};
 
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut nv = nvidia::open(
+    let mut nv = nvidia::open_backend(
         Path::new(&trunk),
         Some(Path::new(&engram)),
         &LoadOpts::default(),
@@ -60,10 +60,12 @@ fn prefill_batch_matches_per_token_decode() {
     eprintln!("default prefill_batch = {}", nv.prefill_batch());
     assert!(nv.prefill_batch() >= 2, "expected a batched default");
 
-    // 40-token prompt: a plausible token sequence repeated four times
+    // 80-token prompt: a plausible token sequence repeated eight times, so
+    // batch 64 runs a full chunk plus a tail chunk and exercises multi-token
+    // expert tiles.
     let base: [u32; 10] = [9419, 0, 353, 2688, 491, 310, 411, 11509, 321, 353];
-    let mut prompt: Vec<u32> = Vec::with_capacity(40);
-    for _ in 0..4 {
+    let mut prompt: Vec<u32> = Vec::with_capacity(80);
+    for _ in 0..8 {
         prompt.extend_from_slice(&base);
     }
 
@@ -78,7 +80,7 @@ fn prefill_batch_matches_per_token_decode() {
     let next_tok = 2688u32;
     let want_next = nv.forward(&mut *s_ref, &[next_tok]).expect("ref decode");
 
-    for bs in [16usize, 7] {
+    for bs in [16usize, 7, 64] {
         nv.set_prefill_batch(bs);
         let mut s = nv.new_session(512).expect("session");
         let got = nv.forward(&mut *s, &prompt).expect("batched fwd");
@@ -101,6 +103,23 @@ fn prefill_batch_matches_per_token_decode() {
         );
         assert!(maxd_n <= 2e-4, "batch={bs} state diverges: max|d| {maxd_n}");
     }
+    // Force the wave split inside a layer (32 slots < unique experts of a
+    // 64-token chunk) so the per-wave tile staging path is exercised too.
+    // Shrink before new_session so warm_up's background prefetch is sized
+    // against the same capacity.
+    nv.set_prefill_batch(64);
+    nv.weights().set_slot_capacity(32).expect("shrink cache");
+    let mut s_tiny = nv.new_session(512).expect("tiny session");
+    let got = nv.forward(&mut *s_tiny, &prompt).expect("tiny-wave fwd");
+    let (maxd, eq) = compare(&got, &want);
+    eprintln!(
+        "batch=64 tiny-wave: prompt logits max|d|={maxd:.3e}, bit-equal {eq}/{}",
+        got.len()
+    );
+    assert!(
+        maxd <= 2e-4,
+        "batch=64 tiny-wave prefill logits diverge: max|d| {maxd}"
+    );
     nv.set_prefill_batch(16);
     eprintln!("PASS prefill_batch_matches_per_token_decode");
 }
@@ -145,7 +164,8 @@ fn prefill_long_context_matches_per_token() {
     let got = nv.forward(&mut *s, &prompt).expect("batched fwd");
     let (maxd, eq) = compare(&got, &want);
     eprintln!(
-        "long-context batch=16: max|d|={maxd:.3e}, bit-equal {eq}/{}",
+        "long-context default batch={}: max|d|={maxd:.3e}, bit-equal {eq}/{}",
+        nv.prefill_batch(),
         got.len()
     );
     assert!(maxd <= 2e-4, "long-context prefill diverges: max|d| {maxd}");

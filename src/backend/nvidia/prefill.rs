@@ -27,6 +27,10 @@ use crate::backend::nvidia::weights::NvWeights;
 use crate::backend::qsa_select;
 use crate::backend::R;
 
+/// Tokens per weight pass in the grouped MoE prefill kernels. Must match
+/// `const TT` in `nv-kernels/src/lib.rs`.
+pub(crate) const MOE_PREFILL_TILE: usize = 4;
+
 fn alloc_f(gpu: &Gpu, n: usize) -> R<DeviceBuffer<f32>> {
     if n == 0 {
         return DeviceBuffer::<f32>::zeroed(&gpu.stream, 0)
@@ -105,7 +109,8 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + 2 * a.n_ff_shexp                          // g_sh, u_sh
         + a.n_embd                                  // sh
         + 1                                         // shgate
-        + 2 * a.n_expert_used                       // entries, tok_ids (u32)
+        + a.n_expert_used * MOE_PREFILL_TILE        // tiles (u32)
+        + 1                                         // tok_ids (u32)
         + width_max(a)                              // cells_rows (u32)
         + 1; // cell_counts (u32)
     let idx_dim = a.indexer_dim.max(1);
@@ -118,7 +123,7 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + MAX_DENSE_CELLS * 2                       // cells + cells_pinned
         + a.indexer_n_heads.max(1) * idx_dim        // idx_q_row
         + (2 * score_slots + a.ple_embd) / 2; // rough pinned staging
-    (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used + 2 * bt) * 4
+    (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used * MOE_PREFILL_TILE + 2 * bt) * 4
 }
 
 /// Batched per-chunk scratch buffers. Allocated once per session, sized for
@@ -176,8 +181,8 @@ pub struct PrefillScratch {
     u_sh: DeviceBuffer<f32>,
     sh: DeviceBuffer<f32>,
     shgate: DeviceBuffer<f32>,
-    entries: DeviceBuffer<u32>,
-    entries_pinned: PinnedHostBuffer<u32>,
+    tiles: DeviceBuffer<u32>,
+    tiles_pinned: PinnedHostBuffer<u32>,
     sel_pinned: PinnedHostBuffer<u32>,
     weights_pinned: PinnedHostBuffer<f32>,
     sel_event: CudaEvent,
@@ -257,8 +262,8 @@ impl PrefillScratch {
             u_sh: alloc_f(gpu, bt * a.n_ff_shexp)?,
             sh: alloc_f(gpu, bt * a.n_embd)?,
             shgate: alloc_f(gpu, bt)?,
-            entries: alloc_u32(gpu, bt * a.n_expert_used)?,
-            entries_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used)?,
+            tiles: alloc_u32(gpu, bt * a.n_expert_used * MOE_PREFILL_TILE)?,
+            tiles_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used * MOE_PREFILL_TILE)?,
             sel_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used)?,
             weights_pinned: alloc_pinned_f(ctx, bt * a.n_expert_used)?,
             sel_event: ctx
@@ -1107,24 +1112,38 @@ fn moe_step_batch(
             wait_event(&ps.wave_event)?;
         }
         let wave_experts: Vec<u32> = groups[g0..g1].iter().map(|g| g.0).collect();
-        let e_start = groups[g0].1;
-        let e_end = groups[g1 - 1].2;
-        let n_entries = e_end - e_start;
         let tr = std::time::Instant::now();
         w.expert_resident(il as u32, &wave_experts)?;
         st.upload_ns += tr.elapsed().as_nanos() as u64;
         st.blobs += wave_experts.len() as u64;
         st.waves += 1;
-        ps.entries_pinned.as_mut_slice()[..n_entries].copy_from_slice(&order[e_start..e_end]);
+        // Build 4-entry tiles from each expert group; unused slots are
+        // u32::MAX. A wave splits only at group boundaries, so every tile's
+        // valid entries share an expert.
+        let mut tile_slots = 0usize;
+        let mut n_tiles = 0u32;
+        for &(_, start, end) in &groups[g0..g1] {
+            let mut i = start;
+            while i < end {
+                let take = (end - i).min(MOE_PREFILL_TILE);
+                for k in 0..MOE_PREFILL_TILE {
+                    ps.tiles_pinned.as_mut_slice()[tile_slots + k] =
+                        if k < take { order[i + k] } else { u32::MAX };
+                }
+                tile_slots += MOE_PREFILL_TILE;
+                n_tiles += 1;
+                i += take;
+            }
+        }
         unsafe {
             cuda_core::memory::memcpy_htod_async(
-                ps.entries.cu_deviceptr(),
-                ps.entries_pinned.as_ptr(),
-                n_entries * std::mem::size_of::<u32>(),
+                ps.tiles.cu_deviceptr(),
+                ps.tiles_pinned.as_ptr(),
+                tile_slots * std::mem::size_of::<u32>(),
                 gpu.stream.cu_stream(),
             )
         }
-        .map_err(|e| ModelError(format!("expert entries h2d: {e:?}")))?;
+        .map_err(|e| ModelError(format!("expert tiles h2d: {e:?}")))?;
         match gd {
             23 => k.moe_gateup_silu_iq4xs_batch(
                 gpu,
@@ -1134,8 +1153,8 @@ fn moe_step_batch(
                 n_expert,
                 &ps.mixed,
                 &mut ps.act,
-                &ps.entries,
-                n_entries as u32,
+                &ps.tiles,
+                n_tiles,
                 bt_u,
             )?,
             12 => k.moe_gateup_silu_q4k_batch(
@@ -1146,8 +1165,8 @@ fn moe_step_batch(
                 n_expert,
                 &ps.mixed,
                 &mut ps.act,
-                &ps.entries,
-                n_entries as u32,
+                &ps.tiles,
+                n_tiles,
                 bt_u,
             )?,
             13 => k.moe_gateup_silu_q5k_batch(
@@ -1158,8 +1177,8 @@ fn moe_step_batch(
                 n_expert,
                 &ps.mixed,
                 &mut ps.act,
-                &ps.entries,
-                n_entries as u32,
+                &ps.tiles,
+                n_tiles,
                 bt_u,
             )?,
             d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
@@ -1173,8 +1192,8 @@ fn moe_step_batch(
                 n_expert,
                 &ps.act,
                 &mut ps.contribs,
-                &ps.entries,
-                n_entries as u32,
+                &ps.tiles,
+                n_tiles,
                 bt_u,
             )?,
             14 => k.moe_down_q6k_batch(
@@ -1185,8 +1204,8 @@ fn moe_step_batch(
                 n_expert,
                 &ps.act,
                 &mut ps.contribs,
-                &ps.entries,
-                n_entries as u32,
+                &ps.tiles,
+                n_tiles,
                 bt_u,
             )?,
             d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
