@@ -832,6 +832,45 @@ pub fn indexer_score(
     }
 }
 
+/// State-driven variant of `indexer_score`: scores the first
+/// `(state[DS_POS] + 1).div_ceil(ratio)` blocks; threads beyond that no-op.
+/// Launched on a fixed grid sized for the whole scores buffer so a captured
+/// graph keeps constant launch geometry while the block count grows.
+#[kernel]
+pub fn indexer_score_state(
+    blocks: &[f32],
+    q_idx: &[f32],
+    scores: &mut [f32],
+    state: &[u32],
+    ratio: u32,
+    n_heads: u32,
+    dim: u32,
+) {
+    let t = thread::index_1d().get();
+    if ratio == 0 {
+        return;
+    }
+    let n = state[DS_POS] + 1;
+    let nb = ((n + ratio - 1) / ratio) as usize;
+    let d = dim as usize;
+    if t >= nb || t >= scores.len() || (t + 1) * d > blocks.len() || q_idx.len() < n_heads as usize * d {
+        return;
+    }
+    let mut score = 0.0f32;
+    let mut h = 0;
+    while h < n_heads as usize {
+        let mut dot = 0.0f32;
+        let mut i = 0;
+        while i < d {
+            dot += q_idx[h * d + i] * blocks[t * d + i];
+            i += 1;
+        }
+        score += dot.max(0.0);
+        h += 1;
+    }
+    scores[t] = score;
+}
+
 // ---- attention (dense decode path; QSA selection beyond 2051 cells is later) ----
 
 /// Block-wide max over 256 threads (two-phase, same shape as block_sum_256).

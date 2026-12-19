@@ -61,9 +61,10 @@ pub struct NvSession {
     pub scratch: Option<crate::backend::nvidia::forward::Scratch>,
     /// batched prefill scratch (None when the configured batch size is 1)
     pub pbatch: Option<crate::backend::nvidia::prefill::PrefillScratch>,
-    /// captured decode graph(s): one dense whole-token graph for now; the
-    /// segment follow-up adds entries here for the QSA select regime
-    pub graphs: Vec<TokenGraph>,
+    /// captured dense whole-token decode graph (pos < dense_limit)
+    pub dense_graph: Option<TokenGraph>,
+    /// captured QSA-segment decode graphs (select regime, one per layer range)
+    pub segment_graphs: Vec<TokenGraph>,
     /// set when capture failed; this session stays on the eager path
     pub graph_disabled: bool,
     stream: Arc<Stream>,
@@ -160,7 +161,8 @@ impl NvSession {
             ple_toks: std::collections::VecDeque::new(),
             scratch: Some(scratch),
             pbatch,
-            graphs: Vec::new(),
+            dense_graph: None,
+            segment_graphs: Vec::new(),
             graph_disabled: false,
             stream: Arc::clone(&gpu.stream),
         })
@@ -170,7 +172,8 @@ impl NvSession {
 impl Drop for NvSession {
     fn drop(&mut self) {
         // destroy graphs while the session's device buffers are still alive
-        self.graphs.clear();
+        self.dense_graph = None;
+        self.segment_graphs.clear();
     }
 }
 

@@ -182,6 +182,83 @@ fn tiny_cache_lockstep_matches_cpu() {
     }
 }
 
+/// Fast GPU-only check of the select-regime segment graphs: two sessions with
+/// identical (zeroed) state at pos 2051, one using the captured QSA segment
+/// graphs and one forced onto the eager path, must agree at the crossover.
+#[cfg(feature = "nvidia")]
+#[test]
+fn segment_graphs_match_eager_at_crossover() {
+    if std::env::var("INFERRAM_NVIDIA_TEST").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set INFERRAM_NVIDIA_TEST=1 (needs a CUDA GPU)");
+        return;
+    }
+    if !inferram::backend::nvidia::forward::graph_enabled() {
+        eprintln!("SKIP: INFERRAM_NVIDIA_GRAPH disables the graph path");
+        return;
+    }
+    let trunk = std::env::var("INFERRAM_GGUF").unwrap_or_else(|_| TRUNK.to_string());
+    let engram = std::env::var("INFERRAM_ENGRAM").unwrap_or_else(|_| ENGRAM.to_string());
+    assert!(Path::new(&trunk).exists(), "trunk GGUF missing");
+    assert!(Path::new(&engram).exists(), "engram GGUF missing");
+
+    use inferram::backend::nvidia;
+    use inferram::backend::nvidia::forward::MAX_DENSE_CELLS;
+    use inferram::backend::nvidia::session::NvSession;
+    use inferram::backend::{Backend, LoadOpts};
+
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let nv = nvidia::open_backend(
+        Path::new(&trunk),
+        Some(Path::new(&engram)),
+        &LoadOpts::default(),
+    )
+    .expect("nvidia open");
+    let mut graph_sess = nv.new_session(4096).expect("session");
+    let mut eager_sess = nv.new_session(4096).expect("session");
+    let (gs, es) = (
+        (&mut *graph_sess as &mut dyn std::any::Any)
+            .downcast_mut::<NvSession>()
+            .expect("NvSession"),
+        (&mut *eager_sess as &mut dyn std::any::Any)
+            .downcast_mut::<NvSession>()
+            .expect("NvSession"),
+    );
+    gs.pos = MAX_DENSE_CELLS;
+    es.pos = MAX_DENSE_CELLS;
+    es.graph_disabled = true;
+
+    // four tokens cover all indexer block residues (complete + tail pools)
+    let toks = [271u32, 1919, 3296, 7225];
+    for (i, &tok) in toks.iter().enumerate() {
+        let graph_l = nv.forward(&mut *graph_sess, &[tok]).expect("graph forward");
+        let eager_l = nv.forward(&mut *eager_sess, &[tok]).expect("eager forward");
+        assert_eq!(graph_l.len(), eager_l.len());
+        let maxd = graph_l
+            .iter()
+            .zip(&eager_l)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let ga = argmax(&graph_l);
+        let ea = argmax(&eager_l);
+        eprintln!(
+            "segment vs eager step {i} (pos {}): argmax {ga} vs {ea}, max|dlogit| {maxd:.3e}",
+            MAX_DENSE_CELLS + i
+        );
+        assert_eq!(
+            ga, ea,
+            "segment graph argmax differs from eager at step {i}"
+        );
+        assert!(
+            maxd <= 2e-4,
+            "segment graph logits diverge at step {i}: {maxd}"
+        );
+    }
+    assert!(
+        nv.weights().graph_launches() >= toks.len() as u64,
+        "select-regime forward did not use segment graphs"
+    );
+}
+
 /// The 2051-cell crossover, CPU vs GPU: the QSA selection path against the dense
 /// one, on the same token stream. Gated separately because it is slow on both sides
 /// (a ~2100-token prompt has to be walked token by token on the GPU):

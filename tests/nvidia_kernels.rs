@@ -2430,6 +2430,16 @@ fn state_indexer_kernels_match_scalar() {
     let mut blocks =
         DeviceBuffer::<f32>::zeroed(&gpu.stream, POSITIONS.div_ceil(RATIO) * DIM).expect("blocks");
     let scalar_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, DIM).expect("scalar_out");
+    let n_heads = 2usize;
+    let q_v: Vec<f32> = (0..n_heads * DIM)
+        .map(|i| ((hash(i as u32, 101) % 2000) as f32 / 1000.0) - 1.0)
+        .collect();
+    let q_dev = DeviceBuffer::from_host(&gpu.stream, &q_v).expect("q_idx");
+    let max_blocks = POSITIONS.div_ceil(RATIO);
+    let mut scores_state =
+        DeviceBuffer::<f32>::zeroed(&gpu.stream, max_blocks).expect("scores state");
+    let mut scores_scalar =
+        DeviceBuffer::<f32>::zeroed(&gpu.stream, max_blocks).expect("scores scalar");
     let eps = 1e-5f32;
     let ts = 0.9f32;
     let n_rot = 32u32;
@@ -2544,6 +2554,39 @@ fn state_indexer_kernels_match_scalar() {
                 "tail pool was not a no-op at pos {pos}"
             );
         }
+
+        let nb = n.div_ceil(RATIO);
+        kernels
+            .indexer_score_state(
+                &gpu,
+                &blocks,
+                &q_dev,
+                &mut scores_state,
+                &state,
+                RATIO as u32,
+                n_heads as u32,
+                DIM as u32,
+            )
+            .expect("score state");
+        kernels
+            .indexer_score(
+                &gpu,
+                blocks.cu_deviceptr(),
+                blocks.len(),
+                &q_dev,
+                &mut scores_scalar,
+                nb as u32,
+                n_heads as u32,
+                DIM as u32,
+            )
+            .expect("score scalar");
+        let got_s = scores_state.to_host_vec(&gpu.stream).expect("d2h scores");
+        let want_s = scores_scalar.to_host_vec(&gpu.stream).expect("d2h scores");
+        assert_eq!(
+            &got_s[..nb],
+            &want_s[..nb],
+            "indexer_score_state differs at pos {pos}"
+        );
     }
     eprintln!("PASS state_indexer_kernels_match_scalar");
 }

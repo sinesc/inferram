@@ -48,6 +48,7 @@ pub struct NvKernels {
     indexer_pool_state: Function,
     indexer_key_store_state: Function,
     indexer_score: Function,
+    indexer_score_state: Function,
     gdn_conv: Function,
     gdn_beta_g: Function,
     gdn_recurrence: Function,
@@ -155,6 +156,7 @@ impl NvKernels {
             indexer_pool_state: resolve("indexer_pool_state")?,
             indexer_key_store_state: resolve("indexer_key_store_state")?,
             indexer_score: resolve("indexer_score")?,
+            indexer_score_state: resolve("indexer_score_state")?,
             gdn_conv: resolve("gdn_conv")?,
             gdn_beta_g: resolve("gdn_beta_g")?,
             gdn_recurrence: resolve("gdn_recurrence")?,
@@ -1192,6 +1194,60 @@ impl NvKernels {
             (&mut p_nr as *mut u32).cast(),
         ];
         self.launch(gpu, &self.indexer_pool_state, 1, &mut params)
+    }
+
+    /// State-driven indexer scoring for captured graphs: fixed grid over the
+    /// whole scores buffer, block count derived from state on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_score_state(
+        &self,
+        gpu: &Gpu,
+        blocks: &DeviceBuffer<f32>,
+        q_idx: &DeviceBuffer<f32>,
+        scores: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        ratio: u32,
+        n_heads: u32,
+        dim: u32,
+    ) -> R<()> {
+        let d = dim as usize;
+        let nh = n_heads as usize;
+        if ratio == 0
+            || d == 0
+            || nh == 0
+            || blocks.len() < d
+            || q_idx.len() < nh * d
+            || scores.is_empty()
+            || state.len() < 4
+        {
+            return Err(ModelError("indexer_score_state: bad shapes".into()));
+        }
+        let grid = scores.len().div_ceil(BLOCK as usize) as u32;
+        let mut p_b = blocks.cu_deviceptr();
+        let mut p_bl = blocks.len();
+        let mut p_q = q_idx.cu_deviceptr();
+        let mut p_ql = q_idx.len();
+        let mut p_s = scores.cu_deviceptr();
+        let mut p_sl = scores.len();
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
+        let mut p_r = ratio;
+        let mut p_nh = n_heads;
+        let mut p_d = dim;
+        let mut params: [*mut c_void; 11] = [
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
+            (&mut p_r as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_d as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.indexer_score_state, grid, &mut params)
     }
 
     /// Score `n_blocks` pooled indexer blocks against the [n_heads][dim] query.

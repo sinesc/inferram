@@ -260,14 +260,13 @@ impl Drop for TokenGraph {
 }
 ```
 
-`TokenGraph` lives in `NvSession` as a vector (`graphs: Vec<TokenGraph>`,
-`graph_mode: Option<GraphMode>`, `graph_disabled: bool`) because captured nodes
+`TokenGraph` lives in `NvSession` (`dense_graph: Option<TokenGraph>`,
+`segment_graphs: Vec<TokenGraph>`, `graph_disabled: bool`) because captured nodes
 reference that session's KV/SSM/indexer/`Scratch` addresses. The dense graph is
-simply a one-element vector covering layers `0..n_layer`; capture is expressed as
-a layer-body enqueue helper (`enqueue_token_body`, currently run for the whole
-range) so the segment follow-up can parameterize start/end and a QSA boundary
-without a new graph abstraction. Segment graphs are then additional entries in
-the same vector, not a new graph abstraction.
+one graph covering layers `0..n_layer`; capture is expressed as a layer-body
+enqueue helper (`enqueue_token_body` for dense, `enqueue_segment_body` for the
+select regime) so both paths share the same step helpers without a new graph
+abstraction. Both fields are destroyed before the session's device buffers.
 `NvSession::reset` memsets the same buffers and keeps the graphs valid.
 Implement an explicit `Drop for NvSession` that drops all graphs before the
 session's device buffers (do not rely on field declaration order).
@@ -340,7 +339,7 @@ Numerics must be unchanged in both paths: the graph contains the same kernel
 sequence with the same arguments/order, only the scalar tok/pos/head-base values
 come from `state`.
 
-## 7. Follow-up phase (designed now, not in the first implementation)
+## 7. Follow-up phase: QSA select-regime segment graphs (implemented)
 
 Once the dense graph and the state-aware kernels pass their gates, enabling
 segment graphs for the QSA select regime (`pos + 1 > dense_limit`) is additive.
@@ -390,6 +389,22 @@ segment transition at 2051) token-exact, parity on both cards with
 `INFERRAM_NVIDIA_GRAPH=1`, and a same-session A/B against `INFERRAM_NVIDIA_GRAPH=0`
 on a >2051-token decode. Segment launch count is 11 per token for this model,
 versus ~1670 kernel launches today.
+
+Implemented in the follow-up commit: `indexer_score_state` added and PTX
+regenerated; `capture_select_graphs` captures one graph per layer range in
+`NvSession.segment_graphs`; `forward_token_segmented` launches them in sequence
+with eager score D2H + event wait (which services expert uploads), the existing
+host `qsa_select`, cells H2D, then the next graph. New fast test
+`nvidia_forward::segment_graphs_match_eager_at_crossover` forces two sessions to
+pos 2051 (one eager, one graph) and checks four tokens across all block/tail
+residues: bit-exact logits (`max|dlogit| 0.000e0`) on both cards. Measured
+A/B on a 2060-token prompt + 32 decode tokens (warm profile):
+GPU0 74.4/77.1 -> 77.9/77.2 tok/s (neutral to slightly faster);
+GPU1 45.9/46.0 -> 47.4/47.5 tok/s (+3.1%). The select regime remains bound by
+the 10 host QSA waits/synchronization per token; the segment boundary after
+projections keeps the code simple and parity-safe, but a 3-segment split that
+launches projections before waiting for scores would recover the overlap the
+eager path gets.
 
 ## 8. Tests and gates
 

@@ -89,6 +89,73 @@ pub fn graph_enabled() -> bool {
 enum StepMode {
     Eager,
     CaptureDense,
+    CaptureSelect,
+}
+
+/// QSA attention layers in model order (layers with compress ratio > 0).
+fn qsa_layers(a: &Arch) -> Vec<usize> {
+    (0..a.n_layer)
+        .filter(|&il| !a.recurrent[il] && a.compress_ratios.get(il).copied().unwrap_or(0) > 0)
+        .collect()
+}
+
+/// Select-regime segment graphs require every full-attention layer to be a QSA
+/// layer with the same selection width (true for the current artifact, where
+/// all 10 attention layers have ratio 4 and width 2051). Anything else stays on
+/// the eager path.
+fn select_graph_supported(a: &Arch) -> bool {
+    let mut width: Option<usize> = None;
+    let mut any = false;
+    for il in 0..a.n_layer {
+        if a.recurrent[il] {
+            continue;
+        }
+        any = true;
+        let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+        if ratio == 0 {
+            return false;
+        }
+        let w = a.indexer_top_k + ratio - 1;
+        if w > MAX_DENSE_CELLS {
+            return false;
+        }
+        match width {
+            None => width = Some(w),
+            Some(prev) if prev != w => return false,
+            _ => {}
+        }
+    }
+    any && width.is_some()
+}
+
+fn attn_select_needed(a: &Arch, il: usize, pos: usize) -> bool {
+    if a.recurrent[il] {
+        return false;
+    }
+    let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+    if ratio == 0 {
+        return false;
+    }
+    let width = a.indexer_top_k + ratio - 1;
+    pos + 1 > width
+}
+
+fn ssm_slot_before(a: &Arch, il: usize) -> usize {
+    (0..il).filter(|&j| a.recurrent[j]).count()
+}
+
+fn attn_slots_before(a: &Arch, il: usize) -> (usize, usize) {
+    let mut kv = 0usize;
+    let mut idx = 0usize;
+    for j in 0..il {
+        if !a.recurrent[j] {
+            kv += 1;
+            if a.compress_ratios.get(j).copied().unwrap_or(0) > 0 {
+                idx += 1;
+            }
+        }
+    }
+    (kv, idx)
 }
 
 /// Layer-steps served through the selection path (cumulative diagnostics).
@@ -367,53 +434,66 @@ impl<'a> Forward<'a> {
             return Err(ModelError("context limit exceeded".into()));
         }
         let limit = dense_limit(a);
-        let want_graph = graph_enabled() && !sess.graph_disabled && sess.pos < limit;
-        if want_graph {
-            if sess.graphs.is_empty() {
-                let pos = sess.pos;
-                let Forward {
-                    gpu,
-                    kernels,
-                    weights,
-                    scratch,
-                } = self;
-                match capture_dense_graph(gpu, kernels, weights, scratch, sess, pos) {
-                    Ok(g) => sess.graphs.push(g),
-                    Err(e) => {
-                        eprintln!(
-                            "nvidia: decode graph capture failed ({e}); falling back to eager decode"
-                        );
-                        sess.graph_disabled = true;
+        if graph_enabled() && !sess.graph_disabled {
+            if sess.pos < limit {
+                if sess.dense_graph.is_none() {
+                    let pos = sess.pos;
+                    let Forward {
+                        gpu,
+                        kernels,
+                        weights,
+                        scratch,
+                    } = self;
+                    match capture_dense_graph(gpu, kernels, weights, scratch, sess, pos) {
+                        Ok(g) => sess.dense_graph = Some(g),
+                        Err(e) => {
+                            eprintln!(
+                                "nvidia: decode graph capture failed ({e}); falling back to eager decode"
+                            );
+                            sess.graph_disabled = true;
+                        }
                     }
                 }
-            }
-            if !sess.graphs.is_empty() {
-                return self.forward_token_graph(sess, tok, _tt0);
+                if sess.dense_graph.is_some() && !sess.graph_disabled {
+                    return self.forward_token_graph(sess, tok, _tt0);
+                }
+            } else if select_graph_supported(a) {
+                if sess.segment_graphs.is_empty() {
+                    let Forward {
+                        gpu,
+                        kernels,
+                        weights,
+                        scratch,
+                    } = self;
+                    match capture_select_graphs(gpu, kernels, weights, scratch, sess) {
+                        Ok(gs) => sess.segment_graphs = gs,
+                        Err(e) => {
+                            eprintln!(
+                                "nvidia: decode segment graph capture failed ({e}); falling back to eager decode"
+                            );
+                            sess.graph_disabled = true;
+                        }
+                    }
+                }
+                if !sess.segment_graphs.is_empty() && !sess.graph_disabled {
+                    return self.forward_token_segmented(sess, tok, _tt0);
+                }
             }
         }
         self.forward_token_eager(sess, tok, _tt0)
     }
 
-    fn forward_token_graph(
-        &mut self,
+    /// Shared logits/status D2H + mark_done + wait_token tail for graph paths.
+    fn graph_tail(
+        gpu: &Gpu,
+        kernels: &NvKernels,
+        weights: &NvWeights,
+        scratch: &mut Scratch,
         sess: &mut NvSession,
-        tok: u32,
+        seq: u32,
         tt0: std::time::Instant,
     ) -> R<Vec<f32>> {
-        let Forward {
-            gpu,
-            kernels,
-            weights,
-            scratch,
-        } = self;
         let a = &weights.arch;
-        let seq = begin_decode_token(gpu, weights, scratch, sess, tok)?;
-        let _ti = std::time::Instant::now();
-        sess.graphs[0].launch(gpu)?;
-        weights.t_issue_add(_ti.elapsed().as_nanos() as u64);
-
-        // Logits and wait status travel asynchronously into pinned staging, then
-        // the done marker publishes the token sequence into mapped host memory.
         unsafe {
             cuda_core::memory::memcpy_dtoh_async(
                 weights.logits_pinned().as_ptr() as *mut f32,
@@ -431,12 +511,90 @@ impl<'a> Forward<'a> {
             .map_err(|e| ModelError(format!("status d2h: {e:?}")))?;
         }
         kernels.mark_done(gpu, weights.shared_done(), seq)?;
-
-        let _tw = std::time::Instant::now();
         weights.wait_token(seq)?;
         sess.pos += 1;
         weights.graph_add();
         finish_decode_token(weights, tt0)
+    }
+
+    fn forward_token_graph(
+        &mut self,
+        sess: &mut NvSession,
+        tok: u32,
+        tt0: std::time::Instant,
+    ) -> R<Vec<f32>> {
+        let Forward {
+            gpu,
+            kernels,
+            weights,
+            scratch,
+        } = self;
+        let seq = begin_decode_token(gpu, weights, scratch, sess, tok)?;
+        let _ti = std::time::Instant::now();
+        sess.dense_graph
+            .as_ref()
+            .expect("dense graph captured")
+            .launch(gpu)?;
+        weights.t_issue_add(_ti.elapsed().as_nanos() as u64);
+        Self::graph_tail(gpu, kernels, weights, scratch, sess, seq, tt0)
+    }
+
+    fn forward_token_segmented(
+        &mut self,
+        sess: &mut NvSession,
+        tok: u32,
+        tt0: std::time::Instant,
+    ) -> R<Vec<f32>> {
+        let Forward {
+            gpu,
+            kernels,
+            weights,
+            scratch,
+        } = self;
+        let a = &weights.arch;
+        let pos = sess.pos;
+        let seq = begin_decode_token(gpu, weights, scratch, sess, tok)?;
+        let qsa = qsa_layers(a);
+        let n_seg = qsa.len() + 1;
+        if sess.segment_graphs.len() != n_seg {
+            return Err(ModelError(format!(
+                "segment graph count {} does not match {}",
+                sess.segment_graphs.len(),
+                n_seg
+            )));
+        }
+        for seg in 0..n_seg {
+            let _tl = std::time::Instant::now();
+            sess.segment_graphs[seg].launch(gpu)?;
+            if seg < qsa.len() {
+                let il = qsa[seg];
+                let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+                if ratio == 0 {
+                    return Err(ModelError(format!(
+                        "layer {il} has no indexer in select regime"
+                    )));
+                }
+                let nb_blocks = (pos + 1).div_ceil(ratio);
+                unsafe {
+                    cuda_core::memory::memcpy_dtoh_async(
+                        scratch.scores_pinned.as_mut_ptr(),
+                        scratch.scores.cu_deviceptr(),
+                        nb_blocks * std::mem::size_of::<f32>(),
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("qsa score d2h: {e:?}")))?;
+                scratch
+                    .scores_event
+                    .record(&gpu.stream)
+                    .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
+            }
+            weights.t_issue_add(_tl.elapsed().as_nanos() as u64);
+            if seg < qsa.len() {
+                host_select_cells(gpu, weights, scratch, pos, qsa[seg])?;
+            }
+        }
+        Self::graph_tail(gpu, kernels, weights, scratch, sess, seq, tt0)
     }
 
     fn forward_token_eager(
@@ -455,23 +613,7 @@ impl<'a> Forward<'a> {
         let pos = sess.pos;
         let seq = begin_decode_token(gpu, weights, scratch, sess, tok)?;
         let _ti = std::time::Instant::now();
-
-        // embedding row (Q5_K, n_embd/256 super-blocks per row) + broadcast
-        let emb_blocks = (a.n_embd / 256) as u32;
-        kernels.q5k_dequant_row(
-            gpu,
-            weights.resident("token_embd.weight")?,
-            &mut scratch.x,
-            &scratch.state,
-            emb_blocks,
-        )?;
-        kernels.hc_bcast(
-            gpu,
-            &scratch.x,
-            &mut scratch.res,
-            a.n_embd as u32,
-            a.hc_count as u32,
-        )?;
+        enqueue_embed_hc(gpu, kernels, weights, scratch)?;
 
         let mut ssm_slot = 0usize;
         let mut kv_slot = 0usize;
@@ -489,15 +631,12 @@ impl<'a> Forward<'a> {
                 weights.service()?;
                 std::hint::spin_loop();
             }
-            if a.ple_layers.contains(&il) {
-                ple_kernels(gpu, kernels, weights, scratch, sess)?;
-            }
-            hc_mix(gpu, kernels, weights, scratch, il, "attn")?;
             if a.recurrent[il] {
-                gdn_step(gpu, kernels, weights, scratch, sess, il, ssm_slot, pos)?;
+                gdn_layer(gpu, kernels, weights, scratch, sess, il, ssm_slot, pos)?;
                 ssm_slot += 1;
             } else {
-                attn_step(
+                let select = attn_select_needed(a, il, pos);
+                attn_pre(
                     gpu,
                     kernels,
                     weights,
@@ -508,20 +647,27 @@ impl<'a> Forward<'a> {
                     idx_slot,
                     pos,
                     StepMode::Eager,
+                    select,
+                )?;
+                if select {
+                    host_select_cells(gpu, weights, scratch, pos, il)?;
+                }
+                attn_post(
+                    gpu,
+                    kernels,
+                    weights,
+                    scratch,
+                    sess,
+                    il,
+                    kv_slot,
+                    StepMode::Eager,
+                    select,
                 )?;
                 kv_slot += 1;
                 if a.compress_ratios.get(il).copied().unwrap_or(0) > 0 {
                     idx_slot += 1;
                 }
             }
-            hc_combine(gpu, kernels, weights, scratch)?;
-            hc_mix(gpu, kernels, weights, scratch, il, "ffn")?;
-            moe_step(gpu, kernels, weights, scratch, il)?;
-            hc_combine(gpu, kernels, weights, scratch)?;
-            // The host is ahead of the device by design here; between layers it
-            // answers whatever the routers have logged so far, which keeps a
-            // demand miss from stalling the device for more than one layer's
-            // launch time.
             weights.service()?;
         }
 
@@ -552,8 +698,6 @@ impl<'a> Forward<'a> {
             .map_err(|e| ModelError(format!("status d2h: {e:?}")))?;
         }
         kernels.mark_done(gpu, weights.shared_done(), seq)?;
-
-        let _tw = std::time::Instant::now();
         weights.wait_token(seq)?;
         sess.pos += 1;
         finish_decode_token(weights, tt0)
@@ -585,17 +729,44 @@ fn capture_dense_graph(
     })
 }
 
-/// Enqueue the dense token sequence (embedding, layers, head logits) with only
-/// device work; used by graph capture. The eager path keeps its own loop with
-/// LOOKAHEAD/service and the QSA select branch.
-fn enqueue_token_body(
+/// Capture one graph per layer range between QSA selection points: the first
+/// segment runs from the embedding through the first QSA layer's pre-attention
+/// work (including its indexer score); each middle segment starts with the
+/// previous QSA layer's selected attention + rest of layer and runs to the next
+/// QSA boundary; the last segment ends with the output head.
+fn capture_select_graphs(
     gpu: &Gpu,
     kernels: &NvKernels,
     weights: &NvWeights,
     scratch: &mut Scratch,
     sess: &mut NvSession,
-    pos: usize,
-    mode: StepMode,
+) -> R<Vec<TokenGraph>> {
+    let qsa = qsa_layers(&weights.arch);
+    if qsa.is_empty() || !select_graph_supported(&weights.arch) {
+        return Err(ModelError(
+            "select-regime graphs need uniform QSA attention layers".into(),
+        ));
+    }
+    gpu.stream
+        .synchronize()
+        .map_err(|e| ModelError(format!("pre-capture sync: {e:?}")))?;
+    let mut out = Vec::with_capacity(qsa.len() + 1);
+    for seg in 0..=qsa.len() {
+        let capture_pos = sess.pos;
+        let g = TokenGraph::capture(gpu, || {
+            enqueue_segment_body(gpu, kernels, weights, scratch, sess, seg, &qsa, capture_pos)
+        })?;
+        out.push(g);
+    }
+    Ok(out)
+}
+
+/// Enqueue embedding dequant + HC broadcast (token start / first segment).
+fn enqueue_embed_hc(
+    gpu: &Gpu,
+    kernels: &NvKernels,
+    weights: &NvWeights,
+    scratch: &mut Scratch,
 ) -> R<()> {
     let a = &weights.arch;
     let emb_blocks = (a.n_embd / 256) as u32;
@@ -613,30 +784,44 @@ fn enqueue_token_body(
         a.n_embd as u32,
         a.hc_count as u32,
     )?;
-    let mut ssm_slot = 0usize;
-    let mut kv_slot = 0usize;
-    let mut idx_slot = 0usize;
+    Ok(())
+}
+
+/// Enqueue the dense token sequence (embedding, layers, head logits) with only
+/// device work; used by graph capture. The eager path keeps its own loop with
+/// LOOKAHEAD/service and the QSA select branch.
+fn enqueue_token_body(
+    gpu: &Gpu,
+    kernels: &NvKernels,
+    weights: &NvWeights,
+    scratch: &mut Scratch,
+    sess: &mut NvSession,
+    pos: usize,
+    mode: StepMode,
+) -> R<()> {
+    let a = &weights.arch;
+    enqueue_embed_hc(gpu, kernels, weights, scratch)?;
     for il in 0..a.n_layer {
-        if a.ple_layers.contains(&il) {
-            ple_kernels(gpu, kernels, weights, scratch, sess)?;
-        }
-        hc_mix(gpu, kernels, weights, scratch, il, "attn")?;
         if a.recurrent[il] {
-            gdn_step(gpu, kernels, weights, scratch, sess, il, ssm_slot, pos)?;
-            ssm_slot += 1;
-        } else {
-            attn_step(
-                gpu, kernels, weights, scratch, sess, il, kv_slot, idx_slot, pos, mode,
+            gdn_layer(
+                gpu,
+                kernels,
+                weights,
+                scratch,
+                sess,
+                il,
+                ssm_slot_before(a, il),
+                pos,
             )?;
-            kv_slot += 1;
-            if a.compress_ratios.get(il).copied().unwrap_or(0) > 0 {
-                idx_slot += 1;
-            }
+        } else {
+            let (kv_slot, idx_slot) = attn_slots_before(a, il);
+            attn_pre(
+                gpu, kernels, weights, scratch, sess, il, kv_slot, idx_slot, pos, mode, false,
+            )?;
+            attn_post(
+                gpu, kernels, weights, scratch, sess, il, kv_slot, mode, false,
+            )?;
         }
-        hc_combine(gpu, kernels, weights, scratch)?;
-        hc_mix(gpu, kernels, weights, scratch, il, "ffn")?;
-        moe_step(gpu, kernels, weights, scratch, il)?;
-        hc_combine(gpu, kernels, weights, scratch)?;
     }
     hc_mix_final(gpu, kernels, weights, scratch)?;
     kernels.q8_gemv(
@@ -646,6 +831,135 @@ fn enqueue_token_body(
         &mut scratch.logits,
         (a.n_embd / 32) as u32,
     )?;
+    Ok(())
+}
+
+/// Enqueue one select-regime segment graph body. `qsa` is the ordered list of
+/// QSA layers; segment `seg` starts either at the token start (seg 0) or with
+/// the selected attention of `qsa[seg - 1]`, and ends at `qsa[seg]`'s
+/// pre-attention work (or the output head after the last QSA layer).
+#[allow(clippy::too_many_arguments)]
+fn enqueue_segment_body(
+    gpu: &Gpu,
+    kernels: &NvKernels,
+    weights: &NvWeights,
+    scratch: &mut Scratch,
+    sess: &mut NvSession,
+    seg: usize,
+    qsa: &[usize],
+    pos: usize,
+) -> R<()> {
+    let a = &weights.arch;
+    let n_qsa = qsa.len();
+    if seg == 0 {
+        enqueue_embed_hc(gpu, kernels, weights, scratch)?;
+        let first = qsa[0];
+        for il in 0..first {
+            if !a.recurrent[il] {
+                return Err(ModelError(format!(
+                    "segment 0 expected recurrent layers before QSA layer, got layer {il}"
+                )));
+            }
+            gdn_layer(
+                gpu,
+                kernels,
+                weights,
+                scratch,
+                sess,
+                il,
+                ssm_slot_before(a, il),
+                pos,
+            )?;
+        }
+        let (kv_slot, idx_slot) = attn_slots_before(a, first);
+        attn_pre(
+            gpu,
+            kernels,
+            weights,
+            scratch,
+            sess,
+            first,
+            kv_slot,
+            idx_slot,
+            pos,
+            StepMode::CaptureSelect,
+            true,
+        )?;
+        return Ok(());
+    }
+    let prev = qsa[seg - 1];
+    let (prev_kv, _) = attn_slots_before(a, prev);
+    attn_post(
+        gpu,
+        kernels,
+        weights,
+        scratch,
+        sess,
+        prev,
+        prev_kv,
+        StepMode::CaptureSelect,
+        true,
+    )?;
+    if seg < n_qsa {
+        let cur = qsa[seg];
+        for il in prev + 1..cur {
+            if !a.recurrent[il] {
+                return Err(ModelError(format!(
+                    "segment {seg} expected recurrent layers before QSA layer, got layer {il}"
+                )));
+            }
+            gdn_layer(
+                gpu,
+                kernels,
+                weights,
+                scratch,
+                sess,
+                il,
+                ssm_slot_before(a, il),
+                pos,
+            )?;
+        }
+        let (kv_slot, idx_slot) = attn_slots_before(a, cur);
+        attn_pre(
+            gpu,
+            kernels,
+            weights,
+            scratch,
+            sess,
+            cur,
+            kv_slot,
+            idx_slot,
+            pos,
+            StepMode::CaptureSelect,
+            true,
+        )?;
+    } else {
+        for il in prev + 1..a.n_layer {
+            if !a.recurrent[il] {
+                return Err(ModelError(format!(
+                    "final segment expected recurrent layers after last QSA layer, got layer {il}"
+                )));
+            }
+            gdn_layer(
+                gpu,
+                kernels,
+                weights,
+                scratch,
+                sess,
+                il,
+                ssm_slot_before(a, il),
+                pos,
+            )?;
+        }
+        hc_mix_final(gpu, kernels, weights, scratch)?;
+        kernels.q8_gemv(
+            gpu,
+            weights.resident("output.weight")?,
+            &scratch.mixed,
+            &mut scratch.logits,
+            (a.n_embd / 32) as u32,
+        )?;
+    }
     Ok(())
 }
 
@@ -1041,17 +1355,37 @@ fn gdn_step(
     Ok(())
 }
 
-/// Attention token mixer; writes `scratch.block_out`.
-///
-/// Below `width` cached cells the QSA selection covers every causal cell, so the
-/// dense path runs (identical arithmetic to sparse attention over all cells). Past
-/// it the indexer runs: raw key stored, block pooled when complete, query projected
-/// and normalised, blocks scored on device, and the top-`width` cells chosen on the
-/// host with the shared `qsa_select` ordering, then handed to the attention kernel
-/// as a cell list. The score fetch is event-gated and overlapped with the q/k/v
-/// projections, the same way `moe_step` overlaps the router selection.
+/// GDN layer: PLE (if any), HC mix, delta-rule recurrence, HC combine, FFN
+/// HC mix, MoE, HC combine. Writes the layer's residual update in place.
 #[allow(clippy::too_many_arguments)]
-fn attn_step(
+fn gdn_layer(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    sess: &mut NvSession,
+    il: usize,
+    ssm_slot: usize,
+    pos: usize,
+) -> R<()> {
+    if w.arch.ple_layers.contains(&il) {
+        ple_kernels(gpu, k, w, s, sess)?;
+    }
+    hc_mix(gpu, k, w, s, il, "attn")?;
+    gdn_step(gpu, k, w, s, sess, il, ssm_slot, pos)?;
+    hc_combine(gpu, k, w, s)?;
+    hc_mix(gpu, k, w, s, il, "ffn")?;
+    moe_step(gpu, k, w, s, il)?;
+    hc_combine(gpu, k, w, s)?;
+    Ok(())
+}
+
+/// Attention layer pre-selection half: PLE (if any), HC mix, indexer key
+/// store/pool/score, q/k/v projections, qk_prep and KV append. Writes the
+/// attention/q/k/v/QSA buffers; the selected attention + residual update is
+/// `attn_post`, with host QSA cell selection between them when select is true.
+#[allow(clippy::too_many_arguments)]
+fn attn_pre(
     gpu: &Gpu,
     k: &NvKernels,
     w: &NvWeights,
@@ -1062,6 +1396,7 @@ fn attn_step(
     idx_slot: usize,
     pos: usize,
     mode: StepMode,
+    select: bool,
 ) -> R<()> {
     let a = &w.arch;
     let b = format!("blk.{il}.");
@@ -1076,12 +1411,20 @@ fn attn_step(
             "selection width {width} exceeds the kernel bound {MAX_DENSE_CELLS}"
         )));
     }
-    let select = mode == StepMode::Eager && ratio > 0 && n_cached > width;
     if ratio == 0 && n_cached > MAX_DENSE_CELLS {
         return Err(ModelError(format!(
             "layer {il} has no indexer (compress ratio 0) and {n_cached} cells > {MAX_DENSE_CELLS}"
         )));
     }
+    if mode == StepMode::CaptureSelect && ratio == 0 {
+        return Err(ModelError(format!(
+            "layer {il} has no indexer for select-regime graph"
+        )));
+    }
+    if a.ple_layers.contains(&il) {
+        ple_kernels(gpu, k, w, s, sess)?;
+    }
+    hc_mix(gpu, k, w, s, il, "attn")?;
 
     // ---- indexer: key store + block pooling (needed from the first token) ----
     if ratio > 0 {
@@ -1094,57 +1437,43 @@ fn attn_step(
             &mut s.idx_k,
             a.n_embd as u32,
         )?;
-        if mode == StepMode::CaptureDense {
-            // graph-captured dense sequence: fixed-argument, state-driven kernels
-            let (keys_buf, blocks_buf) = &mut sess.indexer[idx_slot];
-            k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, dim as u32)?;
-            k.indexer_pool_state(
-                gpu,
-                keys_buf,
-                k_norm,
-                blocks_buf,
-                &s.state,
-                ratio as u32,
-                width as u32,
-                0,
-                dim as u32,
-                a.rms_eps,
-                w.theta_scale,
-                a.rope_dim_count as u32,
-            )?;
-        } else {
-            let (keys, blocks) = &sess.indexer[idx_slot];
-            // store the raw key at `pos` (no norm, no rope - the reference caches it raw)
-            unsafe {
-                cuda_core::memory::memcpy_dtod_async(
-                    keys.cu_deviceptr() + (pos * dim * 4) as u64,
-                    s.idx_k.cu_deviceptr(),
-                    dim * 4,
-                    gpu.stream.cu_stream(),
-                )
-            }
-            .map_err(|e| ModelError(format!("indexer key store: {e:?}")))?;
-            // a block that just completed is pooled once, into blocks[n_full - 1]
-            if n_cached.is_multiple_of(ratio) {
-                let blk = n_cached / ratio - 1;
-                k.indexer_pool(
+        match mode {
+            StepMode::CaptureDense => {
+                // graph-captured dense sequence: fixed-argument, state-driven kernels
+                let (keys_buf, blocks_buf) = &mut sess.indexer[idx_slot];
+                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, dim as u32)?;
+                k.indexer_pool_state(
                     gpu,
-                    keys,
+                    keys_buf,
                     k_norm,
-                    blocks.cu_deviceptr() + (blk * dim * 4) as u64,
-                    dim,
-                    (n_cached - ratio) as u32,
-                    n_cached as u32,
+                    blocks_buf,
+                    &s.state,
+                    ratio as u32,
+                    width as u32,
+                    0,
                     dim as u32,
                     a.rms_eps,
                     w.theta_scale,
                     a.rope_dim_count as u32,
-                    (blk * ratio) as u32,
                 )?;
             }
-
-            // ---- query + block scoring, only once selection is actually needed ----
-            if select {
+            StepMode::CaptureSelect => {
+                let (keys_buf, blocks_buf) = &mut sess.indexer[idx_slot];
+                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, dim as u32)?;
+                k.indexer_pool_state(
+                    gpu,
+                    keys_buf,
+                    k_norm,
+                    blocks_buf,
+                    &s.state,
+                    ratio as u32,
+                    width as u32,
+                    0,
+                    dim as u32,
+                    a.rms_eps,
+                    w.theta_scale,
+                    a.rope_dim_count as u32,
+                )?;
                 let q_norm = w.resident_f32(&format!("{b}indexer.q_norm.weight"))?;
                 k.bf16_gemv(
                     gpu,
@@ -1153,8 +1482,6 @@ fn attn_step(
                     &mut s.idx_q,
                     a.n_embd as u32,
                 )?;
-                // 4 rows of indexer_dim: rms_norm derives rows from len/n, rope from
-                // len/head_dim, so both existing kernels serve the query unchanged
                 k.rms_norm(gpu, &s.idx_q, q_norm, &mut s.idx_qn, dim as u32, a.rms_eps)?;
                 k.rope(
                     gpu,
@@ -1164,50 +1491,128 @@ fn attn_step(
                     &s.state,
                     w.theta_scale,
                 )?;
-                // the partial tail block gets a row too (slot n_full, reused by the
-                // block that matures on the next multiple of the ratio)
-                let n_full = n_cached / ratio;
-                if !n_cached.is_multiple_of(ratio) {
+                k.indexer_pool_state(
+                    gpu,
+                    keys_buf,
+                    k_norm,
+                    blocks_buf,
+                    &s.state,
+                    ratio as u32,
+                    width as u32,
+                    1,
+                    dim as u32,
+                    a.rms_eps,
+                    w.theta_scale,
+                    a.rope_dim_count as u32,
+                )?;
+                k.indexer_score_state(
+                    gpu,
+                    blocks_buf,
+                    &s.idx_qn,
+                    &mut s.scores,
+                    &s.state,
+                    ratio as u32,
+                    a.indexer_n_heads as u32,
+                    dim as u32,
+                )?;
+            }
+            StepMode::Eager => {
+                let (keys, blocks) = &sess.indexer[idx_slot];
+                // store the raw key at `pos` (no norm, no rope - the reference caches it raw)
+                unsafe {
+                    cuda_core::memory::memcpy_dtod_async(
+                        keys.cu_deviceptr() + (pos * dim * 4) as u64,
+                        s.idx_k.cu_deviceptr(),
+                        dim * 4,
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("indexer key store: {e:?}")))?;
+                // a block that just completed is pooled once, into blocks[n_full - 1]
+                if n_cached.is_multiple_of(ratio) {
+                    let blk = n_cached / ratio - 1;
                     k.indexer_pool(
                         gpu,
                         keys,
                         k_norm,
-                        blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
+                        blocks.cu_deviceptr() + (blk * dim * 4) as u64,
                         dim,
-                        (n_full * ratio) as u32,
+                        (n_cached - ratio) as u32,
                         n_cached as u32,
                         dim as u32,
                         a.rms_eps,
                         w.theta_scale,
                         a.rope_dim_count as u32,
-                        (n_full * ratio) as u32,
+                        (blk * ratio) as u32,
                     )?;
                 }
-                let nb_blocks = n_cached.div_ceil(ratio);
-                k.indexer_score(
-                    gpu,
-                    blocks.cu_deviceptr(),
-                    blocks.len(),
-                    &s.idx_qn,
-                    &mut s.scores,
-                    nb_blocks as u32,
-                    a.indexer_n_heads as u32,
-                    dim as u32,
-                )?;
-                // async D2H: the q/k/v projections below keep the GPU busy while the
-                // scores travel, and the host does not touch them until the event
-                unsafe {
-                    cuda_core::memory::memcpy_dtoh_async(
-                        s.scores_pinned.as_mut_ptr(),
-                        s.scores.cu_deviceptr(),
-                        nb_blocks * 4,
-                        gpu.stream.cu_stream(),
-                    )
+
+                // ---- query + block scoring, only once selection is actually needed ----
+                if select {
+                    let q_norm = w.resident_f32(&format!("{b}indexer.q_norm.weight"))?;
+                    k.bf16_gemv(
+                        gpu,
+                        w.resident(&format!("{b}indexer.q_proj.weight"))?,
+                        &s.mixed,
+                        &mut s.idx_q,
+                        a.n_embd as u32,
+                    )?;
+                    // 4 rows of indexer_dim: rms_norm derives rows from len/n, rope from
+                    // len/head_dim, so both existing kernels serve the query unchanged
+                    k.rms_norm(gpu, &s.idx_q, q_norm, &mut s.idx_qn, dim as u32, a.rms_eps)?;
+                    k.rope(
+                        gpu,
+                        &mut s.idx_qn,
+                        dim as u32,
+                        a.rope_dim_count as u32,
+                        &s.state,
+                        w.theta_scale,
+                    )?;
+                    // the partial tail block gets a row too (slot n_full, reused by the
+                    // block that matures on the next multiple of the ratio)
+                    let n_full = n_cached / ratio;
+                    if !n_cached.is_multiple_of(ratio) {
+                        k.indexer_pool(
+                            gpu,
+                            keys,
+                            k_norm,
+                            blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
+                            dim,
+                            (n_full * ratio) as u32,
+                            n_cached as u32,
+                            dim as u32,
+                            a.rms_eps,
+                            w.theta_scale,
+                            a.rope_dim_count as u32,
+                            (n_full * ratio) as u32,
+                        )?;
+                    }
+                    let nb_blocks = n_cached.div_ceil(ratio);
+                    k.indexer_score(
+                        gpu,
+                        blocks.cu_deviceptr(),
+                        blocks.len(),
+                        &s.idx_qn,
+                        &mut s.scores,
+                        nb_blocks as u32,
+                        a.indexer_n_heads as u32,
+                        dim as u32,
+                    )?;
+                    // async D2H: the q/k/v projections below keep the GPU busy while the
+                    // scores travel, and the host does not touch them until the event
+                    unsafe {
+                        cuda_core::memory::memcpy_dtoh_async(
+                            s.scores_pinned.as_mut_ptr(),
+                            s.scores.cu_deviceptr(),
+                            nb_blocks * 4,
+                            gpu.stream.cu_stream(),
+                        )
+                    }
+                    .map_err(|e| ModelError(format!("qsa score d2h: {e:?}")))?;
+                    s.scores_event
+                        .record(&gpu.stream)
+                        .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
                 }
-                .map_err(|e| ModelError(format!("qsa score d2h: {e:?}")))?;
-                s.scores_event
-                    .record(&gpu.stream)
-                    .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
             }
         }
     }
@@ -1264,48 +1669,78 @@ fn attn_step(
         a.n_head_kv as u32,
         a.head_dim as u32,
     )?;
+    Ok(())
+}
 
-    // ---- select the cells, then attend ----
-    let mut n_attend = n_cached;
-    if select {
-        // the scores D2H was recorded before the projections were queued, so this
-        // wait is normally already satisfied
-        // the host needs the block scores to select cells, so this layer is a
-        // real host/device round trip; the wait services the expert cache
-        // meanwhile, so a MoE miss earlier in the token cannot deadlock it
-        w.wait_event(&s.scores_event)?;
-        let nb_blocks = n_cached.div_ceil(ratio);
-        let host = &mut s.scores_host;
-        host.clear();
-        host.extend_from_slice(&s.scores_pinned.as_slice()[..nb_blocks]);
-        if !n_cached.is_multiple_of(ratio) {
-            // the reference's +1e9 tail-block bias, as an f32 add on the last block
-            let last = host.len() - 1;
-            host[last] += 1e9f32;
-        }
-        let sel = qsa_select::cells_from_blocks(host, ratio, n_cached, width);
-        if sel.len() != width {
-            return Err(ModelError(format!(
-                "qsa selection returned {} cells, expected {width}",
-                sel.len()
-            )));
-        }
-        note_selection(host, &sel, ratio);
-        qsa_select::dump_selection(pos, n_cached, host, &sel);
-        // pinned upload of the cell list; the compute stream orders it before the
-        // attention kernel that reads it
-        s.cells_pinned.as_mut_slice()[..width].copy_from_slice(&sel);
-        unsafe {
-            cuda_core::memory::memcpy_htod_async(
-                s.cells.cu_deviceptr(),
-                s.cells_pinned.as_ptr(),
-                width * 4,
-                gpu.stream.cu_stream(),
-            )
-        }
-        .map_err(|e| ModelError(format!("qsa cells h2d: {e:?}")))?;
-        n_attend = width;
+/// Host QSA cell selection between `attn_pre` and `attn_post`: waits for the
+/// block scores, selects the cells, and uploads the fixed-width cell list.
+fn host_select_cells(gpu: &Gpu, w: &NvWeights, s: &mut Scratch, pos: usize, il: usize) -> R<()> {
+    let a = &w.arch;
+    let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+    if ratio == 0 {
+        return Err(ModelError(format!(
+            "host_select_cells: layer {il} has no indexer"
+        )));
     }
+    let width = a.indexer_top_k + ratio - 1;
+    let n_cached = pos + 1;
+    // the host needs the block scores to select cells, so this layer is a
+    // real host/device round trip; the wait services the expert cache
+    // meanwhile, so a MoE miss earlier in the token cannot deadlock it
+    w.wait_event(&s.scores_event)?;
+    let nb_blocks = n_cached.div_ceil(ratio);
+    let host = &mut s.scores_host;
+    host.clear();
+    host.extend_from_slice(&s.scores_pinned.as_slice()[..nb_blocks]);
+    if !n_cached.is_multiple_of(ratio) {
+        // the reference's +1e9 tail-block bias, as an f32 add on the last block
+        let last = host.len() - 1;
+        host[last] += 1e9f32;
+    }
+    let sel = qsa_select::cells_from_blocks(host, ratio, n_cached, width);
+    if sel.len() != width {
+        return Err(ModelError(format!(
+            "qsa selection returned {} cells, expected {width}",
+            sel.len()
+        )));
+    }
+    note_selection(host, &sel, ratio);
+    qsa_select::dump_selection(pos, n_cached, host, &sel);
+    // pinned upload of the cell list; the compute stream orders it before the
+    // attention kernel that reads it
+    s.cells_pinned.as_mut_slice()[..width].copy_from_slice(&sel);
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            s.cells.cu_deviceptr(),
+            s.cells_pinned.as_ptr(),
+            width * 4,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("qsa cells h2d: {e:?}")))?;
+    Ok(())
+}
+
+/// Attention layer post-selection half: attention over the selected cells (or
+/// dense cells when `select` is false), output projection, HC combine and FFN.
+#[allow(clippy::too_many_arguments)]
+fn attn_post(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    sess: &mut NvSession,
+    il: usize,
+    kv_slot: usize,
+    _mode: StepMode,
+    select: bool,
+) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+    let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+    let width = a.indexer_top_k + ratio.saturating_sub(1);
+    let n_attend = if select { width as u32 } else { 0u32 };
+    let (kbuf, vbuf) = &mut sess.kv[kv_slot];
     let cell_buf = if select { &s.cells } else { &s.cells_empty };
     k.attend_dense(
         gpu,
@@ -1315,7 +1750,7 @@ fn attn_step(
         cell_buf,
         &mut s.attn_gated,
         &s.state,
-        n_attend as u32,
+        n_attend,
         a.n_head as u32,
         a.n_head_kv as u32,
         a.gqa_group as u32,
@@ -1329,6 +1764,10 @@ fn attn_step(
         &mut s.block_out,
         (a.head_dim * a.n_head / 32) as u32,
     )?;
+    hc_combine(gpu, k, w, s)?;
+    hc_mix(gpu, k, w, s, il, "ffn")?;
+    moe_step(gpu, k, w, s, il)?;
+    hc_combine(gpu, k, w, s)?;
     Ok(())
 }
 
