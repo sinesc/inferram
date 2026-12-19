@@ -277,6 +277,15 @@ fetch("/v1/models").then(r => r.json()).then(j => {
   const id = j?.data?.[0]?.id;
   if (id) document.getElementById("model-stat").textContent = id;
 }).catch(() => {});
+
+// seed the controls from the server's launch defaults, if reachable
+fetch("/v1/defaults").then(r => r.json()).then(d => {
+  if (typeof d.temperature === "number") document.getElementById("temp").value = d.temperature;
+  if (typeof d.top_p === "number") document.getElementById("top-p").value = d.top_p;
+  if (typeof d.top_k === "number") document.getElementById("top-k").value = d.top_k;
+  if (typeof d.max_tokens === "number") document.getElementById("max-tokens").value = d.max_tokens;
+  if (typeof d.enable_thinking === "boolean") document.getElementById("thinking").checked = d.enable_thinking;
+}).catch(() => {});
 </script>
 </body>
 </html>

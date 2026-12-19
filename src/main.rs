@@ -36,7 +36,7 @@ fn main() -> ExitCode {
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
             eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N] [--prefill-batch N] [--threads N]");
             eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--threads N] [--quiet]");
-            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--threads N] [--model NAME] [--no-prefix-cache]");
+            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--threads N] [--model NAME] [--no-prefix-cache] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--enable-thinking B] [--effort L] [--preserve-thinking B]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -64,6 +64,9 @@ fn main() -> ExitCode {
             eprintln!("              with optional --tools, same options as tokenize");
             eprintln!("  serve       OpenAI-compatible HTTP server + embedded web UI at /");
             eprintln!("              (/v1/models, /v1/chat/completions, /v1/completions, /health)");
+            eprintln!("              --temp/--top-k/--top-p/--max-tokens/--enable-thinking/");
+            eprintln!("              --effort/--preserve-thinking set per-request defaults;");
+            eprintln!("              a request that sends the field overrides them.");
             eprintln!();
             eprintln!("  --backend selects the compute backend (default cpu). The nvidia");
             eprintln!("  backend needs a build with --features nvidia and a CUDA GPU.");
@@ -934,6 +937,19 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
     let mut threads: Option<usize> = None;
     let mut prefix_cache = true;
+    // sampling/thinking defaults (per-request fields override these)
+    let mut temp: f32 = 0.0;
+    let mut top_k: usize = 0;
+    let mut top_p: f32 = 1.0;
+    let mut max_tokens: usize = 256;
+    let mut enable_thinking: Option<bool> = None;
+    let mut effort: Option<String> = None;
+    let mut preserve_thinking: Option<bool> = None;
+    // no CLI flag for the seed: a launch-wide default is a reproducibility hook
+    let seed: u64 = std::env::var("INFERRAM_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     let mut i = 0;
     while i < args.len() {
@@ -1005,6 +1021,55 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 }
             },
             "--no-prefix-cache" => prefix_cache = false,
+            "--temp" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(t) => temp = t,
+                None => {
+                    eprintln!("ERROR: --temp expects a float");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--top-k" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(k) => top_k = k,
+                None => {
+                    eprintln!("ERROR: --top-k expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--top-p" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(p) => top_p = p,
+                None => {
+                    eprintln!("ERROR: --top-p expects a float");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--max-tokens" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => max_tokens = n,
+                None => {
+                    eprintln!("ERROR: --max-tokens expects an integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--enable-thinking" => {
+                enable_thinking = Some(match next(&mut i).as_deref() {
+                    Some("true") | Some("1") => true,
+                    Some("false") | Some("0") => false,
+                    _ => {
+                        eprintln!("ERROR: --enable-thinking expects true/false");
+                        return ExitCode::FAILURE;
+                    }
+                })
+            }
+            "--effort" => effort = next(&mut i),
+            "--preserve-thinking" => {
+                preserve_thinking = Some(match next(&mut i).as_deref() {
+                    Some("true") | Some("1") => true,
+                    Some("false") | Some("0") => false,
+                    _ => {
+                        eprintln!("ERROR: --preserve-thinking expects true/false");
+                        return ExitCode::FAILURE;
+                    }
+                })
+            }
             _ => {
                 eprintln!("serve: unknown argument {}", a);
                 return ExitCode::FAILURE;
@@ -1020,6 +1085,25 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // a bad default persists for every request, so reject it at launch
+    if temp.is_nan() || temp < 0.0 {
+        eprintln!("serve: --temp must be >= 0 (0 = greedy)");
+        return ExitCode::FAILURE;
+    }
+    if !(0.0..=1.0).contains(&top_p) {
+        eprintln!("serve: --top-p must be between 0 and 1");
+        return ExitCode::FAILURE;
+    }
+    if max_tokens == 0 {
+        eprintln!("serve: --max-tokens must be >= 1");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) =
+        inferram::template::normalize_thinking_controls(enable_thinking, effort.as_deref())
+    {
+        eprintln!("serve: {}", e);
+        return ExitCode::FAILURE;
+    }
     if let Some(n) = threads {
         inferram::pool::set_pool_size(n);
     }
@@ -1065,8 +1149,15 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         port,
         model_name,
         ctx,
-        max_tokens_default: 256,
+        max_tokens_default: max_tokens,
         prefix_cache,
+        temperature: temp,
+        top_k,
+        top_p,
+        seed,
+        enable_thinking,
+        reasoning_effort: effort,
+        preserve_thinking,
     };
     if let Err(e) = inferram::server::run(cfg, model, tok) {
         eprintln!("ERROR: server: {}", e);

@@ -41,10 +41,28 @@ inferram serve --weights <trunk.gguf> [--engram <engram.gguf>] [options]
 | `--port <P>` | `8080` | Port to bind. |
 | `--model <NAME>` | `qwen4-35b-a3b-ud-q4_k_m` | Model name reported by the API. |
 | `--no-prefix-cache` | off | Disable the session prefix cache (each request replays the whole prompt from scratch instead of reusing a prior turn's state). |
+| `--temp <T>` | `0.0` | Default temperature for requests that omit `temperature`. `0` = greedy. Must be `>= 0`. |
+| `--top-k <K>` | `0` | Default top-k sampling; `0` disables. |
+| `--top-p <P>` | `1.0` | Default top-p (nucleus) sampling; `1.0` disables. Must be in `[0, 1]`. |
+| `--max-tokens <N>` | `256` | Default completion budget when a request omits `max_tokens`/`max_completion_tokens`. Must be `>= 1`. |
+| `--enable-thinking true\|false` | *(template default)* | Default thinking mode for chat requests (overridden by `chat_template_kwargs.enable_thinking`). |
+| `--effort <LEVEL>` | *(template default)* | Default reasoning effort, one of `xhigh`/`high`/`low`/`off` (overridden by `chat_template_kwargs.reasoning_effort`). |
+| `--preserve-thinking true\|false` | `true` | Default: keep prior thinking blocks in the conversation history (overridden by `chat_template_kwargs.preserve_thinking`). |
 
 Plus all [common arguments](#common-arguments).
 
-Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (SSE
+**Defaults and precedence:** the sampling and thinking arguments above set the
+values used when a request does not send the corresponding field
+(`temperature`, `top_k`, `top_p`, `max_tokens`, `chat_template_kwargs.*`); a
+request that does send it overrides the default. Bad launch values are rejected
+at startup (`--temp < 0`, `--top-p` outside `[0, 1]`, `--max-tokens 0`,
+`--effort` not a known level, or an `--enable-thinking`/`--effort` conflict).
+The RNG seed is not a launch flag: a request can send `seed`, and
+`INFERRAM_SEED` (debug/test, see
+[dev/doc/env-vars.md](../dev/doc/env-vars.md)) pins the server-wide default.
+
+Endpoints: `GET /health`, `GET /v1/models`, `GET /v1/defaults` (the effective
+launch defaults, used by the web UI), `POST /v1/chat/completions` (SSE
 streaming + JSON), `POST /v1/completions`, and `GET /` for the chat UI.
 
 ## generate

@@ -358,7 +358,7 @@ fn content_segments(content: Option<&Content>) -> Vec<Segment> {
 
 /// (enable_thinking, reasoning_effort) -> effective effort, or an error on
 /// conflict. Mirrors the reference THINKING_MAPPING.
-fn normalize_thinking_controls(
+pub fn normalize_thinking_controls(
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
 ) -> Result<String, TemplateError> {

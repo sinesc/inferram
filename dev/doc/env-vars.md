@@ -21,6 +21,7 @@ which GPU the `nvidia` backend uses, e.g. `CUDA_VISIBLE_DEVICES=1`.
 | `INFERRAM_GDN_WY=0` | Disable the WY-form chunked GDN path (falls back to the per-token path). Verification aid; the WY path is not bit-identical to per-token. |
 | `INFERRAM_NVIDIA_GRAPH=0` | Disable CUDA graph capture/replay (eager control path). |
 | `INFERRAM_MOE_CPU_DEBUG=1` | Log MoE CPU-share counts and timings. |
+| `INFERRAM_SEED=<N>` | Default RNG seed for `serve` (reproducibility hook; default `0`). A per-request `seed` field still overrides it. There is deliberately no `--seed` CLI flag. |
 | `INFERRAM_NVIDIA_NOWAIT=1` | Skip the MoE wait budget in the expert cache (debug). |
 
 ## Performance tuning (advanced, nvidia backend)

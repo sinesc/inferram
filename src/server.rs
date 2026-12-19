@@ -41,6 +41,14 @@ pub struct ServerConfig {
     pub max_tokens_default: usize,
     /// session prefix cache (reused across requests); `--no-prefix-cache` turns it off
     pub prefix_cache: bool,
+    // server-launch defaults; a request field overrides each of these
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub seed: u64,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub preserve_thinking: Option<bool>,
 }
 
 // ---- job plumbing ---------------------------------------------------------------------
@@ -387,6 +395,37 @@ fn tool_choice_drops_tools(body: &Value) -> Result<bool, (u16, String)> {
     }
 }
 
+/// `(enable_thinking, reasoning_effort, preserve_thinking)`.
+type ThinkingOpts = (Option<bool>, Option<String>, Option<bool>);
+
+/// Resolve the thinking options for a chat request: `chat_template_kwargs` win,
+/// the server defaults fill the gaps. The (enable_thinking, effort) pair is
+/// validated by the template, so a conflict becomes a 400 downstream.
+fn resolve_thinking(body: &Value, cfg: &ServerConfig) -> Result<ThinkingOpts, (u16, String)> {
+    let kws = body.get("chat_template_kwargs");
+    let kw = |key: &str| -> Option<Value> {
+        kws.and_then(|k| k.get(key))
+            .filter(|v| !v.is_null())
+            .cloned()
+    };
+    let enable_thinking = match kw("enable_thinking") {
+        Some(Value::Bool(b)) => Some(b),
+        Some(_) => return Err((400, "enable_thinking must be a boolean".into())),
+        None => cfg.enable_thinking,
+    };
+    let reasoning_effort = match kw("reasoning_effort") {
+        Some(Value::String(s)) => Some(s),
+        Some(_) => return Err((400, "reasoning_effort must be a string".into())),
+        None => cfg.reasoning_effort.clone(),
+    };
+    let preserve_thinking = match kw("preserve_thinking") {
+        Some(Value::Bool(b)) => Some(b),
+        Some(_) => return Err((400, "preserve_thinking must be a boolean".into())),
+        None => cfg.preserve_thinking,
+    };
+    Ok((enable_thinking, reasoning_effort, preserve_thinking))
+}
+
 /// One OpenAI `tool_calls` entry. `arguments` is the string-JSON contract;
 /// `py_json` renders it byte-identically to how the template re-renders the
 /// call when the client echoes it back.
@@ -486,16 +525,16 @@ fn job_params(body: &Value, cfg: &ServerConfig) -> Result<JobParams, (u16, Strin
             .get("stream")
             .and_then(|s| s.as_bool())
             .unwrap_or(false),
-        temperature: num_field(body, "temperature", 0.0)? as f32,
-        top_k: int_field(body, "top_k", 0)? as usize,
-        top_p: num_field(body, "top_p", 1.0)? as f32,
+        temperature: num_field(body, "temperature", cfg.temperature as f64)? as f32,
+        top_k: int_field(body, "top_k", cfg.top_k as u64)? as usize,
+        top_p: num_field(body, "top_p", cfg.top_p as f64)? as f32,
         max_tokens: max_tokens_field(body, cfg)?,
         stop: parse_stop(body.get("stop")),
         seed: body
             .get("seed")
             .filter(|v| !v.is_null())
             .and_then(|v| v.as_u64())
-            .unwrap_or(0),
+            .unwrap_or(cfg.seed),
     })
 }
 
@@ -655,6 +694,20 @@ fn serve_connection(
             });
             return respond_json(&mut stream, 200, &body);
         }
+        ("GET", "/v1/defaults") => {
+            // effective launch defaults; the web UI seeds its controls from this
+            let body = json!({
+                "temperature": cfg.temperature,
+                "top_k": cfg.top_k,
+                "top_p": cfg.top_p,
+                "seed": cfg.seed,
+                "max_tokens": cfg.max_tokens_default,
+                "enable_thinking": cfg.enable_thinking,
+                "reasoning_effort": cfg.reasoning_effort,
+                "preserve_thinking": cfg.preserve_thinking,
+            });
+            return respond_json(&mut stream, 200, &body);
+        }
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {}
         ("GET", _) => {
             let body = error_body("not found");
@@ -722,33 +775,19 @@ fn serve_connection(
                 }
             }
         }
-        let kws = body.get("chat_template_kwargs");
-        let kw = |key: &str| -> Option<Value> {
-            kws.and_then(|k| k.get(key))
-                .filter(|v| !v.is_null())
-                .cloned()
-        };
-        let enable_thinking = match kw("enable_thinking") {
-            Some(Value::Bool(b)) => Some(b),
-            Some(_) => {
-                let body = error_body("enable_thinking must be a boolean");
-                return respond_json(&mut stream, 400, &body);
-            }
-            None => None,
-        };
-        let reasoning_effort = match kw("reasoning_effort") {
-            Some(Value::String(s)) => Some(s),
-            Some(_) => {
-                let body = error_body("reasoning_effort must be a string");
-                return respond_json(&mut stream, 400, &body);
-            }
-            None => None,
-        };
+        let (enable_thinking, reasoning_effort, preserve_thinking) =
+            match resolve_thinking(&body, cfg) {
+                Ok(v) => v,
+                Err((code, msg)) => {
+                    let body = error_body(&msg);
+                    return respond_json(&mut stream, code, &body);
+                }
+            };
         let opts = ChatOpts {
             add_generation_prompt: true,
             enable_thinking,
             reasoning_effort,
-            preserve_thinking: None,
+            preserve_thinking,
         };
         let segs = match template::build_segments(&messages, tools.as_deref(), &opts) {
             Ok(s) => s,
@@ -1214,6 +1253,13 @@ mod tests {
             ctx,
             max_tokens_default: 256,
             prefix_cache: true,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+            enable_thinking: None,
+            reasoning_effort: None,
+            preserve_thinking: None,
         }
     }
 
@@ -1317,5 +1363,77 @@ mod tests {
         // follow-up chunks carry no id/type/name (clients merge by index)
         assert!(v.get("id").is_none());
         assert!(v["function"].get("name").is_none());
+    }
+
+    fn defaults_cfg() -> ServerConfig {
+        ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            model_name: "test".into(),
+            ctx: 16384,
+            max_tokens_default: 256,
+            prefix_cache: true,
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            seed: 7,
+            enable_thinking: None,
+            reasoning_effort: None,
+            preserve_thinking: None,
+        }
+    }
+
+    #[test]
+    fn job_params_use_server_defaults_when_request_omits_them() {
+        let c = defaults_cfg();
+        let p = job_params(&json!({}), &c).unwrap();
+        assert_eq!(p.temperature, 0.8);
+        assert_eq!(p.top_k, 40);
+        assert_eq!(p.top_p, 0.95);
+        assert_eq!(p.seed, 7);
+        assert_eq!(p.max_tokens, 256);
+    }
+
+    #[test]
+    fn job_params_request_overrides_server_defaults() {
+        let c = defaults_cfg();
+        let p = job_params(
+            &json!({"temperature": 0.2, "top_k": 5, "top_p": 0.5, "seed": 3, "max_tokens": 64}),
+            &c,
+        )
+        .unwrap();
+        assert_eq!(p.temperature, 0.2);
+        assert_eq!(p.top_k, 5);
+        assert_eq!(p.top_p, 0.5);
+        assert_eq!(p.seed, 3);
+        assert_eq!(p.max_tokens, 64);
+    }
+
+    #[test]
+    fn resolve_thinking_merges_request_over_server_defaults() {
+        let mut c = defaults_cfg();
+        c.enable_thinking = Some(false);
+        c.reasoning_effort = Some("low".into());
+        c.preserve_thinking = Some(true);
+        // request omits everything -> server defaults
+        assert_eq!(
+            resolve_thinking(&json!({}), &c).unwrap(),
+            (Some(false), Some("low".to_string()), Some(true))
+        );
+        // request overrides enable_thinking + preserve_thinking, effort stays
+        let (et, re, pt) = resolve_thinking(
+            &json!({"chat_template_kwargs": {"enable_thinking": true, "preserve_thinking": false}}),
+            &c,
+        )
+        .unwrap();
+        assert_eq!(et, Some(true));
+        assert_eq!(re, Some("low".to_string()));
+        assert_eq!(pt, Some(false));
+        // wrong type -> 400
+        assert!(resolve_thinking(
+            &json!({"chat_template_kwargs": {"enable_thinking": "yes"}}),
+            &c
+        )
+        .is_err());
     }
 }
