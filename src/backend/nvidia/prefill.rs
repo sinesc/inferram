@@ -31,6 +31,14 @@ use crate::backend::R;
 /// `const TT` in `nv-kernels/src/lib.rs`.
 pub(crate) const MOE_PREFILL_TILE: usize = 4;
 
+/// Tokens per weight pass in the int8 tensor-core grouped kernels. Must match
+/// `const TC_TT` in `nv-kernels/src/lib.rs`.
+pub(crate) const MOE_PREFILL_TILE_TC: usize = 16;
+
+/// Smallest prefill chunk that uses the tensor-core grouped MoE kernels. Below
+/// this the scalar T4 path stays bit-identical and avoids padded TC tiles.
+const MOE_PREFILL_TC_MIN_BT: usize = 32;
+
 /// Expert groups per launch batch while a wave's missing experts upload.
 /// Smaller batches start compute sooner and overlap more of the link transfer;
 /// larger batches reduce launch count. 8 measured best (see plan Results).
@@ -114,7 +122,8 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + 2 * a.n_ff_shexp                          // g_sh, u_sh
         + a.n_embd                                  // sh
         + 1                                         // shgate
-        + a.n_expert_used * MOE_PREFILL_TILE        // tiles (u32)
+        + a.n_expert_used * MOE_PREFILL_TILE_TC     // tiles (u32)
+        + 1920                                      // TC quantized activation scratch
         + 1                                         // tok_ids (u32)
         + width_max(a)                              // cells_rows (u32)
         + 1; // cell_counts (u32)
@@ -128,7 +137,7 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + MAX_DENSE_CELLS * 2                       // cells + cells_pinned
         + a.indexer_n_heads.max(1) * idx_dim        // idx_q_row
         + (2 * score_slots + a.ple_embd) / 2; // rough pinned staging
-    (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used * MOE_PREFILL_TILE + 2 * bt) * 4
+    (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used * MOE_PREFILL_TILE_TC + 2 * bt) * 4
 }
 
 /// Batched per-chunk scratch buffers. Allocated once per session, sized for
@@ -188,6 +197,12 @@ pub struct PrefillScratch {
     shgate: DeviceBuffer<f32>,
     tiles: DeviceBuffer<u32>,
     tiles_pinned: PinnedHostBuffer<u32>,
+    qx: DeviceBuffer<u32>,
+    qx_scale: DeviceBuffer<f32>,
+    qx_sum: DeviceBuffer<f32>,
+    qa: DeviceBuffer<u32>,
+    qa_scale: DeviceBuffer<f32>,
+    qa_sum: DeviceBuffer<f32>,
     sel_pinned: PinnedHostBuffer<u32>,
     weights_pinned: PinnedHostBuffer<f32>,
     sel_event: CudaEvent,
@@ -267,8 +282,14 @@ impl PrefillScratch {
             u_sh: alloc_f(gpu, bt * a.n_ff_shexp)?,
             sh: alloc_f(gpu, bt * a.n_embd)?,
             shgate: alloc_f(gpu, bt)?,
-            tiles: alloc_u32(gpu, bt * a.n_expert_used * MOE_PREFILL_TILE)?,
-            tiles_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used * MOE_PREFILL_TILE)?,
+            tiles: alloc_u32(gpu, bt * a.n_expert_used * MOE_PREFILL_TILE_TC)?,
+            tiles_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used * MOE_PREFILL_TILE_TC)?,
+            qx: alloc_u32(gpu, bt * 512)?,
+            qx_scale: alloc_f(gpu, bt * 64)?,
+            qx_sum: alloc_f(gpu, bt * 64)?,
+            qa: alloc_u32(gpu, bt * a.n_expert_used * 128)?,
+            qa_scale: alloc_f(gpu, bt * a.n_expert_used * 16)?,
+            qa_sum: alloc_f(gpu, bt * a.n_expert_used * 16)?,
             sel_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used)?,
             weights_pinned: alloc_pinned_f(ctx, bt * a.n_expert_used)?,
             sel_event: ctx
@@ -998,26 +1019,27 @@ struct MoeBatch {
     wait: Vec<u32>,
 }
 
-/// Append 8-entry tiles for `group_indices` (indices into `groups`) to the
-/// pinned tile array; returns the number of tiles added.
+/// Append `tile_width`-entry tiles for `group_indices` (indices into
+/// `groups`) to the pinned tile array; returns the number of tiles added.
 fn pack_moe_tiles(
     ps: &mut PrefillScratch,
     order: &[u32],
     groups: &[(u32, usize, usize)],
     group_indices: &[usize],
     tile_slots: &mut usize,
+    tile_width: usize,
 ) -> u32 {
     let mut n_tiles = 0u32;
     for &gi in group_indices {
         let (_, start, end) = groups[gi];
         let mut i = start;
         while i < end {
-            let take = (end - i).min(MOE_PREFILL_TILE);
-            for k in 0..MOE_PREFILL_TILE {
+            let take = (end - i).min(tile_width);
+            for k in 0..tile_width {
                 ps.tiles_pinned.as_mut_slice()[*tile_slots + k] =
                     if k < take { order[i + k] } else { u32::MAX };
             }
-            *tile_slots += MOE_PREFILL_TILE;
+            *tile_slots += tile_width;
             n_tiles += 1;
             i += take;
         }
@@ -1037,9 +1059,104 @@ fn launch_moe_batch(
     tile_offset: u32,
     n_tiles: u32,
     bt_u: u32,
+    use_tc: bool,
 ) -> R<()> {
     let table = w.slot_table();
     let n_expert = w.arch.n_expert as u32;
+    if use_tc {
+        match gd {
+            23 => k.moe_gateup_silu_iq4xs_tc(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qx,
+                &ps.qx_scale,
+                &ps.qx_sum,
+                &mut ps.act,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+            )?,
+            12 => k.moe_gateup_silu_q4k_tc(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qx,
+                &ps.qx_scale,
+                &ps.qx_sum,
+                &mut ps.act,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+            )?,
+            13 => k.moe_gateup_silu_q5k_tc(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qx,
+                &ps.qx_scale,
+                &ps.qx_sum,
+                &mut ps.act,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+            )?,
+            d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
+        }
+        k.quant_act_tiles(
+            gpu,
+            &ps.act,
+            &mut ps.qa,
+            &mut ps.qa_scale,
+            &mut ps.qa_sum,
+            &ps.tiles,
+            n_tiles,
+            tile_offset,
+        )?;
+        match dd {
+            13 => k.moe_down_q5k_tc(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qa,
+                &ps.qa_scale,
+                &ps.qa_sum,
+                &mut ps.contribs,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+            )?,
+            14 => k.moe_down_q6k_tc(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qa,
+                &ps.qa_scale,
+                &ps.qa_sum,
+                &mut ps.contribs,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+            )?,
+            d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
+        }
+        return Ok(());
+    }
     match gd {
         23 => k.moe_gateup_silu_iq4xs_batch(
             gpu,
@@ -1129,6 +1246,12 @@ fn moe_step_batch(
     let n_used = a.n_expert_used as u32;
     let bt_u = bt as u32;
     let n_sel_total = bt * a.n_expert_used;
+    let use_tc = bt >= MOE_PREFILL_TC_MIN_BT;
+    let tile_width = if use_tc {
+        MOE_PREFILL_TILE_TC
+    } else {
+        MOE_PREFILL_TILE
+    };
 
     // router
     k.f32_gemm(
@@ -1228,6 +1351,17 @@ fn moe_step_batch(
         groups.push((e, start, i));
     }
     let (gd, _, dd) = w.expert_dtypes(il as u32)?;
+    if use_tc {
+        k.quant_act_rows(
+            gpu,
+            &ps.mixed,
+            &mut ps.qx,
+            &mut ps.qx_scale,
+            &mut ps.qx_sum,
+            bt_u,
+            64,
+        )?;
+    }
     let cap = w.layer_batch_slots(il as u32).max(1);
     let mut g0 = 0usize;
     while g0 < groups.len() {
@@ -1263,6 +1397,7 @@ fn moe_step_batch(
                 &groups,
                 &(g0..g1).collect::<Vec<_>>(),
                 &mut tile_slots,
+                tile_width,
             );
             batches.push(MoeBatch {
                 tile_offset: 0,
@@ -1275,8 +1410,15 @@ fn moe_step_batch(
             let mut upload_ns = tpost.elapsed().as_nanos() as u64;
             let res = (|| -> R<()> {
                 if !resident_idx.is_empty() {
-                    let off = tile_slots / MOE_PREFILL_TILE;
-                    let n = pack_moe_tiles(ps, &order, &groups, &resident_idx, &mut tile_slots);
+                    let off = tile_slots / tile_width;
+                    let n = pack_moe_tiles(
+                        ps,
+                        &order,
+                        &groups,
+                        &resident_idx,
+                        &mut tile_slots,
+                        tile_width,
+                    );
                     batches.push(MoeBatch {
                         tile_offset: off,
                         n_tiles: n,
@@ -1284,8 +1426,8 @@ fn moe_step_batch(
                     });
                 }
                 for chunk in missing_idx.chunks(MOE_PREFILL_SUBWAVE) {
-                    let off = tile_slots / MOE_PREFILL_TILE;
-                    let n = pack_moe_tiles(ps, &order, &groups, chunk, &mut tile_slots);
+                    let off = tile_slots / tile_width;
+                    let n = pack_moe_tiles(ps, &order, &groups, chunk, &mut tile_slots, tile_width);
                     let wait: Vec<u32> = chunk.iter().map(|&gi| groups[gi].0).collect();
                     batches.push(MoeBatch {
                         tile_offset: off,
@@ -1321,6 +1463,7 @@ fn moe_step_batch(
                         b.tile_offset as u32,
                         b.n_tiles,
                         bt_u,
+                        use_tc,
                     )?;
                 }
                 Ok(())
@@ -1353,6 +1496,7 @@ fn moe_step_batch(
                     b.tile_offset as u32,
                     b.n_tiles,
                     bt_u,
+                    use_tc,
                 )?;
             }
         }

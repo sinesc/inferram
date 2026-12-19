@@ -211,6 +211,12 @@ fn kernel_microbench() {
         let max_bt = 256usize;
         let sel_ids: Vec<u32> = (0..max_bt * K).map(|i| ((i * 37) % NEXP) as u32).collect();
         let x = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * 2048).expect("x");
+        let qx = DeviceBuffer::<u32>::zeroed(&gpu.stream, max_bt * 512).expect("qx");
+        let qxs = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * 64).expect("qxs");
+        let qxsum = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * 64).expect("qxsum");
+        let qa = DeviceBuffer::<u32>::zeroed(&gpu.stream, max_bt * K * 128).expect("qa");
+        let qas = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * K * 16).expect("qas");
+        let qasum = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * K * 16).expect("qasum");
         let mut act = DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * K * 512).expect("act");
         let mut contribs =
             DeviceBuffer::<f32>::zeroed(&gpu.stream, max_bt * K * 2048).expect("contribs");
@@ -231,10 +237,8 @@ fn kernel_microbench() {
             let ms = e0.elapsed_ms(&e1).expect("elapsed");
             ms as f64 * 1000.0 / 20.0
         };
-        for bt in [16usize, 128, 256] {
-            let sel_vec = &sel_ids[..bt * K];
-            let sel = DeviceBuffer::from_host(&gpu.stream, sel_vec).expect("sel");
-            let mut order: Vec<u32> = (0..(bt * K) as u32).collect();
+        let pack_tiles = |sel_vec: &[u32], tw: usize| -> (Vec<u32>, u32) {
+            let mut order: Vec<u32> = (0..sel_vec.len() as u32).collect();
             order.sort_by_key(|&e| sel_vec[e as usize]);
             let mut tiles: Vec<u32> = Vec::new();
             let mut i = 0usize;
@@ -246,65 +250,130 @@ fn kernel_microbench() {
                 }
                 let mut j = start;
                 while j < i {
-                    let take = (i - j).min(4);
-                    for k in 0..4 {
+                    let take = (i - j).min(tw);
+                    for k in 0..tw {
                         tiles.push(if k < take { order[j + k] } else { u32::MAX });
                     }
                     j += take;
                 }
             }
-            let n_tiles = (tiles.len() / 4) as u32;
-            let tiles_d = DeviceBuffer::from_host(&gpu.stream, &tiles).expect("tiles");
-            let us = time(
-                &|act, _contribs| {
-                    kernels
-                        .moe_gateup_silu_q4k_batch(
-                            &gpu,
-                            &table,
-                            &sel,
-                            0,
-                            NEXP as u32,
-                            &x,
-                            act,
-                            &tiles_d,
-                            n_tiles,
-                            bt as u32,
-                            0,
-                        )
-                        .expect("gateup batch");
-                },
-                &mut act,
-                &mut contribs,
-            );
-            eprintln!(
-                "moe_gateup_silu_q4k_batch (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
-                us / bt as f64
-            );
-            let us = time(
-                &|act, contribs| {
-                    kernels
-                        .moe_down_q5k_batch(
-                            &gpu,
-                            &table,
-                            &sel,
-                            0,
-                            NEXP as u32,
-                            act,
-                            contribs,
-                            &tiles_d,
-                            n_tiles,
-                            bt as u32,
-                            0,
-                        )
-                        .expect("down batch");
-                },
-                &mut act,
-                &mut contribs,
-            );
-            eprintln!(
-                "moe_down_q5k_batch  (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
-                us / bt as f64
-            );
+            let n_tiles = (tiles.len() / tw) as u32;
+            (tiles, n_tiles)
+        };
+        for bt in [16usize, 128, 256] {
+            let sel_vec = &sel_ids[..bt * K];
+            let sel = DeviceBuffer::from_host(&gpu.stream, sel_vec).expect("sel");
+            for (use_tc, tag, tw) in [(false, "scalar", 4usize), (true, "tc", 16usize)] {
+                let (tiles, n_tiles) = pack_tiles(sel_vec, tw);
+                let tiles_d = DeviceBuffer::from_host(&gpu.stream, &tiles).expect("tiles");
+                if use_tc {
+                    let us = time(
+                        &|act, _contribs| {
+                            kernels
+                                .moe_gateup_silu_q4k_tc(
+                                    &gpu,
+                                    &table,
+                                    &sel,
+                                    0,
+                                    NEXP as u32,
+                                    &qx,
+                                    &qxs,
+                                    &qxsum,
+                                    act,
+                                    &tiles_d,
+                                    n_tiles,
+                                    bt as u32,
+                                    0,
+                                )
+                                .expect("gateup tc");
+                        },
+                        &mut act,
+                        &mut contribs,
+                    );
+                    eprintln!(
+                        "moe_gateup_silu_q4k_{tag} (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
+                        us / bt as f64
+                    );
+                    let us = time(
+                        &|_act, contribs| {
+                            kernels
+                                .moe_down_q5k_tc(
+                                    &gpu,
+                                    &table,
+                                    &sel,
+                                    0,
+                                    NEXP as u32,
+                                    &qa,
+                                    &qas,
+                                    &qasum,
+                                    contribs,
+                                    &tiles_d,
+                                    n_tiles,
+                                    bt as u32,
+                                    0,
+                                )
+                                .expect("down tc");
+                        },
+                        &mut act,
+                        &mut contribs,
+                    );
+                    eprintln!(
+                        "moe_down_q5k_{tag}  (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
+                        us / bt as f64
+                    );
+                } else {
+                    let us = time(
+                        &|act, _contribs| {
+                            kernels
+                                .moe_gateup_silu_q4k_batch(
+                                    &gpu,
+                                    &table,
+                                    &sel,
+                                    0,
+                                    NEXP as u32,
+                                    &x,
+                                    act,
+                                    &tiles_d,
+                                    n_tiles,
+                                    bt as u32,
+                                    0,
+                                )
+                                .expect("gateup batch");
+                        },
+                        &mut act,
+                        &mut contribs,
+                    );
+                    eprintln!(
+                        "moe_gateup_silu_q4k_{tag} (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
+                        us / bt as f64
+                    );
+                    let us = time(
+                        &|act, contribs| {
+                            kernels
+                                .moe_down_q5k_batch(
+                                    &gpu,
+                                    &table,
+                                    &sel,
+                                    0,
+                                    NEXP as u32,
+                                    act,
+                                    contribs,
+                                    &tiles_d,
+                                    n_tiles,
+                                    bt as u32,
+                                    0,
+                                )
+                                .expect("down batch");
+                        },
+                        &mut act,
+                        &mut contribs,
+                    );
+                    eprintln!(
+                        "moe_down_q5k_{tag}  (bt={bt}, tiled, {n_tiles} tiles) {us:9.2} us  ({:.1} us/token)",
+                        us / bt as f64
+                    );
+                }
+            }
         }
     }
 

@@ -45,14 +45,14 @@ pub mod uploader;
 pub mod weights;
 
 /// Default prefill chunk size (tokens per batched forward chunk). With the
-/// 4-token tiled MoE prefill kernels the 601-token probe is fastest at the
-/// 256 cap on both GPUs (GPU0 322 -> 490 tok/s, GPU1 104 -> 123 tok/s vs B=16;
-/// B=128 is within 1-3%). Per-layer unique experts stay ~98 at B=256 (slab
-/// holds ~142-149), so upload traffic/token rises only ~15 -> ~17.5 MB.
-pub const DEFAULT_PREFILL_BATCH: usize = 256;
+/// int8 tensor-core MoE path the 601-token probe improves monotonically from
+/// B=256 to B=512/1024 (GPU0 967 -> 1046 -> 1101 tok/s, GPU1 209 -> 213 -> 215
+/// tok/s). 512 is the default because B=1024's extra scratch pushes a 4096-ctx
+/// session over the free-VRAM preflight on the 16 GiB cards after model load.
+pub const DEFAULT_PREFILL_BATCH: usize = 512;
 /// Sanity cap for `--prefill-batch` (bounds the per-session prefill scratch,
-/// ~401 KiB/token).
-pub const MAX_PREFILL_BATCH: usize = 256;
+/// ~409 KiB/token).
+pub const MAX_PREFILL_BATCH: usize = 1024;
 
 #[cfg(feature = "nvidia")]
 pub struct NvidiaBackend {

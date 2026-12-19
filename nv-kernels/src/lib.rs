@@ -616,16 +616,16 @@ pub fn rope(x: &mut [f32], head_dim: u32, n_rot: u32, state: &[u32], theta_scale
 /// One block of 256 threads; `dim <= 128` (shared-array size, host-checked).
 #[kernel]
 pub fn indexer_pool(
-    keys: &[f32],         // raw keys, [position][dim]
-    k_norm: &[f32],       // [dim]
-    out: &mut [f32],      // [dim] pooled key row (a row inside the session's blocks buffer)
-    start: u32,           // first row of the block
-    end: u32,             // one past the last present row
+    keys: &[f32],    // raw keys, [position][dim]
+    k_norm: &[f32],  // [dim]
+    out: &mut [f32], // [dim] pooled key row (a row inside the session's blocks buffer)
+    start: u32,      // first row of the block
+    end: u32,        // one past the last present row
     dim: u32,
     eps: f32,
     theta_scale: f32,
     n_rot: u32,
-    rope_pos: u32,        // the block's first position
+    rope_pos: u32, // the block's first position
 ) {
     let tid = thread::index_1d().get() % 256;
     let d = dim as usize;
@@ -691,9 +691,7 @@ pub fn indexer_pool(
 /// the dense decode graph has no position-dependent device pointer in a kernel
 /// argument.
 #[kernel]
-pub fn indexer_key_store_state(
-    keys: &mut [f32], idx_k: &[f32], state: &[u32], dim: u32,
-) {
+pub fn indexer_key_store_state(keys: &mut [f32], idx_k: &[f32], state: &[u32], dim: u32) {
     let pos = state[DS_POS] as usize;
     let d = dim as usize;
     if d == 0 || pos >= keys.len() / d || idx_k.len() < d {
@@ -808,9 +806,9 @@ pub fn indexer_pool_state(
 /// tail block's `+1e9` bias is applied there, not here.
 #[kernel]
 pub fn indexer_score(
-    blocks: &[f32],       // [n_blocks][dim] pooled block keys
-    q_idx: &[f32],        // [n_heads][dim] normed + roped query
-    scores: &mut [f32],   // [n_blocks]
+    blocks: &[f32],     // [n_blocks][dim] pooled block keys
+    q_idx: &[f32],      // [n_heads][dim] normed + roped query
+    scores: &mut [f32], // [n_blocks]
     n_heads: u32,
     dim: u32,
 ) {
@@ -854,7 +852,11 @@ pub fn indexer_score_state(
     let n = state[DS_POS] + 1;
     let nb = ((n + ratio - 1) / ratio) as usize;
     let d = dim as usize;
-    if t >= nb || t >= scores.len() || (t + 1) * d > blocks.len() || q_idx.len() < n_heads as usize * d {
+    if t >= nb
+        || t >= scores.len()
+        || (t + 1) * d > blocks.len()
+        || q_idx.len() < n_heads as usize * d
+    {
         return;
     }
     let mut score = 0.0f32;
@@ -1041,11 +1043,23 @@ pub fn attend_dense(
     // dense decode derives its causal length from the device state; the selected
     // path carries the fixed selection width in `n_cells`
     let use_cells = cells.len() > 0;
-    let n_cells = if use_cells { n_cells as usize } else { state[DS_POS] as usize + 1 };
-    if n_cells == 0 || n_cells > MAX_CELLS { return; }
-    if use_cells && n_cells > cells.len() { return; }
+    let n_cells = if use_cells {
+        n_cells as usize
+    } else {
+        state[DS_POS] as usize + 1
+    };
+    if n_cells == 0 || n_cells > MAX_CELLS {
+        return;
+    }
+    if use_cells && n_cells > cells.len() {
+        return;
+    }
     let need = n_cells * n_kv as usize * HD;
-    if kv_k.len() < need || kv_v.len() < need || qg.len() < n_head as usize * 2 * HD || out.len() < n_head as usize * HD {
+    if kv_k.len() < need
+        || kv_v.len() < need
+        || qg.len() < n_head as usize * 2 * HD
+        || out.len() < n_head as usize * HD
+    {
         return;
     }
     let kvh = (h / gqa_group as usize) as u32;
@@ -1145,7 +1159,14 @@ pub fn attend_dense(
 /// first, and becomes [hist[1..], qkv] on return. Mirrors the conv section
 /// of the CPU `ssm_step` plus its history shift. kern must be <= 8.
 #[kernel]
-pub fn gdn_conv(conv_out: &mut [f32], hist: &mut [f32], qkv: &[f32], w: &[f32], ch: u32, kern: u32) {
+pub fn gdn_conv(
+    conv_out: &mut [f32],
+    hist: &mut [f32],
+    qkv: &[f32],
+    w: &[f32],
+    ch: u32,
+    kern: u32,
+) {
     let c = thread::index_1d().get();
     if c < ch as usize {
         let kern = kern as usize;
@@ -1162,7 +1183,11 @@ pub fn gdn_conv(conv_out: &mut [f32], hist: &mut [f32], qkv: &[f32], w: &[f32], 
         k = 0;
         while k < kern {
             // SAFETY: k < kern <= 8; w is [kern][ch]
-            let v = if k + 1 < kern { hv[k] } else { unsafe { qkv[c] } };
+            let v = if k + 1 < kern {
+                hv[k]
+            } else {
+                unsafe { qkv[c] }
+            };
             acc += unsafe { w[k * ch + c] } * v;
             k += 1;
         }
@@ -1269,22 +1294,8 @@ pub fn gdn_recurrence(
     let beta_h = unsafe { SB[0] };
     let decay = unsafe { SB[1] };
     // SAFETY: all four indices are < ST
-    let (k0, k1, k2, k3) = unsafe {
-        (
-            SK[lane],
-            SK[lane + 32],
-            SK[lane + 64],
-            SK[lane + 96],
-        )
-    };
-    let (q0, q1, q2, q3) = unsafe {
-        (
-            SQ[lane],
-            SQ[lane + 32],
-            SQ[lane + 64],
-            SQ[lane + 96],
-        )
-    };
+    let (k0, k1, k2, k3) = unsafe { (SK[lane], SK[lane + 32], SK[lane + 64], SK[lane + 96]) };
+    let (q0, q1, q2, q3) = unsafe { (SQ[lane], SQ[lane + 32], SQ[lane + 64], SQ[lane + 96]) };
     let qscale = 1.0 / (st as f32).sqrt();
     let rows = ST / WARPS;
     let base = hh * ST * ST;
@@ -1486,7 +1497,11 @@ pub fn moe_router_topk(
             wsum += unsafe { logits[sel[sbase + q] as usize] };
             q += 1;
         }
-        let denom = if wsum > 6.103515625e-5 { wsum } else { 6.103515625e-5 };
+        let denom = if wsum > 6.103515625e-5 {
+            wsum
+        } else {
+            6.103515625e-5
+        };
         q = 0;
         while q < n_sel {
             // SAFETY: q < k <= weights.len()
@@ -2404,7 +2419,6 @@ pub fn vec_dot(a: &[f32], b: &[f32], out: &mut [f32], n: u32) {
 /// slot order (matching the CPU's sequential accumulation). One thread per
 /// output element.
 #[allow(clippy::too_many_arguments)] // ABI wrapper
-
 #[kernel]
 pub fn weighted_add(out: &mut [f32], contribs: &[f32], weights: &[f32], n_sel: u32, n: u32) {
     let j = thread::index_1d().get();
@@ -2441,7 +2455,14 @@ pub fn shared_add(out: &mut [f32], sh: &[f32], shgate: &[f32]) {
 /// + e]`. n = 2048 (8 elements per thread). Mirrors the grouped-norm section
 /// of the CPU `hc_mix` / `hc_mix_final`.
 #[kernel]
-pub fn hc_grouped_norm(res: &[f32], gamma: &[f32], xn: &mut [f32], n: u32, hc_count: u32, eps: f32) {
+pub fn hc_grouped_norm(
+    res: &[f32],
+    gamma: &[f32],
+    xn: &mut [f32],
+    n: u32,
+    hc_count: u32,
+    eps: f32,
+) {
     let gid = thread::index_1d().get();
     let c = (gid / 256) as u32;
     let tid = gid % 256;
@@ -2484,7 +2505,14 @@ pub fn silu_scaled(x: &mut [f32], scale: f32) {
 /// `mixed[e] = (sum_c xn[c*n + e] * sigmoid(gate[c*n + e])) * inv_hc`, one
 /// thread per embedding element.
 #[kernel]
-pub fn hc_mix_mean(xn: &[f32], gate: &[f32], mixed: &mut [f32], n: u32, hc_count: u32, inv_hc: f32) {
+pub fn hc_mix_mean(
+    xn: &[f32],
+    gate: &[f32],
+    mixed: &mut [f32],
+    n: u32,
+    hc_count: u32,
+    inv_hc: f32,
+) {
     let e = thread::index_1d().get();
     if e < n as usize {
         let n = n as usize;
@@ -2505,7 +2533,14 @@ pub fn hc_mix_mean(xn: &[f32], gate: &[f32], mixed: &mut [f32], n: u32, hc_count
 /// HC combine: `res[c*n + e] += block_out[e] * 2*sigmoid(inject[c] * inv_hc)`.
 /// One thread per (stream, element).
 #[kernel]
-pub fn hc_combine(res: &mut [f32], block_out: &[f32], inject: &[f32], n: u32, hc_count: u32, inv_hc: f32) {
+pub fn hc_combine(
+    res: &mut [f32],
+    block_out: &[f32],
+    inject: &[f32],
+    n: u32,
+    hc_count: u32,
+    inv_hc: f32,
+) {
     let i = thread::index_1d().get();
     let total = hc_count as usize * n as usize;
     if i < total {
@@ -2591,8 +2626,18 @@ pub fn ple_gate(
         }
         let s = block_sum_256(s) * inv_sqrt;
         if tid == 0 {
-            let mag = if s.abs() > 1e-6 { s.abs().sqrt() } else { (1e-6f32).sqrt() };
-            let sgn = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 };
+            let mag = if s.abs() > 1e-6 {
+                s.abs().sqrt()
+            } else {
+                (1e-6f32).sqrt()
+            };
+            let sgn = if s > 0.0 {
+                1.0
+            } else if s < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
             // SAFETY: single writer; barrier below
             unsafe { G[0] = 1.0 / (1.0 + (-sgn * mag).exp()) };
         }
@@ -3401,82 +3446,274 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
     if seg == 1 {
         if lane == 0 {
             if row0 + 0 < rows {
-                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 0] = s_0_0; } }
-                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 0] = s_0_1; } }
-                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 0] = s_0_2; } }
-                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 0] = s_0_3; } }
-                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 0] = s_0_4; } }
-                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 0] = s_0_5; } }
-                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 0] = s_0_6; } }
-                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 0] = s_0_7; } }
+                if ntok > 0 {
+                    unsafe {
+                        out[(b0 + 0) * rows + row0 + 0] = s_0_0;
+                    }
+                }
+                if ntok > 1 {
+                    unsafe {
+                        out[(b0 + 1) * rows + row0 + 0] = s_0_1;
+                    }
+                }
+                if ntok > 2 {
+                    unsafe {
+                        out[(b0 + 2) * rows + row0 + 0] = s_0_2;
+                    }
+                }
+                if ntok > 3 {
+                    unsafe {
+                        out[(b0 + 3) * rows + row0 + 0] = s_0_3;
+                    }
+                }
+                if ntok > 4 {
+                    unsafe {
+                        out[(b0 + 4) * rows + row0 + 0] = s_0_4;
+                    }
+                }
+                if ntok > 5 {
+                    unsafe {
+                        out[(b0 + 5) * rows + row0 + 0] = s_0_5;
+                    }
+                }
+                if ntok > 6 {
+                    unsafe {
+                        out[(b0 + 6) * rows + row0 + 0] = s_0_6;
+                    }
+                }
+                if ntok > 7 {
+                    unsafe {
+                        out[(b0 + 7) * rows + row0 + 0] = s_0_7;
+                    }
+                }
             }
             if row0 + 1 < rows {
-                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 1] = s_1_0; } }
-                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 1] = s_1_1; } }
-                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 1] = s_1_2; } }
-                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 1] = s_1_3; } }
-                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 1] = s_1_4; } }
-                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 1] = s_1_5; } }
-                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 1] = s_1_6; } }
-                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 1] = s_1_7; } }
+                if ntok > 0 {
+                    unsafe {
+                        out[(b0 + 0) * rows + row0 + 1] = s_1_0;
+                    }
+                }
+                if ntok > 1 {
+                    unsafe {
+                        out[(b0 + 1) * rows + row0 + 1] = s_1_1;
+                    }
+                }
+                if ntok > 2 {
+                    unsafe {
+                        out[(b0 + 2) * rows + row0 + 1] = s_1_2;
+                    }
+                }
+                if ntok > 3 {
+                    unsafe {
+                        out[(b0 + 3) * rows + row0 + 1] = s_1_3;
+                    }
+                }
+                if ntok > 4 {
+                    unsafe {
+                        out[(b0 + 4) * rows + row0 + 1] = s_1_4;
+                    }
+                }
+                if ntok > 5 {
+                    unsafe {
+                        out[(b0 + 5) * rows + row0 + 1] = s_1_5;
+                    }
+                }
+                if ntok > 6 {
+                    unsafe {
+                        out[(b0 + 6) * rows + row0 + 1] = s_1_6;
+                    }
+                }
+                if ntok > 7 {
+                    unsafe {
+                        out[(b0 + 7) * rows + row0 + 1] = s_1_7;
+                    }
+                }
             }
             if row0 + 2 < rows {
-                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 2] = s_2_0; } }
-                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 2] = s_2_1; } }
-                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 2] = s_2_2; } }
-                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 2] = s_2_3; } }
-                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 2] = s_2_4; } }
-                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 2] = s_2_5; } }
-                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 2] = s_2_6; } }
-                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 2] = s_2_7; } }
+                if ntok > 0 {
+                    unsafe {
+                        out[(b0 + 0) * rows + row0 + 2] = s_2_0;
+                    }
+                }
+                if ntok > 1 {
+                    unsafe {
+                        out[(b0 + 1) * rows + row0 + 2] = s_2_1;
+                    }
+                }
+                if ntok > 2 {
+                    unsafe {
+                        out[(b0 + 2) * rows + row0 + 2] = s_2_2;
+                    }
+                }
+                if ntok > 3 {
+                    unsafe {
+                        out[(b0 + 3) * rows + row0 + 2] = s_2_3;
+                    }
+                }
+                if ntok > 4 {
+                    unsafe {
+                        out[(b0 + 4) * rows + row0 + 2] = s_2_4;
+                    }
+                }
+                if ntok > 5 {
+                    unsafe {
+                        out[(b0 + 5) * rows + row0 + 2] = s_2_5;
+                    }
+                }
+                if ntok > 6 {
+                    unsafe {
+                        out[(b0 + 6) * rows + row0 + 2] = s_2_6;
+                    }
+                }
+                if ntok > 7 {
+                    unsafe {
+                        out[(b0 + 7) * rows + row0 + 2] = s_2_7;
+                    }
+                }
             }
             if row0 + 3 < rows {
-                if ntok > 0 { unsafe { out[(b0 + 0) * rows + row0 + 3] = s_3_0; } }
-                if ntok > 1 { unsafe { out[(b0 + 1) * rows + row0 + 3] = s_3_1; } }
-                if ntok > 2 { unsafe { out[(b0 + 2) * rows + row0 + 3] = s_3_2; } }
-                if ntok > 3 { unsafe { out[(b0 + 3) * rows + row0 + 3] = s_3_3; } }
-                if ntok > 4 { unsafe { out[(b0 + 4) * rows + row0 + 3] = s_3_4; } }
-                if ntok > 5 { unsafe { out[(b0 + 5) * rows + row0 + 3] = s_3_5; } }
-                if ntok > 6 { unsafe { out[(b0 + 6) * rows + row0 + 3] = s_3_6; } }
-                if ntok > 7 { unsafe { out[(b0 + 7) * rows + row0 + 3] = s_3_7; } }
+                if ntok > 0 {
+                    unsafe {
+                        out[(b0 + 0) * rows + row0 + 3] = s_3_0;
+                    }
+                }
+                if ntok > 1 {
+                    unsafe {
+                        out[(b0 + 1) * rows + row0 + 3] = s_3_1;
+                    }
+                }
+                if ntok > 2 {
+                    unsafe {
+                        out[(b0 + 2) * rows + row0 + 3] = s_3_2;
+                    }
+                }
+                if ntok > 3 {
+                    unsafe {
+                        out[(b0 + 3) * rows + row0 + 3] = s_3_3;
+                    }
+                }
+                if ntok > 4 {
+                    unsafe {
+                        out[(b0 + 4) * rows + row0 + 3] = s_3_4;
+                    }
+                }
+                if ntok > 5 {
+                    unsafe {
+                        out[(b0 + 5) * rows + row0 + 3] = s_3_5;
+                    }
+                }
+                if ntok > 6 {
+                    unsafe {
+                        out[(b0 + 6) * rows + row0 + 3] = s_3_6;
+                    }
+                }
+                if ntok > 7 {
+                    unsafe {
+                        out[(b0 + 7) * rows + row0 + 3] = s_3_7;
+                    }
+                }
             }
         }
         return;
     }
     static mut SLOT: SharedArray<f32, 256> = SharedArray::UNINIT;
     if lane == 0 {
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 0] = s_0_0; }
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 1] = s_0_1; }
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 2] = s_0_2; }
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 3] = s_0_3; }
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 4] = s_0_4; }
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 5] = s_0_5; }
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 6] = s_0_6; }
-        unsafe { SLOT[(wb * 4 + 0) * 8 + 7] = s_0_7; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 0] = s_1_0; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 1] = s_1_1; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 2] = s_1_2; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 3] = s_1_3; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 4] = s_1_4; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 5] = s_1_5; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 6] = s_1_6; }
-        unsafe { SLOT[(wb * 4 + 1) * 8 + 7] = s_1_7; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 0] = s_2_0; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 1] = s_2_1; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 2] = s_2_2; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 3] = s_2_3; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 4] = s_2_4; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 5] = s_2_5; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 6] = s_2_6; }
-        unsafe { SLOT[(wb * 4 + 2) * 8 + 7] = s_2_7; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 0] = s_3_0; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 1] = s_3_1; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 2] = s_3_2; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 3] = s_3_3; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 4] = s_3_4; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 5] = s_3_5; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 6] = s_3_6; }
-        unsafe { SLOT[(wb * 4 + 3) * 8 + 7] = s_3_7; }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 0] = s_0_0;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 1] = s_0_1;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 2] = s_0_2;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 3] = s_0_3;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 4] = s_0_4;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 5] = s_0_5;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 6] = s_0_6;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 0) * 8 + 7] = s_0_7;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 0] = s_1_0;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 1] = s_1_1;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 2] = s_1_2;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 3] = s_1_3;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 4] = s_1_4;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 5] = s_1_5;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 6] = s_1_6;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 1) * 8 + 7] = s_1_7;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 0] = s_2_0;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 1] = s_2_1;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 2] = s_2_2;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 3] = s_2_3;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 4] = s_2_4;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 5] = s_2_5;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 6] = s_2_6;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 2) * 8 + 7] = s_2_7;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 0] = s_3_0;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 1] = s_3_1;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 2] = s_3_2;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 3] = s_3_3;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 4] = s_3_4;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 5] = s_3_5;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 6] = s_3_6;
+        }
+        unsafe {
+            SLOT[(wb * 4 + 3) * 8 + 7] = s_3_7;
+        }
     }
     thread::sync_threads();
     if part == 0 && lane == 0 {
@@ -3489,7 +3726,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 0] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 0) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 0) * rows + row0 + 0] = acc;
+                }
             }
             if ntok > 1 {
                 let mut acc = 0.0f32;
@@ -3498,7 +3737,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 1] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 1) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 1) * rows + row0 + 0] = acc;
+                }
             }
             if ntok > 2 {
                 let mut acc = 0.0f32;
@@ -3507,7 +3748,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 2] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 2) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 2) * rows + row0 + 0] = acc;
+                }
             }
             if ntok > 3 {
                 let mut acc = 0.0f32;
@@ -3516,7 +3759,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 3] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 3) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 3) * rows + row0 + 0] = acc;
+                }
             }
             if ntok > 4 {
                 let mut acc = 0.0f32;
@@ -3525,7 +3770,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 4] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 4) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 4) * rows + row0 + 0] = acc;
+                }
             }
             if ntok > 5 {
                 let mut acc = 0.0f32;
@@ -3534,7 +3781,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 5] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 5) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 5) * rows + row0 + 0] = acc;
+                }
             }
             if ntok > 6 {
                 let mut acc = 0.0f32;
@@ -3543,7 +3792,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 6] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 6) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 6) * rows + row0 + 0] = acc;
+                }
             }
             if ntok > 7 {
                 let mut acc = 0.0f32;
@@ -3552,7 +3803,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 0) * 8 + 7] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 7) * rows + row0 + 0] = acc; }
+                unsafe {
+                    out[(b0 + 7) * rows + row0 + 0] = acc;
+                }
             }
         }
         if row0 + 1 < rows {
@@ -3563,7 +3816,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 0] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 0) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 0) * rows + row0 + 1] = acc;
+                }
             }
             if ntok > 1 {
                 let mut acc = 0.0f32;
@@ -3572,7 +3827,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 1] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 1) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 1) * rows + row0 + 1] = acc;
+                }
             }
             if ntok > 2 {
                 let mut acc = 0.0f32;
@@ -3581,7 +3838,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 2] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 2) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 2) * rows + row0 + 1] = acc;
+                }
             }
             if ntok > 3 {
                 let mut acc = 0.0f32;
@@ -3590,7 +3849,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 3] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 3) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 3) * rows + row0 + 1] = acc;
+                }
             }
             if ntok > 4 {
                 let mut acc = 0.0f32;
@@ -3599,7 +3860,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 4] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 4) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 4) * rows + row0 + 1] = acc;
+                }
             }
             if ntok > 5 {
                 let mut acc = 0.0f32;
@@ -3608,7 +3871,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 5] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 5) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 5) * rows + row0 + 1] = acc;
+                }
             }
             if ntok > 6 {
                 let mut acc = 0.0f32;
@@ -3617,7 +3882,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 6] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 6) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 6) * rows + row0 + 1] = acc;
+                }
             }
             if ntok > 7 {
                 let mut acc = 0.0f32;
@@ -3626,7 +3893,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 1) * 8 + 7] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 7) * rows + row0 + 1] = acc; }
+                unsafe {
+                    out[(b0 + 7) * rows + row0 + 1] = acc;
+                }
             }
         }
         if row0 + 2 < rows {
@@ -3637,7 +3906,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 0] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 0) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 0) * rows + row0 + 2] = acc;
+                }
             }
             if ntok > 1 {
                 let mut acc = 0.0f32;
@@ -3646,7 +3917,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 1] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 1) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 1) * rows + row0 + 2] = acc;
+                }
             }
             if ntok > 2 {
                 let mut acc = 0.0f32;
@@ -3655,7 +3928,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 2] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 2) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 2) * rows + row0 + 2] = acc;
+                }
             }
             if ntok > 3 {
                 let mut acc = 0.0f32;
@@ -3664,7 +3939,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 3] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 3) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 3) * rows + row0 + 2] = acc;
+                }
             }
             if ntok > 4 {
                 let mut acc = 0.0f32;
@@ -3673,7 +3950,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 4] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 4) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 4) * rows + row0 + 2] = acc;
+                }
             }
             if ntok > 5 {
                 let mut acc = 0.0f32;
@@ -3682,7 +3961,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 5] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 5) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 5) * rows + row0 + 2] = acc;
+                }
             }
             if ntok > 6 {
                 let mut acc = 0.0f32;
@@ -3691,7 +3972,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 6] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 6) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 6) * rows + row0 + 2] = acc;
+                }
             }
             if ntok > 7 {
                 let mut acc = 0.0f32;
@@ -3700,7 +3983,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 2) * 8 + 7] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 7) * rows + row0 + 2] = acc; }
+                unsafe {
+                    out[(b0 + 7) * rows + row0 + 2] = acc;
+                }
             }
         }
         if row0 + 3 < rows {
@@ -3711,7 +3996,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 0] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 0) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 0) * rows + row0 + 3] = acc;
+                }
             }
             if ntok > 1 {
                 let mut acc = 0.0f32;
@@ -3720,7 +4007,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 1] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 1) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 1) * rows + row0 + 3] = acc;
+                }
             }
             if ntok > 2 {
                 let mut acc = 0.0f32;
@@ -3729,7 +4018,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 2] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 2) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 2) * rows + row0 + 3] = acc;
+                }
             }
             if ntok > 3 {
                 let mut acc = 0.0f32;
@@ -3738,7 +4029,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 3] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 3) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 3) * rows + row0 + 3] = acc;
+                }
             }
             if ntok > 4 {
                 let mut acc = 0.0f32;
@@ -3747,7 +4040,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 4] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 4) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 4) * rows + row0 + 3] = acc;
+                }
             }
             if ntok > 5 {
                 let mut acc = 0.0f32;
@@ -3756,7 +4051,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 5] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 5) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 5) * rows + row0 + 3] = acc;
+                }
             }
             if ntok > 6 {
                 let mut acc = 0.0f32;
@@ -3765,7 +4062,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 6] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 6) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 6) * rows + row0 + 3] = acc;
+                }
             }
             if ntok > 7 {
                 let mut acc = 0.0f32;
@@ -3774,7 +4073,9 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
                     acc += unsafe { SLOT[((gbase + i) * 4 + 3) * 8 + 7] };
                     i += 1;
                 }
-                unsafe { out[(b0 + 7) * rows + row0 + 3] = acc; }
+                unsafe {
+                    out[(b0 + 7) * rows + row0 + 3] = acc;
+                }
             }
         }
     }
@@ -3789,14 +4090,7 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
 /// rows 0..7 hit all 32 banks without conflicts. Padded M/N lanes are zero and
 /// not written. Host dispatch only selects this for bt >= 32 and rows >= 64.
 #[kernel]
-pub fn q8_gemm_tc(
-    w: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    nb: u32,
-    rows: u32,
-    bt: u32,
-) {
+pub fn q8_gemm_tc(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32) {
     const STRIDE: usize = 20;
     static mut SA: SharedArray<u32, 1280> = SharedArray::UNINIT;
     static mut SW: SharedArray<u32, 1280> = SharedArray::UNINIT;
@@ -3845,13 +4139,17 @@ pub fn q8_gemm_tc(
                 let p = load_u16(w, pay + 2 * m);
                 let lo = (p & 0xff) as u8 as i8 as f32 * d;
                 let hi = (p >> 8) as u8 as i8 as f32 * d;
-                unsafe { SW[sw + m] = cvt_bf16x2_f32(lo, hi); }
+                unsafe {
+                    SW[sw + m] = cvt_bf16x2_f32(lo, hi);
+                }
                 m += 1;
             }
         } else {
             let mut m = 0;
             while m < 4 {
-                unsafe { SW[sw + m] = 0; }
+                unsafe {
+                    SW[sw + m] = 0;
+                }
                 m += 1;
             }
         }
@@ -3870,7 +4168,9 @@ pub fn q8_gemm_tc(
             } else {
                 0
             };
-            unsafe { SA[tok * STRIDE + kp] = v; }
+            unsafe {
+                SA[tok * STRIDE + kp] = v;
+            }
             it += 1;
         }
         thread::sync_threads();
@@ -3890,12 +4190,7 @@ pub fn q8_gemm_tc(
             };
             let b0 = unsafe { [SW[wr0 * STRIDE + ap], SW[wr0 * STRIDE + ap + 4]] };
             c0 = unsafe { wmma::mma_m16n8k16_f32_bf16(c0, a, b0) };
-            let b1 = unsafe {
-                [
-                    SW[(wr0 + 8) * STRIDE + ap],
-                    SW[(wr0 + 8) * STRIDE + ap + 4],
-                ]
-            };
+            let b1 = unsafe { [SW[(wr0 + 8) * STRIDE + ap], SW[(wr0 + 8) * STRIDE + ap + 4]] };
             c1 = unsafe { wmma::mma_m16n8k16_f32_bf16(c1, a, b1) };
             let b2 = unsafe {
                 [
@@ -3928,7 +4223,9 @@ pub fn q8_gemm_tc(
             let mut write = |ns: usize, val: f32| {
                 let row = n_base + ns * 8 + col;
                 if row < rows {
-                    unsafe { out[tok * rows + row] = val; }
+                    unsafe {
+                        out[tok * rows + row] = val;
+                    }
                 }
             };
             write(0, c0[j]);
@@ -4063,7 +4360,8 @@ pub fn bf16_gemm(w: &[u8], x: &[f32], out: &mut [f32], n_in: u32, rows: u32, bt:
     let mut a7 = 0.0f32;
     let mut i = lane;
     while i < n {
-        let bits = (unsafe { w[base * 2 + 2 * i] } as u16) | ((unsafe { w[base * 2 + 2 * i + 1] } as u16) << 8);
+        let bits = (unsafe { w[base * 2 + 2 * i] } as u16)
+            | ((unsafe { w[base * 2 + 2 * i + 1] } as u16) << 8);
         let wv = f32::from_bits((bits as u32) << 16);
         if ntok > 0 {
             a0 += wv * unsafe { x[b0 * n + i] };
@@ -5011,7 +5309,11 @@ pub fn moe_router_topk_batch(
             wsum += unsafe { logits[base + eid] };
             q += 1;
         }
-        let denom = if wsum > 6.103515625e-5 { wsum } else { 6.103515625e-5 };
+        let denom = if wsum > 6.103515625e-5 {
+            wsum
+        } else {
+            6.103515625e-5
+        };
         q = 0;
         while q < n_sel {
             let eid = unsafe { sel[sbase + q] } as usize;
@@ -5432,6 +5734,1000 @@ pub fn moe_down_q6k_batch(
             if ok3 {
                 contribs[e3 * ROWS + row] = p3;
             }
+        }
+    }
+}
+
+// ---- P11-B4: int8 tensor-core grouped MoE prefill ----
+
+const TC_TT: usize = 16;
+
+/// Shared-memory word index with a row-dependent XOR swizzle. A warp reading
+/// one K word across 8 rows hits 32 distinct banks.
+#[device]
+fn tc_sw(row: usize, kw: usize) -> usize {
+    row * 8 + (kw ^ (row & 7))
+}
+
+/// Round to nearest (ties away from zero), clamp to signed int8 range.
+#[device]
+fn tc_round_clamp(v: f32) -> i32 {
+    let mut r = v as i32;
+    let frac = v - r as f32;
+    if frac >= 0.5 {
+        r += 1;
+    } else if frac <= -0.5 {
+        r -= 1;
+    }
+    if r > 127 {
+        127
+    } else if r < -127 {
+        -127
+    } else {
+        r
+    }
+}
+
+/// Quantize one 32-value activation block to int8. Returns the packed u32
+/// word (valid on lanes with `lane % 4 == 0`), the block scale, and the sum of
+/// the int8 codes. All 32 lanes must call with the same `valid`.
+#[device]
+fn quant_act_word(x: &[f32], off: usize, kb: usize, lane: usize, valid: bool) -> (u32, f32, f32) {
+    let v = if valid {
+        let z = x[off + kb * 32 + lane];
+        if z == z && z.abs() < 1.0e30 { z } else { 0.0 }
+    } else {
+        0.0
+    };
+    let av = if v < 0.0 { -v } else { v };
+    let am = warp::reduce_max_f32(av);
+    let inv = if am > 0.0 && am < 1.0e30 {
+        127.0 / am
+    } else {
+        0.0
+    };
+    let c = if inv > 0.0 {
+        tc_round_clamp(v * inv)
+    } else {
+        0
+    };
+    let cb = (c as u32) & 0xff;
+    let c1 = warp::shuffle_xor_sync(u32::MAX, cb, 1);
+    let c2 = warp::shuffle_xor_sync(u32::MAX, cb, 2);
+    let c3 = warp::shuffle_xor_sync(u32::MAX, cb, 3);
+    let word = cb | (c1 << 8) | (c2 << 16) | (c3 << 24);
+    let sum = warp::reduce_sum_f32(c as f32);
+    let scale = if am > 0.0 && am < 1.0e30 {
+        am / 127.0
+    } else {
+        0.0
+    };
+    (word, scale, sum)
+}
+
+/// Decode 8 values of a Q4_K super-block sub-block into two packed u32 words.
+/// Returns `(lo, hi, scale, min)`, with weight = scale * code - min.
+#[device]
+fn tc_decode_q4k(w: &[u8], row_off: usize, kb: usize, qs: usize) -> (u32, u32, f32, f32) {
+    let sb = kb / 8;
+    let sub = kb % 8;
+    let o = row_off + sb * 144;
+    let d = f16_bits_to_f32(load_u16(w, o));
+    let dmin = f16_bits_to_f32(load_u16(w, o + 2));
+    let (sc, mn) = get_scale_min_k4(sub, w, o + 4);
+    let ws = d * sc as f32;
+    let wm = dmin * mn as f32;
+    let bo = o + 16 + (sub >> 1) * 32 + qs * 8;
+    let odd = (sub & 1) != 0;
+    let mut lo = 0u32;
+    let mut hi = 0u32;
+    let mut q = 0usize;
+    while q < 8 {
+        let b = w[bo + q];
+        let c = if odd { (b >> 4) & 15 } else { b & 15 };
+        if q < 4 {
+            lo |= (c as u32) << (8 * q);
+        } else {
+            hi |= (c as u32) << (8 * (q - 4));
+        }
+        q += 1;
+    }
+    (lo, hi, ws, wm)
+}
+
+/// Decode 8 values of a Q5_K super-block sub-block.
+#[device]
+fn tc_decode_q5k(w: &[u8], row_off: usize, kb: usize, qs: usize) -> (u32, u32, f32, f32) {
+    let sb = kb / 8;
+    let sub = kb % 8;
+    let o = row_off + sb * 176;
+    let d = f16_bits_to_f32(load_u16(w, o));
+    let dmin = f16_bits_to_f32(load_u16(w, o + 2));
+    let (sc, mn) = get_scale_min_k4(sub, w, o + 4);
+    let ws = d * sc as f32;
+    let wm = dmin * mn as f32;
+    let bo = o + 48 + (sub >> 1) * 32 + qs * 8;
+    let qh_off = o + 16 + qs * 8;
+    let odd = (sub & 1) != 0;
+    let mut lo = 0u32;
+    let mut hi = 0u32;
+    let mut q = 0usize;
+    while q < 8 {
+        let b = w[bo + q];
+        let nib = if odd { (b >> 4) & 15 } else { b & 15 };
+        let hb = ((w[qh_off + q] >> sub) & 1) << 4;
+        let c = nib | hb;
+        if q < 4 {
+            lo |= (c as u32) << (8 * q);
+        } else {
+            hi |= (c as u32) << (8 * (q - 4));
+        }
+        q += 1;
+    }
+    (lo, hi, ws, wm)
+}
+
+/// Decode 8 values of an IQ4_XS super-block sub-block into signed codebook
+/// values. Returns `(lo, hi, scale, 0)`.
+#[device]
+fn tc_decode_iq4xs(w: &[u8], row_off: usize, kb: usize, qs: usize) -> (u32, u32, f32, f32) {
+    let sb = kb / 8;
+    let sub = kb % 8;
+    let o = row_off + sb * 136;
+    let d = f16_bits_to_f32(read_u16_le(w, o));
+    let sh = read_u16_le(w, o + 2);
+    let ls = (((w[o + 4 + (sub >> 1)] >> (4 * (sub & 1))) & 15) as i32)
+        | ((((sh >> (2 * sub)) & 3) as i32) << 4);
+    let ws = d * ((ls - 32) as f32);
+    let mut lo = 0u32;
+    let mut hi = 0u32;
+    let mut q = 0usize;
+    while q < 8 {
+        let p = qs * 8 + q;
+        let b = w[o + 8 + 16 * sub + (p & 15)];
+        let n = if p < 16 {
+            (b & 15) as usize
+        } else {
+            (b >> 4) as usize
+        };
+        let c = KVALUES_IQ4NL[n] as i8 as u8 as u32;
+        if q < 4 {
+            lo |= c << (8 * q);
+        } else {
+            hi |= c << (8 * (q - 4));
+        }
+        q += 1;
+    }
+    (lo, hi, ws, 0.0)
+}
+
+/// Decode 8 values of a Q6_K super-block sub-block. Returns
+/// `(lo, hi, scale_half0, scale_half1)` for the two 16-value scales.
+#[device]
+fn tc_decode_q6k(w: &[u8], row_off: usize, kb: usize, qs: usize) -> (u32, u32, f32, f32) {
+    let sb = kb / 8;
+    let sub = kb % 8;
+    let o = row_off + sb * 210;
+    let d = f16_bits_to_f32(read_u16_le(w, o + 208));
+    let n = sub / 4;
+    let m = sub % 4;
+    let base = o + 192 + 8 * n + 2 * m;
+    let ws0 = d * (w[base] as i8 as f32);
+    let ws1 = d * (w[base + 1] as i8 as f32);
+    let mut lo = 0u32;
+    let mut hi = 0u32;
+    let mut q = 0usize;
+    while q < 8 {
+        let p = qs * 8 + q;
+        let a = w[o + 64 * n + p];
+        let c = w[o + 64 * n + 32 + p];
+        let h = w[o + 128 + 32 * n + p];
+        let raw = if m == 0 {
+            (a & 15) | ((h & 3) << 4)
+        } else if m == 1 {
+            (c & 15) | (((h >> 2) & 3) << 4)
+        } else if m == 2 {
+            (a >> 4) | (((h >> 4) & 3) << 4)
+        } else {
+            (c >> 4) | (((h >> 6) & 3) << 4)
+        };
+        let v = ((raw as i32) - 32) as i8 as u8 as u32;
+        if q < 4 {
+            lo |= v << (8 * q);
+        } else {
+            hi |= v << (8 * (q - 4));
+        }
+        q += 1;
+    }
+    (lo, hi, ws0, ws1)
+}
+
+#[device]
+fn tc_load_a(sw: *mut u32, r0: usize, r1: usize, tig: usize) -> [u32; 4] {
+    unsafe {
+        [
+            *sw.add(tc_sw(r0, tig)),
+            *sw.add(tc_sw(r1, tig)),
+            *sw.add(tc_sw(r0, tig + 4)),
+            *sw.add(tc_sw(r1, tig + 4)),
+        ]
+    }
+}
+
+#[device]
+fn tc_load_b(sa: *mut u32, tr: usize, tig: usize) -> [u32; 2] {
+    unsafe { [*sa.add(tc_sw(tr, tig)), *sa.add(tc_sw(tr, tig + 4))] }
+}
+
+/// Quantize contiguous f32 rows (`n_rows`, `nb` blocks of 32 values) into
+/// packed int8 words, block scales, and int8 code sums. One warp per block.
+#[kernel]
+pub fn quant_act_rows(
+    x: &[f32],
+    q: &mut [u32],
+    xs: &mut [f32],
+    xsum: &mut [f32],
+    n_rows: u32,
+    nb: u32,
+) {
+    let gid = thread::index_1d().get();
+    let w = (gid / 32) as usize;
+    let lane = warp::lane_id() as usize;
+    let nr = n_rows as usize;
+    let nblk = nb as usize;
+    let total = nr * nblk;
+    if w >= total {
+        return;
+    }
+    let row = w / nblk;
+    let kb = w % nblk;
+    let stride = nblk * 32;
+    let (word, scale, sum) = quant_act_word(x, row * stride, kb, lane, true);
+    if lane % 4 == 0 {
+        let o = w * 8 + lane / 4;
+        q[o] = word;
+    }
+    if lane == 0 {
+        xs[w] = scale;
+        xsum[w] = sum;
+    }
+}
+
+/// Quantize the `act[e]` rows named by a wave's 16-entry tile list into the
+/// entry-indexed quantized buffers. One block covers one tile's 16 rows x
+/// 16 K32 blocks = 256 warps (32 blocks).
+#[kernel]
+pub fn quant_act_tiles(
+    act: &[f32],
+    q: &mut [u32],
+    xs: &mut [f32],
+    xsum: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+) {
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let rel = blk / 32;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let base = tile * TC_TT;
+    let w = (blk % 32) * 8 + wid;
+    let tok = w / 16;
+    let kb = w % 16;
+    let e = tiles[base + tok];
+    if e == u32::MAX {
+        return;
+    }
+    let eu = e as usize;
+    let (word, scale, sum) = quant_act_word(act, eu * 512, kb, lane, true);
+    if lane % 4 == 0 {
+        let o = (eu * 16 + kb) * 8 + lane / 4;
+        q[o] = word;
+    }
+    if lane == 0 {
+        let o = eu * 16 + kb;
+        xs[o] = scale;
+        xsum[o] = sum;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_gateup_silu_iq4xs_tc(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    act: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+) {
+    const SB: usize = 8;
+    const ROWS: usize = 512;
+    const RPB: usize = 64;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 136;
+    static mut SWG: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWU: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWSG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWSU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    let swg_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWG) };
+    let swu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWU) };
+    let swsu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWSU) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TC_TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
+    let local_row = tid / 4;
+    let qs = tid % 4;
+    let row_g = row_base + local_row;
+    let row_off = row_g * SB * 136;
+    let wm = wid / 2;
+    let wn = wid % 2;
+    let eg = tiles[base + wn * 8 + group];
+    let eg_ok = eg != u32::MAX;
+    let qrow_g = if eg_ok { (eg as usize / 8) * 64 } else { 0 };
+    let ec0 = tiles[base + wn * 8 + 2 * tig];
+    let ec1 = tiles[base + wn * 8 + 2 * tig + 1];
+    let ec0_ok = ec0 != u32::MAX;
+    let ec1_ok = ec1 != u32::MAX;
+    let qrow_c0 = if ec0_ok { (ec0 as usize / 8) * 64 } else { 0 };
+    let qrow_c1 = if ec1_ok { (ec1 as usize / 8) * 64 } else { 0 };
+    let mut ag0 = 0.0f32;
+    let mut ag1 = 0.0f32;
+    let mut ag2 = 0.0f32;
+    let mut ag3 = 0.0f32;
+    let mut au0 = 0.0f32;
+    let mut au1 = 0.0f32;
+    let mut au2 = 0.0f32;
+    let mut au3 = 0.0f32;
+    let mut kb = 0usize;
+    while kb < 64 {
+        let (glo, ghi, gws, _) = tc_decode_iq4xs(w, row_off, kb, qs);
+        let (ulo, uhi, uws, _) = tc_decode_iq4xs(u, row_off, kb, qs);
+        unsafe {
+            SWG[tc_sw(local_row, 2 * qs)] = glo;
+            SWG[tc_sw(local_row, 2 * qs + 1)] = ghi;
+            SWU[tc_sw(local_row, 2 * qs)] = ulo;
+            SWU[tc_sw(local_row, 2 * qs + 1)] = uhi;
+            if qs == 0 {
+                SWSG[local_row] = gws;
+                SWSU[local_row] = uws;
+            }
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let ag = tc_load_a(swg_p, r0, r1, tig);
+        let au = tc_load_a(swu_p, r0, r1, tig);
+        let b = if eg_ok {
+            let qb = (qrow_g + kb) * 8;
+            [q[qb + tig], q[qb + tig + 4]]
+        } else {
+            [0, 0]
+        };
+        let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
+        let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+        let sw0 = unsafe { SWSG[r0] };
+        let sw1 = unsafe { SWSG[r1] };
+        let su0 = unsafe { SWSU[r0] };
+        let su1 = unsafe { SWSU[r1] };
+        let sx0 = if ec0_ok { qsc[qrow_c0 + kb] } else { 0.0 };
+        let sx1 = if ec1_ok { qsc[qrow_c1 + kb] } else { 0.0 };
+        ag0 += (dg[0] as f32) * sw0 * sx0;
+        ag1 += (dg[1] as f32) * sw0 * sx1;
+        ag2 += (dg[2] as f32) * sw1 * sx0;
+        ag3 += (dg[3] as f32) * sw1 * sx1;
+        au0 += (du[0] as f32) * su0 * sx0;
+        au1 += (du[1] as f32) * su0 * sx1;
+        au2 += (du[2] as f32) * su1 * sx0;
+        au3 += (du[3] as f32) * su1 * sx1;
+        thread::sync_threads();
+        kb += 1;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    let e0 = ec0;
+    let e1 = ec1;
+    if e0 != u32::MAX {
+        let h0 = ag0 * (1.0 / (1.0 + (-ag0).exp())) * au0;
+        let h2 = ag2 * (1.0 / (1.0 + (-ag2).exp())) * au2;
+        unsafe {
+            act[e0 as usize * ROWS + r0g] = h0;
+            act[e0 as usize * ROWS + r1g] = h2;
+        }
+    }
+    if e1 != u32::MAX {
+        let h1 = ag1 * (1.0 / (1.0 + (-ag1).exp())) * au1;
+        let h3 = ag3 * (1.0 / (1.0 + (-ag3).exp())) * au3;
+        unsafe {
+            act[e1 as usize * ROWS + r0g] = h1;
+            act[e1 as usize * ROWS + r1g] = h3;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_gateup_silu_q4k_tc(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    act: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+) {
+    const SB: usize = 8;
+    const ROWS: usize = 512;
+    const RPB: usize = 64;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 144;
+    static mut SWG: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWU: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWSG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWSU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    let swg_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWG) };
+    let swu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWU) };
+    let swsu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWSU) };
+    let swmu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWMU) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TC_TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
+    let local_row = tid / 4;
+    let qs = tid % 4;
+    let row_g = row_base + local_row;
+    let row_off = row_g * SB * 144;
+    let wm = wid / 2;
+    let wn = wid % 2;
+    let eg = tiles[base + wn * 8 + group];
+    let eg_ok = eg != u32::MAX;
+    let qrow_g = if eg_ok { (eg as usize / 8) * 64 } else { 0 };
+    let ec0 = tiles[base + wn * 8 + 2 * tig];
+    let ec1 = tiles[base + wn * 8 + 2 * tig + 1];
+    let ec0_ok = ec0 != u32::MAX;
+    let ec1_ok = ec1 != u32::MAX;
+    let qrow_c0 = if ec0_ok { (ec0 as usize / 8) * 64 } else { 0 };
+    let qrow_c1 = if ec1_ok { (ec1 as usize / 8) * 64 } else { 0 };
+    let mut ag0 = 0.0f32;
+    let mut ag1 = 0.0f32;
+    let mut ag2 = 0.0f32;
+    let mut ag3 = 0.0f32;
+    let mut au0 = 0.0f32;
+    let mut au1 = 0.0f32;
+    let mut au2 = 0.0f32;
+    let mut au3 = 0.0f32;
+    let mut kb = 0usize;
+    while kb < 64 {
+        let (glo, ghi, gws, gwm) = tc_decode_q4k(w, row_off, kb, qs);
+        let (ulo, uhi, uws, uwm) = tc_decode_q4k(u, row_off, kb, qs);
+        unsafe {
+            SWG[tc_sw(local_row, 2 * qs)] = glo;
+            SWG[tc_sw(local_row, 2 * qs + 1)] = ghi;
+            SWU[tc_sw(local_row, 2 * qs)] = ulo;
+            SWU[tc_sw(local_row, 2 * qs + 1)] = uhi;
+            if qs == 0 {
+                SWSG[local_row] = gws;
+                SWSU[local_row] = uws;
+                SWMG[local_row] = gwm;
+                SWMU[local_row] = uwm;
+            }
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let ag = tc_load_a(swg_p, r0, r1, tig);
+        let au = tc_load_a(swu_p, r0, r1, tig);
+        let b = if eg_ok {
+            let qb = (qrow_g + kb) * 8;
+            [q[qb + tig], q[qb + tig + 4]]
+        } else {
+            [0, 0]
+        };
+        let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
+        let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+        let sw0 = unsafe { SWSG[r0] };
+        let sw1 = unsafe { SWSG[r1] };
+        let su0 = unsafe { SWSU[r0] };
+        let su1 = unsafe { SWSU[r1] };
+        let mg0 = unsafe { SWMG[r0] };
+        let mg1 = unsafe { SWMG[r1] };
+        let mu0 = unsafe { SWMU[r0] };
+        let mu1 = unsafe { SWMU[r1] };
+        let sx0 = if ec0_ok { qsc[qrow_c0 + kb] } else { 0.0 };
+        let sx1 = if ec1_ok { qsc[qrow_c1 + kb] } else { 0.0 };
+        let sm0 = if ec0_ok { qsum[qrow_c0 + kb] } else { 0.0 };
+        let sm1 = if ec1_ok { qsum[qrow_c1 + kb] } else { 0.0 };
+        ag0 += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
+        ag1 += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
+        ag2 += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
+        ag3 += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
+        au0 += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
+        au1 += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
+        au2 += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
+        au3 += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+        thread::sync_threads();
+        kb += 1;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    let e0 = ec0;
+    let e1 = ec1;
+    if e0 != u32::MAX {
+        let h0 = ag0 * (1.0 / (1.0 + (-ag0).exp())) * au0;
+        let h2 = ag2 * (1.0 / (1.0 + (-ag2).exp())) * au2;
+        unsafe {
+            act[e0 as usize * ROWS + r0g] = h0;
+            act[e0 as usize * ROWS + r1g] = h2;
+        }
+    }
+    if e1 != u32::MAX {
+        let h1 = ag1 * (1.0 / (1.0 + (-ag1).exp())) * au1;
+        let h3 = ag3 * (1.0 / (1.0 + (-ag3).exp())) * au3;
+        unsafe {
+            act[e1 as usize * ROWS + r0g] = h1;
+            act[e1 as usize * ROWS + r1g] = h3;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_gateup_silu_q5k_tc(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    act: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+) {
+    const SB: usize = 8;
+    const ROWS: usize = 512;
+    const RPB: usize = 64;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 176;
+    static mut SWG: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWU: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWSG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWSU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    let swg_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWG) };
+    let swu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWU) };
+    let swsu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWSU) };
+    let swmu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWMU) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TC_TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, BLOB) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, BLOB) };
+    let local_row = tid / 4;
+    let qs = tid % 4;
+    let row_g = row_base + local_row;
+    let row_off = row_g * SB * 176;
+    let wm = wid / 2;
+    let wn = wid % 2;
+    let eg = tiles[base + wn * 8 + group];
+    let eg_ok = eg != u32::MAX;
+    let qrow_g = if eg_ok { (eg as usize / 8) * 64 } else { 0 };
+    let ec0 = tiles[base + wn * 8 + 2 * tig];
+    let ec1 = tiles[base + wn * 8 + 2 * tig + 1];
+    let ec0_ok = ec0 != u32::MAX;
+    let ec1_ok = ec1 != u32::MAX;
+    let qrow_c0 = if ec0_ok { (ec0 as usize / 8) * 64 } else { 0 };
+    let qrow_c1 = if ec1_ok { (ec1 as usize / 8) * 64 } else { 0 };
+    let mut ag0 = 0.0f32;
+    let mut ag1 = 0.0f32;
+    let mut ag2 = 0.0f32;
+    let mut ag3 = 0.0f32;
+    let mut au0 = 0.0f32;
+    let mut au1 = 0.0f32;
+    let mut au2 = 0.0f32;
+    let mut au3 = 0.0f32;
+    let mut kb = 0usize;
+    while kb < 64 {
+        let (glo, ghi, gws, gwm) = tc_decode_q5k(w, row_off, kb, qs);
+        let (ulo, uhi, uws, uwm) = tc_decode_q5k(u, row_off, kb, qs);
+        unsafe {
+            SWG[tc_sw(local_row, 2 * qs)] = glo;
+            SWG[tc_sw(local_row, 2 * qs + 1)] = ghi;
+            SWU[tc_sw(local_row, 2 * qs)] = ulo;
+            SWU[tc_sw(local_row, 2 * qs + 1)] = uhi;
+            if qs == 0 {
+                SWSG[local_row] = gws;
+                SWSU[local_row] = uws;
+                SWMG[local_row] = gwm;
+                SWMU[local_row] = uwm;
+            }
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let ag = tc_load_a(swg_p, r0, r1, tig);
+        let au = tc_load_a(swu_p, r0, r1, tig);
+        let b = if eg_ok {
+            let qb = (qrow_g + kb) * 8;
+            [q[qb + tig], q[qb + tig + 4]]
+        } else {
+            [0, 0]
+        };
+        let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
+        let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+        let sw0 = unsafe { SWSG[r0] };
+        let sw1 = unsafe { SWSG[r1] };
+        let su0 = unsafe { SWSU[r0] };
+        let su1 = unsafe { SWSU[r1] };
+        let mg0 = unsafe { SWMG[r0] };
+        let mg1 = unsafe { SWMG[r1] };
+        let mu0 = unsafe { SWMU[r0] };
+        let mu1 = unsafe { SWMU[r1] };
+        let sx0 = if ec0_ok { qsc[qrow_c0 + kb] } else { 0.0 };
+        let sx1 = if ec1_ok { qsc[qrow_c1 + kb] } else { 0.0 };
+        let sm0 = if ec0_ok { qsum[qrow_c0 + kb] } else { 0.0 };
+        let sm1 = if ec1_ok { qsum[qrow_c1 + kb] } else { 0.0 };
+        ag0 += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
+        ag1 += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
+        ag2 += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
+        ag3 += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
+        au0 += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
+        au1 += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
+        au2 += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
+        au3 += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+        thread::sync_threads();
+        kb += 1;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    let e0 = ec0;
+    let e1 = ec1;
+    if e0 != u32::MAX {
+        let h0 = ag0 * (1.0 / (1.0 + (-ag0).exp())) * au0;
+        let h2 = ag2 * (1.0 / (1.0 + (-ag2).exp())) * au2;
+        unsafe {
+            act[e0 as usize * ROWS + r0g] = h0;
+            act[e0 as usize * ROWS + r1g] = h2;
+        }
+    }
+    if e1 != u32::MAX {
+        let h1 = ag1 * (1.0 / (1.0 + (-ag1).exp())) * au1;
+        let h3 = ag3 * (1.0 / (1.0 + (-ag3).exp())) * au3;
+        unsafe {
+            act[e1 as usize * ROWS + r0g] = h1;
+            act[e1 as usize * ROWS + r1g] = h3;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_down_q5k_tc(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    contribs: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+) {
+    const SB: usize = 2;
+    const ROWS: usize = 2048;
+    const RPB: usize = 64;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 176;
+    static mut SWD: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWSD: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMD: SharedArray<f32, 64> = SharedArray::UNINIT;
+    let swd_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWD) };
+    let swmd_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWMD) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TC_TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
+    let local_row = tid / 4;
+    let qs = tid % 4;
+    let row_g = row_base + local_row;
+    let row_off = row_g * SB * 176;
+    let wm = wid / 2;
+    let wn = wid % 2;
+    let eg = tiles[base + wn * 8 + group];
+    let eg_ok = eg != u32::MAX;
+    let qrow_g = if eg_ok { eg as usize * 16 } else { 0 };
+    let ec0 = tiles[base + wn * 8 + 2 * tig];
+    let ec1 = tiles[base + wn * 8 + 2 * tig + 1];
+    let ec0_ok = ec0 != u32::MAX;
+    let ec1_ok = ec1 != u32::MAX;
+    let qrow_c0 = if ec0_ok { ec0 as usize * 16 } else { 0 };
+    let qrow_c1 = if ec1_ok { ec1 as usize * 16 } else { 0 };
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut kb = 0usize;
+    while kb < 16 {
+        let (lo, hi, ws, wm_v) = tc_decode_q5k(w, row_off, kb, qs);
+        unsafe {
+            SWD[tc_sw(local_row, 2 * qs)] = lo;
+            SWD[tc_sw(local_row, 2 * qs + 1)] = hi;
+            if qs == 0 {
+                SWSD[local_row] = ws;
+                SWMD[local_row] = wm_v;
+            }
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let a = tc_load_a(swd_p, r0, r1, tig);
+        let b = if eg_ok {
+            let qb = (qrow_g + kb) * 8;
+            [q[qb + tig], q[qb + tig + 4]]
+        } else {
+            [0, 0]
+        };
+        let d = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], a, b) };
+        let sw0 = unsafe { SWSD[r0] };
+        let sw1 = unsafe { SWSD[r1] };
+        let mg0 = unsafe { SWMD[r0] };
+        let mg1 = unsafe { SWMD[r1] };
+        let sx0 = if ec0_ok { qsc[qrow_c0 + kb] } else { 0.0 };
+        let sx1 = if ec1_ok { qsc[qrow_c1 + kb] } else { 0.0 };
+        let sm0 = if ec0_ok { qsum[qrow_c0 + kb] } else { 0.0 };
+        let sm1 = if ec1_ok { qsum[qrow_c1 + kb] } else { 0.0 };
+        a0 += sx0 * (sw0 * d[0] as f32 - mg0 * sm0);
+        a1 += sx1 * (sw0 * d[1] as f32 - mg0 * sm1);
+        a2 += sx0 * (sw1 * d[2] as f32 - mg1 * sm0);
+        a3 += sx1 * (sw1 * d[3] as f32 - mg1 * sm1);
+        thread::sync_threads();
+        kb += 1;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    let e0 = ec0;
+    let e1 = ec1;
+    if e0 != u32::MAX {
+        unsafe {
+            contribs[e0 as usize * ROWS + r0g] = a0;
+            contribs[e0 as usize * ROWS + r1g] = a2;
+        }
+    }
+    if e1 != u32::MAX {
+        unsafe {
+            contribs[e1 as usize * ROWS + r0g] = a1;
+            contribs[e1 as usize * ROWS + r1g] = a3;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_down_q6k_tc(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    contribs: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+) {
+    const SB: usize = 2;
+    const ROWS: usize = 2048;
+    const RPB: usize = 64;
+    const BPE: usize = ROWS / RPB;
+    const BLOB: usize = ROWS * SB * 210;
+    static mut SWD: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWS0: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWS1: SharedArray<f32, 64> = SharedArray::UNINIT;
+    let sws1_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWS1) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TC_TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
+    let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, BLOB) };
+    let local_row = tid / 4;
+    let qs = tid % 4;
+    let row_g = row_base + local_row;
+    let row_off = row_g * SB * 210;
+    let wm = wid / 2;
+    let wn = wid % 2;
+    let eg = tiles[base + wn * 8 + group];
+    let eg_ok = eg != u32::MAX;
+    let qrow_g = if eg_ok { eg as usize * 16 } else { 0 };
+    let ec0 = tiles[base + wn * 8 + 2 * tig];
+    let ec1 = tiles[base + wn * 8 + 2 * tig + 1];
+    let ec0_ok = ec0 != u32::MAX;
+    let ec1_ok = ec1 != u32::MAX;
+    let qrow_c0 = if ec0_ok { ec0 as usize * 16 } else { 0 };
+    let qrow_c1 = if ec1_ok { ec1 as usize * 16 } else { 0 };
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut kb = 0usize;
+    while kb < 16 {
+        let (lo, hi, ws0, ws1) = tc_decode_q6k(w, row_off, kb, qs);
+        unsafe {
+            SWD[tc_sw(local_row, 2 * qs)] = lo;
+            SWD[tc_sw(local_row, 2 * qs + 1)] = hi;
+            if qs == 0 {
+                SWS0[local_row] = ws0;
+                SWS1[local_row] = ws1;
+            }
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let a0h = unsafe { [SWD[tc_sw(r0, tig)], SWD[tc_sw(r1, tig)]] };
+        let a1h = unsafe { [SWD[tc_sw(r0, tig + 4)], SWD[tc_sw(r1, tig + 4)]] };
+        let b0 = if eg_ok { q[(qrow_g + kb) * 8 + tig] } else { 0 };
+        let b1 = if eg_ok {
+            q[(qrow_g + kb) * 8 + tig + 4]
+        } else {
+            0
+        };
+        let d0 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a0h, b0) };
+        let d1 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a1h, b1) };
+        let sw00 = unsafe { SWS0[r0] };
+        let sw01 = unsafe { SWS1[r0] };
+        let sw10 = unsafe { SWS0[r1] };
+        let sw11 = unsafe { SWS1[r1] };
+        let sx0 = if ec0_ok { qsc[qrow_c0 + kb] } else { 0.0 };
+        let sx1 = if ec1_ok { qsc[qrow_c1 + kb] } else { 0.0 };
+        a0 += ((d0[0] as f32) * sw00 + (d1[0] as f32) * sw01) * sx0;
+        a1 += ((d0[1] as f32) * sw00 + (d1[1] as f32) * sw01) * sx1;
+        a2 += ((d0[2] as f32) * sw10 + (d1[2] as f32) * sw11) * sx0;
+        a3 += ((d0[3] as f32) * sw10 + (d1[3] as f32) * sw11) * sx1;
+        thread::sync_threads();
+        kb += 1;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    let e0 = ec0;
+    let e1 = ec1;
+    if e0 != u32::MAX {
+        unsafe {
+            contribs[e0 as usize * ROWS + r0g] = a0;
+            contribs[e0 as usize * ROWS + r1g] = a2;
+        }
+    }
+    if e1 != u32::MAX {
+        unsafe {
+            contribs[e1 as usize * ROWS + r0g] = a1;
+            contribs[e1 as usize * ROWS + r1g] = a3;
         }
     }
 }
