@@ -258,6 +258,7 @@ impl Backend for NvidiaBackend {
                     ps,
                     &tokens[i..end],
                     pos,
+                    None,
                 ) {
                     res = Err(e);
                     break;
@@ -479,6 +480,16 @@ impl Backend for NvidiaBackend {
                 kv_ring_end: old_ring.1,
                 ple_toks: old_toks,
             });
+            let cap = prefill::VerifyCapture {
+                gdn_qkv: ms.gdn_qkv_ckpt.cu_deviceptr(),
+                gdn_ba: ms.gdn_ba_ckpt.cu_deviceptr(),
+                idx_keys: ms.idx_keys_ckpt.cu_deviceptr(),
+                ple_hist: ms.ple_hist_ckpt.cu_deviceptr(),
+                max_t: crate::backend::nvidia::mtp::MAX_SPEC_T,
+                conv_channels: a.ssm_conv_channels,
+                ba_width: 2 * a.ssm_v_heads,
+                idx_dim: a.indexer_dim,
+            };
             prefill::forward_chunk(
                 &self.weights.gpu,
                 &self.kernels,
@@ -487,6 +498,7 @@ impl Backend for NvidiaBackend {
                 ps,
                 tokens,
                 start,
+                Some(cap),
             )?;
             // capture the verify window's final target residuals
             unsafe {
@@ -501,15 +513,99 @@ impl Backend for NvidiaBackend {
                 crate::backend::cpu::model::ModelError(format!("window res copy: {e:?}"))
             })?;
             let mut rows = Vec::with_capacity(tlen);
-            for t in 0..tlen {
-                let ptr = ps.res.cu_deviceptr() + ((t * a.hc_dim * 4) as u64);
-                rows.push(forward::head_logits_from_row(
-                    &self.weights.gpu,
-                    &self.kernels,
-                    &self.weights,
-                    &mut scratch,
-                    ptr,
-                )?);
+            if tlen <= 8 {
+                // Batch the final HC mix rows and read the shared output
+                // weight once for the whole window.
+                let n_embd = a.n_embd;
+                let nb = (n_embd / 32) as u32;
+                for t in 0..tlen {
+                    let ptr = ps.res.cu_deviceptr() + ((t * a.hc_dim * 4) as u64);
+                    unsafe {
+                        cuda_core::memory::memcpy_dtod_async(
+                            scratch.res.cu_deviceptr(),
+                            ptr,
+                            a.hc_dim * 4,
+                            self.weights.gpu.stream.cu_stream(),
+                        )
+                    }
+                    .map_err(|e| {
+                        crate::backend::cpu::model::ModelError(format!(
+                            "verify head res copy: {e:?}"
+                        ))
+                    })?;
+                    forward::hc_mix_final(
+                        &self.weights.gpu,
+                        &self.kernels,
+                        &self.weights,
+                        &mut scratch,
+                    )?;
+                    unsafe {
+                        cuda_core::memory::memcpy_dtod_async(
+                            ps.x.cu_deviceptr() + ((t * n_embd * 4) as u64),
+                            scratch.mixed.cu_deviceptr(),
+                            n_embd * 4,
+                            self.weights.gpu.stream.cu_stream(),
+                        )
+                    }
+                    .map_err(|e| {
+                        crate::backend::cpu::model::ModelError(format!(
+                            "verify head mixed copy: {e:?}"
+                        ))
+                    })?;
+                }
+                let out_w = self.weights.resident("output.weight")?;
+                if tlen <= 4 {
+                    self.kernels.q8_gemv_multi2_ptr(
+                        &self.weights.gpu,
+                        out_w.cu_deviceptr() as usize,
+                        out_w.len(),
+                        &ps.x,
+                        &mut ms.verify_logits,
+                        nb,
+                        a.vocab as u32,
+                        tlen as u32,
+                    )?;
+                } else {
+                    self.kernels.q8_gemv_multi_ptr(
+                        &self.weights.gpu,
+                        out_w.cu_deviceptr() as usize,
+                        out_w.len(),
+                        &ps.x,
+                        &mut ms.verify_logits,
+                        nb,
+                        a.vocab as u32,
+                        tlen as u32,
+                    )?;
+                }
+                unsafe {
+                    cuda_core::memory::memcpy_dtoh_async(
+                        ms.verify_logits_host.as_mut_ptr(),
+                        ms.verify_logits.cu_deviceptr(),
+                        tlen * a.vocab * 4,
+                        self.weights.gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| {
+                    crate::backend::cpu::model::ModelError(format!("verify logits d2h: {e:?}"))
+                })?;
+                self.weights.gpu.stream.synchronize().map_err(|e| {
+                    crate::backend::cpu::model::ModelError(format!("verify sync: {e:?}"))
+                })?;
+                let host = ms.verify_logits_host.as_slice();
+                for t in 0..tlen {
+                    rows.push(host[t * a.vocab..(t + 1) * a.vocab].to_vec());
+                }
+            } else {
+                for t in 0..tlen {
+                    let ptr = ps.res.cu_deviceptr() + ((t * a.hc_dim * 4) as u64);
+                    rows.push(forward::head_logits_from_row(
+                        &self.weights.gpu,
+                        &self.kernels,
+                        &self.weights,
+                        &mut scratch,
+                        ptr,
+                    )?);
+                }
             }
             Ok(rows)
         })();

@@ -9,13 +9,15 @@
 
 use std::collections::VecDeque;
 
-use cuda_core::DeviceBuffer;
+use cuda_core::{DeviceBuffer, PinnedHostBuffer};
 
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::forward::{self, Scratch, DS_POS, DS_TOK, DS_WORDS};
 use crate::backend::nvidia::kernels::NvKernels;
+use crate::backend::nvidia::kv;
+use crate::backend::nvidia::prefill::VerifyCapture;
 use crate::backend::nvidia::session::NvSession;
 use crate::backend::nvidia::uploader;
 use crate::backend::nvidia::weights::NvWeights;
@@ -53,6 +55,9 @@ pub fn state_vram_bytes(a: &Arch) -> usize {
     } else {
         (a.ple_conv_kernel - 1) * a.ple_ngram * a.hc_dim
     };
+    let n_idx = (0..a.n_layer)
+        .filter(|&il| !a.recurrent[il] && a.compress_ratios.get(il).copied().unwrap_or(0) > 0)
+        .count();
     let ring: usize = (0..a.n_layer)
         .filter_map(|il| {
             if a.recurrent[il] {
@@ -72,7 +77,12 @@ pub fn state_vram_bytes(a: &Arch) -> usize {
         + a.n_expert_used
         + ssm
         + ring
-        + ple;
+        + ple
+        + n_rec * MAX_SPEC_T * a.ssm_conv_channels
+        + n_rec * MAX_SPEC_T * 2 * a.ssm_v_heads
+        + n_idx * MAX_SPEC_T * a.indexer_dim
+        + MAX_SPEC_T * ple
+        + MAX_SPEC_T * a.vocab;
     let u32_elems = DS_WORDS + a.n_expert_used;
     let u16_elems = 2 * MTP_WINDOW * a.n_head_kv * a.head_dim; // K + V
     f32_elems * 4 + u32_elems * 4 + u16_elems * 2
@@ -97,6 +107,13 @@ pub struct MtpState {
     pub ssm_snap: DeviceBuffer<f32>,
     pub ring_snap: DeviceBuffer<f32>,
     pub ple_snap: DeviceBuffer<f32>,
+    /// per-row verify capture used to restore a rejected window without replay
+    pub gdn_qkv_ckpt: DeviceBuffer<f32>,
+    pub gdn_ba_ckpt: DeviceBuffer<f32>,
+    pub idx_keys_ckpt: DeviceBuffer<f32>,
+    pub ple_hist_ckpt: DeviceBuffer<f32>,
+    pub verify_logits: DeviceBuffer<f32>,
+    pub verify_logits_host: PinnedHostBuffer<f32>,
     /// first valid absolute KV cell in the draft ring
     pub floor: Option<usize>,
     /// cell position the stored `first_draft` / `res_in` were produced for
@@ -155,6 +172,13 @@ impl MtpState {
         } else {
             (a.ple_conv_kernel - 1) * a.ple_ngram * a.hc_dim
         };
+        let n_idx = (0..a.n_layer)
+            .filter(|&il| !a.recurrent[il] && a.compress_ratios.get(il).copied().unwrap_or(0) > 0)
+            .count();
+        let ckpt_qkv = n_rec * MAX_SPEC_T * a.ssm_conv_channels;
+        let ckpt_ba = n_rec * MAX_SPEC_T * 2 * a.ssm_v_heads;
+        let ckpt_idx = n_idx * MAX_SPEC_T * a.indexer_dim;
+        let ckpt_ple = MAX_SPEC_T * ple_elems;
         let kv_elems = MTP_WINDOW * a.n_head_kv * a.head_dim;
         Ok(MtpState {
             res_in: alloc_f(gpu, a.hc_dim)?,
@@ -174,6 +198,13 @@ impl MtpState {
             ssm_snap: alloc_f(gpu, ssm_elems)?,
             ring_snap: alloc_f(gpu, ring_elems)?,
             ple_snap: alloc_f(gpu, ple_elems)?,
+            gdn_qkv_ckpt: alloc_f(gpu, ckpt_qkv.max(1))?,
+            gdn_ba_ckpt: alloc_f(gpu, ckpt_ba.max(1))?,
+            idx_keys_ckpt: alloc_f(gpu, ckpt_idx.max(1))?,
+            ple_hist_ckpt: alloc_f(gpu, ckpt_ple.max(1))?,
+            verify_logits: alloc_f(gpu, MAX_SPEC_T * a.vocab)?,
+            verify_logits_host: PinnedHostBuffer::zeroed(&gpu.ctx, MAX_SPEC_T * a.vocab)
+                .map_err(|e| ModelError(format!("mtp verify logits pinned: {e:?}")))?,
             floor: None,
             primed_pos: None,
             pending_pos: None,
@@ -368,6 +399,106 @@ fn restore_snapshot(gpu: &Gpu, sess: &mut NvSession, ms: &MtpState) -> R<()> {
             )
         }
         .map_err(|e| ModelError(format!("mtp restore ple: {e:?}")))?;
+    }
+    Ok(())
+}
+
+/// Restore the session to the state after `accepted` verified rows using the
+/// per-row checkpoint captured during verify (no model replay).
+#[allow(clippy::too_many_arguments)]
+fn restore_checkpoint(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    s: &mut Scratch,
+    ps: &mut crate::backend::nvidia::prefill::PrefillScratch,
+    sess: &mut NvSession,
+    ms: &MtpState,
+    saved: &VerifySaved,
+    window: &[u32],
+    accepted: usize,
+) -> R<()> {
+    let _ = s;
+    let a = &w.arch;
+    let start = saved.start_pos;
+    restore_snapshot(gpu, sess, ms)?;
+    sess.pos = start + accepted;
+    sess.kv_ring_start = saved.kv_ring_start;
+    sess.kv_ring_end = saved.kv_ring_end;
+    if sess.kv_host_backed {
+        let (rs, re) = kv::ring_range_after(
+            saved.kv_ring_start,
+            saved.kv_ring_end,
+            start as u32,
+            accepted as u32,
+            sess.kv_resident as u32,
+        );
+        sess.kv_ring_start = rs;
+        sess.kv_ring_end = re;
+    }
+    sess.ple_toks = saved.ple_toks.iter().copied().collect::<VecDeque<u32>>();
+    if !a.ple_layers.is_empty() {
+        let keep = a.ple_ngram.saturating_sub(1);
+        for &tok in &window[..accepted] {
+            sess.ple_toks.push_back(tok);
+            while sess.ple_toks.len() > keep {
+                sess.ple_toks.pop_front();
+            }
+        }
+    }
+    let cap = VerifyCapture {
+        gdn_qkv: ms.gdn_qkv_ckpt.cu_deviceptr(),
+        gdn_ba: ms.gdn_ba_ckpt.cu_deviceptr(),
+        idx_keys: ms.idx_keys_ckpt.cu_deviceptr(),
+        ple_hist: ms.ple_hist_ckpt.cu_deviceptr(),
+        max_t: MAX_SPEC_T,
+        conv_channels: a.ssm_conv_channels,
+        ba_width: 2 * a.ssm_v_heads,
+        idx_dim: a.indexer_dim,
+    };
+    let mut ssm_slot = 0usize;
+    for il in 0..a.n_layer {
+        if a.recurrent[il] {
+            crate::backend::nvidia::prefill::restore_gdn_checkpoint(
+                gpu, k, w, ps, sess, il, ssm_slot, accepted, cap,
+            )?;
+            ssm_slot += 1;
+        }
+    }
+    let mut idx_slot = 0usize;
+    for il in 0..a.n_layer {
+        let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+        if !a.recurrent[il] && ratio > 0 {
+            let raw = &sess.indexer[idx_slot].0;
+            for t in 0..accepted {
+                let slot = (start + t) % ratio;
+                let src = ms.idx_keys_ckpt.cu_deviceptr()
+                    + (((idx_slot * MAX_SPEC_T + t) * a.indexer_dim) * 4) as u64;
+                unsafe {
+                    cuda_core::memory::memcpy_dtod_async(
+                        raw.cu_deviceptr() + ((slot * a.indexer_dim) * 4) as u64,
+                        src,
+                        a.indexer_dim * 4,
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("indexer ring restore: {e:?}")))?;
+            }
+            idx_slot += 1;
+        }
+    }
+    if !a.ple_layers.is_empty() && !ms.ple_hist_ckpt.is_empty() {
+        let hist = sess.ple_hist.len();
+        let src = ms.ple_hist_ckpt.cu_deviceptr() + (((accepted - 1) * hist) * 4) as u64;
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                sess.ple_hist.cu_deviceptr(),
+                src,
+                hist * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("ple hist restore: {e:?}")))?;
     }
     Ok(())
 }
@@ -879,24 +1010,7 @@ pub fn spec_commit(
     }
     let start = saved.start_pos;
     if accepted < saved.window_len {
-        // Restore the pre-window recurrent/PLE/indexer state and replay the
-        // accepted prefix through the target. Recurrent state cannot be
-        // rolled back by position alone, so the replay rebuilds the exact
-        // accepted state (KV rows are overwritten in place).
-        restore_snapshot(gpu, sess, ms)?;
-        sess.pos = start;
-        sess.kv_ring_start = saved.kv_ring_start;
-        sess.kv_ring_end = saved.kv_ring_end;
-        sess.ple_toks = saved.ple_toks.iter().copied().collect::<VecDeque<u32>>();
-        crate::backend::nvidia::prefill::forward_chunk(
-            gpu,
-            k,
-            w,
-            sess,
-            ps,
-            &window[..accepted],
-            start,
-        )?;
+        restore_checkpoint(gpu, k, w, s, ps, sess, ms, &saved, window, accepted)?;
     }
     ms.accepted += accepted.saturating_sub(1) as u64;
 

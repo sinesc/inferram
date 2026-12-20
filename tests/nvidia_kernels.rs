@@ -4974,6 +4974,30 @@ fn q8_gemv_multi_is_bit_exact_with_single_token() {
             "q8_gemv_multi token {t} differs from q8_gemv"
         );
     }
+    // The two-rows-per-warp <=4-token kernel must also be bit-identical.
+    let mut out_multi2 = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * rows).unwrap();
+    kernels
+        .q8_gemv_multi2_ptr(
+            &gpu,
+            w_d.cu_deviceptr() as usize,
+            w.len(),
+            &x_d,
+            &mut out_multi2,
+            nb as u32,
+            rows as u32,
+            bt as u32,
+        )
+        .unwrap();
+    let got2 = out_multi2.to_host_vec(&gpu.stream).unwrap();
+    for i in 0..bt * rows {
+        assert_eq!(
+            got2[i].to_bits(),
+            got[i].to_bits(),
+            "q8_gemv_multi2 differs at token {} row {}",
+            i / rows,
+            i % rows
+        );
+    }
     eprintln!("PASS q8_gemv_multi_is_bit_exact_with_single_token");
 }
 

@@ -302,3 +302,77 @@ Shared by `generate` and `serve` (helper in `src/spec.rs`):
 - Sampled acceptance uses target-draw equality (exact, lower acceptance than
   stochastic rejection for flat distributions); stochastic proposal acceptance
   can be added later without changing the outer loop.
+
+### Phase 2 (small-batch verify, checkpoint rollback, batched QSA scoring)
+
+Implemented on top of Phase 1:
+
+- **`q8_gemv_multi2`** (`nv-kernels/src/lib.rs`): two weight rows x up to four
+  tokens per warp, same lane mapping / block order / `seg` split as `q8_gemv`,
+  so outputs stay bit-identical to single-token decode. `prefill::q8_gemm_deq`
+  routes `bt <= 4` here (previously one row per warp for all `bt <= 8`),
+  halving activation traffic on small chunks; guarded by the existing kernel
+  bit-equality test. Larger verify/replay batches (`bt <= 8`) stay on
+  `q8_gemv_multi`; `bt >= 9` unchanged.
+- **Batched verify head**: for `tlen <= 8`, `spec_verify` runs `hc_mix_final`
+  per row into `PrefillScratch::x`, then one batched output-weight GEMV
+  (`q8_gemv_multi2` for `<= 4`, `q8_gemv_multi` otherwise) into
+  `MtpState::verify_logits` and one D2H + sync instead of one blocking head
+  D2H per row. `verify_logits` / pinned host copy are included in
+  `MtpState::state_vram_bytes`.
+- **Per-row verify capture + checkpoint restore** (`VerifyCapture`,
+  `forward_chunk` capture arg, `restore_gdn_checkpoint`):
+  - `forward_chunk` captures, for a verify window, each recurrent layer's
+    per-token `qkv` and `ba_raw` (before conv/recurrence), each QSA layer's
+    per-token raw indexer keys (`idx_k`), and the PLE conv history after every
+    token (bt < 32 path).
+  - On rejection (`accepted < window`), `restore_checkpoint` restores the
+    pre-window SSM/conv/ring/PLE snapshot, replays only the GDN tail kernels
+    (`gdn_beta_g_batch_comb` -> `gdn_conv_batch` -> `gdn_l2_norm_qk_batch` ->
+    `gdn_recurrence_batch`) for the accepted rows from the captured `qkv`/
+    `ba_raw`, overwrites the raw indexer ring slots for the accepted rows from
+    the captured `idx_k`, copies the captured PLE history for row
+    `accepted-1`, rebuilds host `ple_toks` / `kv_ring_start/end`, and sets
+    `pos = start + accepted`. No full-model replay.
+  - Stale KV rows / pooled indexer blocks beyond the accepted prefix remain
+    subject to the existing invariant: they are overwritten before any query
+    can read them (causal masks/block counts derive from `pos`).
+  - `prefix_after_forward` still records only `window[..accepted]`.
+- **Batched QSA scoring spread** (`indexer_score_batch` fast path): the
+  `nh=4,dim=128` kernel now maps `grid_x` warps per token (each warp strides
+  `grid_x` blocks) instead of one warp per token looping every block.
+  `attn_step_batch` launches `bt * grid_x / 8` blocks with
+  `grid_x = clamp(ceil(2048/bt), 1, 512).min(stride)`, keeping all tokens
+  concurrent and filling the GPU at long context while preserving per-block
+  arithmetic order. Host selection only spawns threads when
+  `gn * stride >= 32768` (small score rows scan faster on one thread).
+- **MoE router**: dropped the unused `weights_m` D2H copy in
+  `moe_step_batch` (weighted_add consumes the device buffer).
+
+Measured (GPU0, greedy, `--spec 3` unless noted; relative numbers can vary
+with expert-cache/disk warmth):
+
+| Case | Phase 1 | Phase 2 |
+|---|---|---|
+| short real prompt verify / commit | ~32-36 ms / ~21-26 ms | ~22-26 ms / ~1.9 ms |
+| 4K-context prompt (ctx 32768) verify | ~42 ms | ~26-31 ms |
+| 16K-context prompt verify | not measured | ~27 ms |
+| repeated synthetic prompt, 40 tok | ~106 tok/s | ~157 tok/s |
+| same run plain decode | - | ~98 tok/s |
+| short real prompt k2/k3 | ~41-49 tok/s | ~70-78 tok/s (vs ~75 plain in the same run) |
+
+Validation: greedy/sampled spec output still equals plain decoding
+(`spec_decode_matches_plain`; `nvidia_kernels` q8 bit-exact test extended with
+`q8_gemv_multi2`); long-context (2100-token prompt, selected attention)
+spec-vs-plain greedy ids match for 8 tokens; `nvidia_prefill` short + long
+(rms `1.504e-1`), `nvidia_forward` 8/8, parity goldens, lib 142 pass, clippy
+clean (default + nvidia).
+
+Remaining Phase 2/3 work toward the 200+ tok/s 512k target: the verify window
+still runs the host-driven batched `forward_chunk` loop (per-layer MoE router
+D2H + host grouping + synchronous expert wait; ~12-16 ms/chunk, of which
+expert uploads ~4-10 ms). A genuine CUDA-graph verify window needs dynamic
+position/token arguments in the batched kernels (today `pos0` is baked at
+capture), asynchronous batched MoE publication/wait (T tokens per layer through
+the doorbell/log system), and host PLE gather staging moved out of the graph;
+that is the next step for the 512k/200 tok/s target.

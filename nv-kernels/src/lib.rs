@@ -411,6 +411,222 @@ pub fn q8_gemv_multi(
     }
 }
 
+/// Small-batch Q8_0 gemv, two rows x up to four tokens per warp.
+///
+/// Same per-(token, row) lane mapping, block order and `seg` split as
+/// `q8_gemv`, so results are bit-identical to `q8_gemv`/`q8_gemv_multi`.
+/// Computing two weight rows from one activation load halves the activation
+/// traffic that made the one-row kernel L1-bound on small batches.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn q8_gemv_multi2(
+    w: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    nb: u32,
+    rows: u32,
+    bt: u32,
+    seg: u32,
+) {
+    const R: usize = 2;
+    const T: usize = 4;
+    let gid = thread::index_1d().get();
+    let wid = (gid / 32) as usize;
+    let wb = wid % 8;
+    let lane = (gid % 32) as usize;
+    let seg = seg.max(1).min(8) as usize;
+    let gpb = 8 / seg;
+    let row_group = (wid / 8) * gpb + wb / seg;
+    let part = wb % seg;
+    let nb = nb as usize;
+    let rows = rows as usize;
+    let bt = bt as usize;
+    let per = (nb + seg - 1) / seg;
+    let lo = part * per;
+    let hi = (lo + per).min(nb);
+    let r0 = row_group * R;
+    let valid_r0 = r0 < rows;
+    let valid_r1 = r0 + 1 < rows;
+    let valid_group = valid_r0;
+    let mut a00 = 0.0f32;
+    let mut a01 = 0.0f32;
+    let mut a02 = 0.0f32;
+    let mut a03 = 0.0f32;
+    let mut a10 = 0.0f32;
+    let mut a11 = 0.0f32;
+    let mut a12 = 0.0f32;
+    let mut a13 = 0.0f32;
+    if valid_group && bt <= T && lo < hi {
+        let g = lane / 16;
+        let j = lane % 16;
+        let rstride = nb * 34;
+        let base0 = r0 * rstride;
+        let base1 = base0 + rstride;
+        let xlen = bt * nb * 16;
+        // SAFETY: launcher validates x holds bt*nb*32 floats.
+        let xv = unsafe { core::slice::from_raw_parts(x.as_ptr() as *const F32x2, xlen) };
+        let nfull = (hi - lo) / 2;
+        let mut p = 0;
+        while p < nfull {
+            let b = lo + 2 * p + g;
+            let o0 = base0 + b * 34;
+            let o1 = base1 + b * 34;
+            let d0 = f16_bits_to_f32(load_u16(w, o0));
+            let q0 = load_u16(w, o0 + 2 + 2 * j);
+            let d1 = f16_bits_to_f32(load_u16(w, o1));
+            let q1 = load_u16(w, o1 + 2 + 2 * j);
+            let p00 = (q0 & 0xff) as u8 as i8 as f32 * d0;
+            let p01 = (q0 >> 8) as u8 as i8 as f32 * d0;
+            let p10 = (q1 & 0xff) as u8 as i8 as f32 * d1;
+            let p11 = (q1 >> 8) as u8 as i8 as f32 * d1;
+            let xb = b * 16 + j;
+            if bt > 0 {
+                let xq = xv[xb].to_array();
+                a00 += p00 * xq[0];
+                a00 += p01 * xq[1];
+                a10 += p10 * xq[0];
+                a10 += p11 * xq[1];
+            }
+            if bt > 1 {
+                let xq = xv[nb * 16 + xb].to_array();
+                a01 += p00 * xq[0];
+                a01 += p01 * xq[1];
+                a11 += p10 * xq[0];
+                a11 += p11 * xq[1];
+            }
+            if bt > 2 {
+                let xq = xv[2 * nb * 16 + xb].to_array();
+                a02 += p00 * xq[0];
+                a02 += p01 * xq[1];
+                a12 += p10 * xq[0];
+                a12 += p11 * xq[1];
+            }
+            if bt > 3 {
+                let xq = xv[3 * nb * 16 + xb].to_array();
+                a03 += p00 * xq[0];
+                a03 += p01 * xq[1];
+                a13 += p10 * xq[0];
+                a13 += p11 * xq[1];
+            }
+            p += 1;
+        }
+        if ((hi - lo) & 1) != 0 && g == 0 {
+            let b = hi - 1;
+            let o0 = base0 + b * 34;
+            let o1 = base1 + b * 34;
+            let d0 = f16_bits_to_f32(load_u16(w, o0));
+            let q0 = load_u16(w, o0 + 2 + 2 * j);
+            let d1 = f16_bits_to_f32(load_u16(w, o1));
+            let q1 = load_u16(w, o1 + 2 + 2 * j);
+            let p00 = (q0 & 0xff) as u8 as i8 as f32 * d0;
+            let p01 = (q0 >> 8) as u8 as i8 as f32 * d0;
+            let p10 = (q1 & 0xff) as u8 as i8 as f32 * d1;
+            let p11 = (q1 >> 8) as u8 as i8 as f32 * d1;
+            let xb = b * 16 + j;
+            if bt > 0 {
+                let xq = xv[xb].to_array();
+                a00 += p00 * xq[0];
+                a00 += p01 * xq[1];
+                a10 += p10 * xq[0];
+                a10 += p11 * xq[1];
+            }
+            if bt > 1 {
+                let xq = xv[nb * 16 + xb].to_array();
+                a01 += p00 * xq[0];
+                a01 += p01 * xq[1];
+                a11 += p10 * xq[0];
+                a11 += p11 * xq[1];
+            }
+            if bt > 2 {
+                let xq = xv[2 * nb * 16 + xb].to_array();
+                a02 += p00 * xq[0];
+                a02 += p01 * xq[1];
+                a12 += p10 * xq[0];
+                a12 += p11 * xq[1];
+            }
+            if bt > 3 {
+                let xq = xv[3 * nb * 16 + xb].to_array();
+                a03 += p00 * xq[0];
+                a03 += p01 * xq[1];
+                a13 += p10 * xq[0];
+                a13 += p11 * xq[1];
+            }
+        }
+    }
+    let s00 = warp::reduce_sum_f32(a00);
+    let s01 = warp::reduce_sum_f32(a01);
+    let s02 = warp::reduce_sum_f32(a02);
+    let s03 = warp::reduce_sum_f32(a03);
+    let s10 = warp::reduce_sum_f32(a10);
+    let s11 = warp::reduce_sum_f32(a11);
+    let s12 = warp::reduce_sum_f32(a12);
+    let s13 = warp::reduce_sum_f32(a13);
+    if seg == 1 {
+        if valid_group && lane == 0 {
+            if valid_r1 {
+                let vals = [s00, s01, s02, s03, s10, s11, s12, s13];
+                let mut t = 0;
+                while t < bt {
+                    out[t * rows + r0] = vals[t];
+                    out[t * rows + r0 + 1] = vals[4 + t];
+                    t += 1;
+                }
+            } else {
+                if bt > 0 { out[r0] = s00; }
+                if bt > 1 { out[rows + r0] = s01; }
+                if bt > 2 { out[2 * rows + r0] = s02; }
+                if bt > 3 { out[3 * rows + r0] = s03; }
+            }
+        }
+        return;
+    }
+    static mut SLOTM2: SharedArray<f32, 64> = SharedArray::UNINIT;
+    if lane == 0 {
+        let wb0 = wb * 8;
+        // SAFETY: wb < 8, slots < 64; invalid groups write zeros
+        unsafe {
+            SLOTM2[wb0] = if valid_group { s00 } else { 0.0 };
+            SLOTM2[wb0 + 1] = if valid_group { s01 } else { 0.0 };
+            SLOTM2[wb0 + 2] = if valid_group { s02 } else { 0.0 };
+            SLOTM2[wb0 + 3] = if valid_group { s03 } else { 0.0 };
+            SLOTM2[wb0 + 4] = if valid_group && valid_r1 { s10 } else { 0.0 };
+            SLOTM2[wb0 + 5] = if valid_group && valid_r1 { s11 } else { 0.0 };
+            SLOTM2[wb0 + 6] = if valid_group && valid_r1 { s12 } else { 0.0 };
+            SLOTM2[wb0 + 7] = if valid_group && valid_r1 { s13 } else { 0.0 };
+        }
+    }
+    thread::sync_threads();
+    if part == 0 && valid_group && lane == 0 {
+        let base = (wb / seg) * seg * 8;
+        let mut s0 = [0.0f32; 4];
+        let mut s1 = [0.0f32; 4];
+        let mut i = 0;
+        while i < seg {
+            let o = base + i * 8;
+            // SAFETY: o + 7 < 64 for all warps in the block
+            unsafe {
+                s0[0] += SLOTM2[o];
+                s0[1] += SLOTM2[o + 1];
+                s0[2] += SLOTM2[o + 2];
+                s0[3] += SLOTM2[o + 3];
+                s1[0] += SLOTM2[o + 4];
+                s1[1] += SLOTM2[o + 5];
+                s1[2] += SLOTM2[o + 6];
+                s1[3] += SLOTM2[o + 7];
+            }
+            i += 1;
+        }
+        let mut t = 0;
+        while t < bt {
+            out[t * rows + r0] = s0[t];
+            if valid_r1 {
+                out[t * rows + r0 + 1] = s1[t];
+            }
+            t += 1;
+        }
+    }
+}
+
 /// Seg=1 pair of Q8_0 gemvs over one contiguous row stack, specialized for
 /// the GDN qkv+z projection (both parts have large row counts and nb=64, so
 /// the launcher's `q8_seg` is 1 for both). One warp per row, a single branch
@@ -1547,13 +1763,13 @@ pub fn indexer_score_batch(
     let warp = (tid / 32) as usize;
     let lane = tid % 32;
     if nh == 4 && d == 128 {
-        // Fast path for the real Qwen geometry: one warp per token, looping
-        // over all pooled blocks. Warps in a block process different tokens
-        // at the same block row, so the shared key vector is served by L1 and
-        // the launch is ceil(bt/8) blocks instead of bt*grid_x. Each query
-        // fragment stays in registers for the whole loop; arithmetic order
-        // matches the per-token reference exactly.
-        let t = blk * 8 + warp;
+        // Fast path for the real Qwen geometry: `grid_x` warps per token,
+        // each looping over pooled blocks with stride `grid_x`. The query
+        // fragment stays in registers; arithmetic per block is unchanged.
+        let gx = grid_x as usize;
+        let gw = blk * 8 + warp;
+        let t = gw / gx;
+        let cx = gw % gx;
         if t >= bt as usize {
             return;
         }
@@ -1585,7 +1801,7 @@ pub fn indexer_score_batch(
         let q13 = q_idx[qbase + 384 + lane + 32];
         let q14 = q_idx[qbase + 384 + lane + 64];
         let q15 = q_idx[qbase + 384 + lane + 96];
-        let mut j = 0usize;
+        let mut j = cx;
         while j < nb {
             let (kb, ok) = if j < n_full {
                 if (j + 1) * d <= blocks.len() {
@@ -1647,7 +1863,7 @@ pub fn indexer_score_batch(
                     scores[sbase + j] = r0 + r1 + r2 + r3;
                 }
             }
-            j += 1;
+            j += gx;
         }
         return;
     }

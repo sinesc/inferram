@@ -241,6 +241,9 @@ fn q8_gemm_deq(
             );
         }
     }
+    if btu <= 4 {
+        return k.q8_gemv_multi2_ptr(gpu, w_ptr as usize, w_len, x, out, nb, rows, bt);
+    }
     if btu <= 8 {
         return k.q8_gemv_multi_ptr(gpu, w_ptr as usize, w_len, x, out, nb, rows, bt);
     }
@@ -379,7 +382,7 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
 pub struct PrefillScratch {
     pub bt: usize,
     // core
-    x: DeviceBuffer<f32>,
+    pub(crate) x: DeviceBuffer<f32>,
     pub(crate) res: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
     mixed: DeviceBuffer<f32>,
@@ -438,7 +441,6 @@ pub struct PrefillScratch {
     qa_scale: DeviceBuffer<f32>,
     qa_sum: DeviceBuffer<f32>,
     sel_pinned: PinnedHostBuffer<u32>,
-    weights_pinned: PinnedHostBuffer<f32>,
     sel_event: CudaEvent,
     wave_event: CudaEvent,
     // PLE batched tile staging
@@ -539,7 +541,6 @@ impl PrefillScratch {
             qa_scale: alloc_f(gpu, bt * a.n_expert_used * 16)?,
             qa_sum: alloc_f(gpu, bt * a.n_expert_used * 16)?,
             sel_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used)?,
-            weights_pinned: alloc_pinned_f(ctx, bt * a.n_expert_used)?,
             sel_event: ctx
                 .new_event()
                 .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
@@ -590,6 +591,20 @@ impl PrefillScratch {
     }
 }
 
+/// Optional per-row state capture used by the MTP verify path so a rejected
+/// window can restore the accepted prefix without replaying it.
+#[derive(Clone, Copy)]
+pub struct VerifyCapture {
+    pub gdn_qkv: u64,
+    pub gdn_ba: u64,
+    pub idx_keys: u64,
+    pub ple_hist: u64,
+    pub max_t: usize,
+    pub conv_channels: usize,
+    pub ba_width: usize,
+    pub idx_dim: usize,
+}
+
 /// Per-chunk prefill counters (for the `INFERRAM_STATS` prefill line).
 #[derive(Default)]
 struct ChunkStats {
@@ -601,6 +616,7 @@ struct ChunkStats {
 /// One chunk of tokens at positions `pos0 .. pos0 + chunk.len()` through all
 /// layers. Returns nothing; the logits of the last token are produced by
 /// `head_logits` after the final chunk.
+#[allow(clippy::too_many_arguments)]
 pub fn forward_chunk(
     gpu: &Gpu,
     k: &NvKernels,
@@ -609,6 +625,7 @@ pub fn forward_chunk(
     ps: &mut PrefillScratch,
     chunk: &[u32],
     pos0: usize,
+    capture: Option<VerifyCapture>,
 ) -> R<()> {
     let a = &w.arch;
     let bt = chunk.len();
@@ -697,6 +714,18 @@ pub fn forward_chunk(
             if bt < 32 {
                 for (p, &tok) in chunk.iter().enumerate() {
                     ple_step_row(gpu, k, w, ps, sess, tok, p)?;
+                    if let Some(cap) = capture {
+                        let n = sess.ple_hist.len();
+                        unsafe {
+                            cuda_core::memory::memcpy_dtod_async(
+                                cap.ple_hist + ((p * n) * 4) as u64,
+                                sess.ple_hist.cu_deviceptr(),
+                                n * 4,
+                                gpu.stream.cu_stream(),
+                            )
+                        }
+                        .map_err(|e| ModelError(format!("ple hist capture: {e:?}")))?;
+                    }
                 }
             } else {
                 ple_layer_batch(gpu, k, w, ps, sess, chunk)?;
@@ -720,7 +749,7 @@ pub fn forward_chunk(
             pc = n;
         }
         if a.recurrent[il] {
-            gdn_step_batch(gpu, k, w, ps, sess, il, ssm_slot, bt)?;
+            gdn_step_batch(gpu, k, w, ps, sess, il, ssm_slot, bt, capture)?;
             if prof {
                 gpu.stream
                     .synchronize()
@@ -731,7 +760,9 @@ pub fn forward_chunk(
             }
             ssm_slot += 1;
         } else {
-            attn_step_batch(gpu, k, w, ps, sess, il, kv_slot, idx_slot, pos0, bt)?;
+            attn_step_batch(
+                gpu, k, w, ps, sess, il, kv_slot, idx_slot, pos0, bt, capture,
+            )?;
             if prof {
                 gpu.stream
                     .synchronize()
@@ -916,6 +947,7 @@ fn gdn_step_batch(
     il: usize,
     ssm_slot: usize,
     bt: usize,
+    capture: Option<VerifyCapture>,
 ) -> R<()> {
     let a = &w.arch;
     let eps = a.rms_eps;
@@ -962,6 +994,28 @@ fn gdn_step_batch(
         (2 * a.ssm_v_heads) as u32,
         bt_u,
     )?;
+    if let Some(cap) = capture {
+        let qoff = ((ssm_slot * cap.max_t) * cap.conv_channels * 4) as u64;
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                cap.gdn_qkv + qoff,
+                ps.qkv.cu_deviceptr(),
+                bt * cap.conv_channels * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("gdn qkv capture: {e:?}")))?;
+        let boff = ((ssm_slot * cap.max_t) * cap.ba_width * 4) as u64;
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                cap.gdn_ba + boff,
+                ps.ba_raw.cu_deviceptr(),
+                bt * cap.ba_width * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("gdn ba capture: {e:?}")))?;
+    }
     k.gdn_beta_g_batch_comb(
         gpu,
         &ps.ba_raw,
@@ -1041,6 +1095,106 @@ fn gdn_step_batch(
         a.n_embd as u32,
         bt_u,
     )?;
+    Ok(())
+}
+
+/// Rebuild one recurrent layer's state and conv history after a rejected verify
+/// window from the captured per-row `qkv`/`ba_raw` inputs, without replaying
+/// the whole model. The pre-window state/conv must already be restored.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_gdn_checkpoint(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    sess: &mut NvSession,
+    il: usize,
+    ssm_slot: usize,
+    bt: usize,
+    cap: VerifyCapture,
+) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+    let eps = a.rms_eps;
+    let bt_u = bt as u32;
+    let qoff = ((ssm_slot * cap.max_t) * cap.conv_channels * 4) as u64;
+    let boff = ((ssm_slot * cap.max_t) * cap.ba_width * 4) as u64;
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            ps.qkv.cu_deviceptr(),
+            cap.gdn_qkv + qoff,
+            bt * cap.conv_channels * 4,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("gdn qkv restore: {e:?}")))?;
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            ps.ba_raw.cu_deviceptr(),
+            cap.gdn_ba + boff,
+            bt * cap.ba_width * 4,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("gdn ba restore: {e:?}")))?;
+    k.gdn_beta_g_batch_comb(
+        gpu,
+        &ps.ba_raw,
+        w.resident_f32(&format!("{b}ssm_dt.bias"))?,
+        w.resident_f32(&format!("{b}ssm_a"))?,
+        &mut ps.beta,
+        &mut ps.g,
+        a.ssm_v_heads as u32,
+        bt_u,
+    )?;
+    {
+        let (_, conv) = &mut sess.ssm[ssm_slot];
+        k.gdn_conv_batch(
+            gpu,
+            &mut ps.g_conv,
+            conv,
+            &ps.qkv,
+            w.resident_f32(&format!("{b}ssm_conv1d.weight"))?,
+            a.ssm_conv_channels as u32,
+            a.ssm_conv_kernel as u32,
+            bt_u,
+        )?;
+    }
+    let kh = a.ssm_k_heads;
+    let st = a.ssm_state;
+    let vh = a.ssm_v_heads;
+    let q_elems = st * kh;
+    k.gdn_l2_norm_qk_batch(
+        gpu,
+        &ps.g_conv,
+        &mut ps.qn,
+        &mut ps.kn,
+        a.ssm_conv_channels as u32,
+        q_elems as u32,
+        kh as u32,
+        st as u32,
+        eps,
+        bt_u,
+    )?;
+    {
+        let (state, _) = &mut sess.ssm[ssm_slot];
+        k.gdn_recurrence_batch(
+            gpu,
+            state,
+            &ps.qn,
+            &ps.kn,
+            &ps.g_conv,
+            (2 * q_elems) as u32,
+            a.ssm_conv_channels as u32,
+            &ps.beta,
+            &ps.g,
+            &mut ps.o,
+            st as u32,
+            kh as u32,
+            vh as u32,
+            bt_u,
+        )?;
+    }
     Ok(())
 }
 
@@ -1138,6 +1292,7 @@ fn attn_step_batch(
     idx_slot: usize,
     pos0: usize,
     bt: usize,
+    capture: Option<VerifyCapture>,
 ) -> R<()> {
     let a = &w.arch;
     let b = format!("blk.{il}.");
@@ -1177,6 +1332,18 @@ fn attn_step_batch(
             dim as u32,
             bt_u,
         )?;
+        if let Some(cap) = capture {
+            let off = ((idx_slot * cap.max_t) * cap.idx_dim * 4) as u64;
+            unsafe {
+                cuda_core::memory::memcpy_dtod_async(
+                    cap.idx_keys + off,
+                    ps.idx_k.cu_deviceptr(),
+                    bt * cap.idx_dim * 4,
+                    gpu.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("indexer key capture: {e:?}")))?;
+        }
         let prefix = pos0 % ratio;
         let ring_ptr = sess.indexer[idx_slot].0.cu_deviceptr();
         let ext_ptr = ps.idx_keys_ext.cu_deviceptr();
@@ -1388,7 +1555,12 @@ fn attn_step_batch(
                 w.theta_scale,
                 n_rot,
             )?;
-            let grid_x = stride.div_ceil(8).clamp(1, 32) as u32;
+            // Spread scoring over enough warps to fill the GPU as the block
+            // count grows; for small chunks this keeps all tokens concurrent.
+            let grid_x = {
+                let want = 2048usize.div_ceil(bt.max(1));
+                want.clamp(1, 512).min(stride.max(1)) as u32
+            };
             // Process token groups whose score rows fit the bounded scratch;
             // at long contexts this replaces the per-token fallback that used
             // to score and wait once per token and layer.
@@ -1446,10 +1618,17 @@ fn attn_step_batch(
                     let cells_all =
                         &mut ps.cells_rows_pinned.as_mut_slice()[g0 * width..(g0 + gn) * width];
                     let counts_all = &mut ps.cell_counts_pinned.as_mut_slice()[g0..g0 + gn];
-                    let nthreads = std::thread::available_parallelism()
-                        .map(|n| n.get().clamp(1, 16))
-                        .unwrap_or(4)
-                        .min(gn.max(1));
+                    // Thread spawn costs more than the scan for small score
+                    // rows; only parallelise when there is enough work.
+                    let work = gn.saturating_mul(stride);
+                    let nthreads = if work >= 32 * 1024 {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get().clamp(1, 16))
+                            .unwrap_or(4)
+                            .min(gn.max(1))
+                    } else {
+                        1
+                    };
                     let per = gn.div_ceil(nthreads).max(1);
                     let sel_result: R<()> = std::thread::scope(|scope| {
                         let mut handles = Vec::new();
@@ -1887,15 +2066,6 @@ fn moe_step_batch(
             )
         }
         .map_err(|e| ModelError(format!("router sel d2h: {e:?}")))?;
-        unsafe {
-            cuda_core::memory::memcpy_dtoh_async(
-                ps.weights_pinned.as_mut_ptr(),
-                ps.weights_m.cu_deviceptr(),
-                n_sel_total * 4,
-                gpu.stream.cu_stream(),
-            )
-        }
-        .map_err(|e| ModelError(format!("router weights d2h: {e:?}")))?;
         if use_cpu {
             unsafe {
                 cuda_core::memory::memcpy_dtoh_async(

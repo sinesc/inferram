@@ -32,6 +32,7 @@ pub struct NvKernels {
     module: Arc<Module>,
     q8_gemv: Function,
     q8_gemv_multi: Function,
+    q8_gemv_multi2: Function,
     q8_gemv_dual: Function,
     q8_gemv_dual_seg1: Function,
     q8_gemv_up_mix: Function,
@@ -207,6 +208,7 @@ impl NvKernels {
         Ok(NvKernels {
             q8_gemv: resolve("q8_gemv")?,
             q8_gemv_multi: resolve("q8_gemv_multi")?,
+            q8_gemv_multi2: resolve("q8_gemv_multi2")?,
             q8_gemv_dual: resolve("q8_gemv_dual")?,
             q8_gemv_dual_seg1: resolve("q8_gemv_dual_seg1")?,
             q8_gemv_up_mix: resolve("q8_gemv_up_mix")?,
@@ -2443,7 +2445,7 @@ impl NvKernels {
             (&mut p_tok_start as *mut u32).cast(),
         ];
         let blocks = if heads == 4 && dim == 128 {
-            bt.div_ceil(8)
+            (bt * grid_x).div_ceil(8)
         } else {
             bt * grid_x
         };
@@ -6667,6 +6669,60 @@ impl NvKernels {
         ];
         self.launch(gpu, &self.mtp_attend_window, n_head, &mut params)
     }
+    /// Small-batch Q8_0 gemv, two rows x up to four tokens per warp
+    /// (bit-identical to `q8_gemv` per token/row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_gemv_multi2_ptr(
+        &self,
+        gpu: &Gpu,
+        w_addr: usize,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (rows_u, nb_u, bt_u) = (rows as usize, nb as usize, bt as usize);
+        if bt == 0
+            || bt > 4
+            || rows == 0
+            || nb == 0
+            || w_len < rows_u * nb_u * 34
+            || x.len() < bt_u * nb_u * 32
+            || out.len() < bt_u * rows_u
+        {
+            return Err(ModelError("q8_gemv_multi2: bad shapes".into()));
+        }
+        let seg = q8_seg(rows_u, nb_u) as u32;
+        let row_groups = rows_u.div_ceil(2);
+        let gpb = 8 / seg as usize;
+        let blocks = row_groups.div_ceil(gpb) as u32;
+        let mut p_w = w_addr as cuda_core::sys::CUdeviceptr;
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_nb = nb;
+        let mut p_rows = rows;
+        let mut p_bt = bt;
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_rows as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv_multi2, blocks, &mut params)
+    }
+
     /// Small-batch Q8_0 gemv (bt <= 8): one weight scan serves all tokens.
     #[allow(clippy::too_many_arguments)]
     pub fn q8_gemv_multi_ptr(
