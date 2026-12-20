@@ -213,5 +213,23 @@ fn spec_decode_matches_plain() {
     );
     let stats2 = model.spec_stats(sess.as_ref()).unwrap_or_default();
     eprintln!("sampled spec: {stats2}");
-    eprintln!("PASS spec_decode_matches_plain");
+
+    // --- long-context QSA select-regime verify graphs (pos > dense_limit) ----
+    let base: [u32; 10] = [9419, 0, 353, 2688, 491, 310, 411, 11509, 321, 353];
+    let long_prompt: Vec<u32> = (0..2200).map(|i| base[i % base.len()]).collect();
+    sess.reset();
+    let lp3 = model
+        .forward(sess.as_mut(), &long_prompt)
+        .expect("plain3 prompt");
+    let (want_l, _) = plain_tokens(model.as_ref(), sess.as_mut(), &lp3, 8, 0.0, 0, 1.0, 0, &[]);
+    sess.reset();
+    let ls3 = model
+        .forward(sess.as_mut(), &long_prompt)
+        .expect("spec3 prompt");
+    let got_l = spec_tokens(model.as_ref(), sess.as_mut(), &ls3, 8, 0.0, 0, 1.0, 0, &[]);
+    assert_eq!(
+        got_l, want_l,
+        "long-context select-regime speculative tokens differ from plain"
+    );
+    eprintln!("PASS spec_decode_matches_plain (incl. select-regime graphs)");
 }

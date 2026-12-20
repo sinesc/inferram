@@ -62,6 +62,7 @@ pub const DS_SEQ: usize = 2;
 pub const DS_HEAD_BASE: usize = 3;
 pub const DS_KV_RING_START: usize = 4;
 pub const DS_KV_RING_END: usize = 5;
+pub const DS_BT: usize = 6;
 pub const DS_WORDS: usize = 8;
 
 /// Dense-regime limit for a model: the smallest causal length at which any
@@ -96,7 +97,7 @@ enum StepMode {
 }
 
 /// QSA attention layers in model order (layers with compress ratio > 0).
-fn qsa_layers(a: &Arch) -> Vec<usize> {
+pub(crate) fn qsa_layers(a: &Arch) -> Vec<usize> {
     (0..a.n_layer)
         .filter(|&il| !a.recurrent[il] && a.compress_ratios.get(il).copied().unwrap_or(0) > 0)
         .collect()
@@ -106,7 +107,7 @@ fn qsa_layers(a: &Arch) -> Vec<usize> {
 /// layer with the same selection width (true for the current artifact, where
 /// all 10 attention layers have ratio 4 and width 2051). Anything else stays on
 /// the eager path.
-fn select_graph_supported(a: &Arch) -> bool {
+pub(crate) fn select_graph_supported(a: &Arch) -> bool {
     let mut width: Option<usize> = None;
     let mut any = false;
     for il in 0..a.n_layer {
@@ -999,6 +1000,7 @@ fn begin_decode_token(
         st[DS_POS] = sess.pos as u32;
         st[DS_SEQ] = seq;
         st[DS_HEAD_BASE] = head_base;
+        st[DS_BT] = 1;
         if sess.kv_host_backed {
             let pos = sess.pos as u32;
             let (rs, re) = kv::ring_range_after(

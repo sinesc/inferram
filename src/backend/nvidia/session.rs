@@ -182,6 +182,8 @@ pub struct NvSession {
     pub segment_graphs: Vec<TokenGraph>,
     /// captured dense verify-window graphs keyed by window length
     pub verify_graphs: std::collections::HashMap<usize, TokenGraph>,
+    /// captured select-regime verify segment graphs keyed by window length
+    pub verify_segment_graphs: std::collections::HashMap<usize, Vec<TokenGraph>>,
     /// set when capture failed; this session stays on the eager path
     pub graph_disabled: bool,
     stream: Arc<Stream>,
@@ -376,6 +378,7 @@ impl NvSession {
             dense_graph: None,
             segment_graphs: Vec::new(),
             verify_graphs: std::collections::HashMap::new(),
+            verify_segment_graphs: std::collections::HashMap::new(),
             graph_disabled: false,
             stream: Arc::clone(&gpu.stream),
             ctx: Arc::clone(&gpu.ctx),
@@ -802,6 +805,7 @@ impl Drop for NvSession {
         self.dense_graph = None;
         self.segment_graphs.clear();
         self.verify_graphs.clear();
+        self.verify_segment_graphs.clear();
     }
 }
 

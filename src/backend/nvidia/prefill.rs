@@ -21,7 +21,7 @@ use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::forward::{
-    self, Scratch, DS_HEAD_BASE, DS_POS, DS_SEQ, DS_TOK, DS_WORDS, MAX_DENSE_CELLS,
+    self, Scratch, DS_BT, DS_HEAD_BASE, DS_POS, DS_SEQ, DS_TOK, DS_WORDS, MAX_DENSE_CELLS,
 };
 use crate::backend::nvidia::kernels::NvKernels;
 use crate::backend::nvidia::kv::{self, KvFormat};
@@ -368,7 +368,10 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
     let idx_dim = a.indexer_dim.max(1);
     let ratio_max = a.compress_ratios.iter().copied().max().unwrap_or(1).max(1);
     let score_slots = n_blocks(cap, ratio_max).max(1);
-    let qsa_cap = qsa_score_cap(bt, score_slots);
+    let qsa_cap = qsa_score_cap(bt, score_slots).max(qsa_score_cap(
+        crate::backend::nvidia::mtp::MAX_SPEC_T,
+        score_slots,
+    ));
     let fixed = PLE_TILE * (2 * a.ple_embd + 2 * a.n_embd + 6 * a.hc_dim)
         + a.ple_embd
         + 7 * a.hc_dim
@@ -491,6 +494,10 @@ impl PrefillScratch {
         let idx_dim = a.indexer_dim.max(1);
         let ratio_max = a.compress_ratios.iter().copied().max().unwrap_or(1).max(1);
         let score_slots = n_blocks(cap, ratio_max).max(1);
+        let qsa_cap = qsa_score_cap(bt, score_slots).max(qsa_score_cap(
+            crate::backend::nvidia::mtp::MAX_SPEC_T,
+            score_slots,
+        ));
         Ok(PrefillScratch {
             bt,
             x: alloc_f(gpu, bt * a.n_embd)?,
@@ -529,8 +536,8 @@ impl PrefillScratch {
             scores_event: ctx
                 .new_event()
                 .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
-            qsa_scores: alloc_f(gpu, qsa_score_cap(bt, score_slots))?,
-            qsa_scores_pinned: alloc_pinned_f(ctx, qsa_score_cap(bt, score_slots))?,
+            qsa_scores: alloc_f(gpu, qsa_cap)?,
+            qsa_scores_pinned: alloc_pinned_f(ctx, qsa_cap)?,
             qsa_tails: alloc_f(gpu, bt * idx_dim)?,
             logits_r: alloc_f(gpu, bt * a.n_expert)?,
             sel: alloc_u32(gpu, bt * a.n_expert_used)?,
@@ -906,6 +913,7 @@ pub fn prepare_verify_chunk(
         st[DS_POS] = pos0 as u32;
         st[DS_SEQ] = seq;
         st[DS_HEAD_BASE] = w.token_head_base();
+        st[DS_BT] = bt as u32;
         st[forward::DS_KV_RING_START] = if sess.kv_host_backed {
             sess.kv_ring_start
         } else {
@@ -1009,6 +1017,630 @@ pub fn enqueue_verify_body(
     Ok(())
 }
 
+/// Slot indices (ssm, kv, indexer) for layers before `il`.
+fn slots_before(a: &crate::arch::Arch, il: usize) -> (usize, usize, usize) {
+    let mut ssm = 0usize;
+    let mut kv = 0usize;
+    let mut idx = 0usize;
+    for j in 0..il {
+        if a.recurrent[j] {
+            ssm += 1;
+        } else {
+            kv += 1;
+            if a.compress_ratios.get(j).copied().unwrap_or(0) > 0 {
+                idx += 1;
+            }
+        }
+    }
+    (ssm, kv, idx)
+}
+
+/// One recurrent layer of a verify segment (device only, async MoE).
+#[allow(clippy::too_many_arguments)]
+fn verify_recurrent_layer(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    sess: &mut NvSession,
+    ps: &mut PrefillScratch,
+    il: usize,
+    bt: usize,
+    capture: Option<VerifyCapture>,
+) -> R<()> {
+    let a = &w.arch;
+    if a.ple_layers.contains(&il) {
+        enqueue_ple_device(gpu, k, w, ps, sess, bt)?;
+    }
+    hc_mix_batch(gpu, k, w, ps, il, "attn", bt)?;
+    let (ssm_slot, _, _) = slots_before(a, il);
+    gdn_step_batch(gpu, k, w, ps, sess, il, ssm_slot, bt, capture)?;
+    hc_combine_batch(gpu, k, w, ps, bt)?;
+    hc_mix_batch(gpu, k, w, ps, il, "ffn", bt)?;
+    moe_step_batch_async(gpu, k, w, ps, il, bt)?;
+    hc_combine_batch(gpu, k, w, ps, bt)?;
+    Ok(())
+}
+
+/// Attention pre-selection half for a captured verify segment: indexer key
+/// projection/pool/score, q/k/v projections, qk prep, KV append, and raw ring
+/// save. Host QSA selection and attention run after the segment graph returns.
+#[allow(clippy::too_many_arguments)]
+fn verify_attn_pre(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    sess: &mut NvSession,
+    ps: &mut PrefillScratch,
+    il: usize,
+    kv_slot: usize,
+    idx_slot: usize,
+    pos0: usize,
+    bt: usize,
+    capture: Option<VerifyCapture>,
+) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+    let nb = (a.n_embd / 32) as u32;
+    let bt_u = bt as u32;
+    let n_cached_last = pos0 + bt;
+    let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+    if ratio == 0 {
+        return Err(ModelError(format!(
+            "verify segment attention layer {il} has no indexer"
+        )));
+    }
+    let width = a.indexer_top_k + ratio - 1;
+    if width > MAX_DENSE_CELLS {
+        return Err(ModelError(format!(
+            "selection width {width} exceeds the kernel bound {MAX_DENSE_CELLS}"
+        )));
+    }
+    let dim = a.indexer_dim;
+    let n_rot = a.rope_dim_count as u32;
+
+    // indexer raw keys + extended buffer
+    k.bf16_gemm(
+        gpu,
+        w.resident(&format!("{b}indexer.k_proj.weight"))?,
+        &ps.mixed,
+        &mut ps.idx_k,
+        a.n_embd as u32,
+        dim as u32,
+        bt_u,
+    )?;
+    if let Some(cap) = capture {
+        let off = ((idx_slot * cap.max_t) * cap.idx_dim * 4) as u64;
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                cap.idx_keys + off,
+                ps.idx_k.cu_deviceptr(),
+                bt * cap.idx_dim * 4,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("indexer key capture: {e:?}")))?;
+    }
+    let ring = &sess.indexer[idx_slot].0;
+    k.indexer_keys_ext_batch_state(
+        gpu,
+        &ps.idx_k,
+        ring,
+        &mut ps.idx_keys_ext,
+        &ps.route_state,
+        bt_u,
+        ratio as u32,
+        dim as u32,
+    )?;
+
+    // projections + q/k prep + KV append
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}attn_q.weight"))?,
+        &mut ps.contribs,
+        &ps.mixed,
+        &mut ps.qg,
+        nb,
+        (2 * a.head_dim * a.n_head) as u32,
+        bt_u,
+    )?;
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}attn_k.weight"))?,
+        &mut ps.contribs,
+        &ps.mixed,
+        &mut ps.kk,
+        nb,
+        (a.head_dim * a.n_head_kv) as u32,
+        bt_u,
+    )?;
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}attn_v.weight"))?,
+        &mut ps.contribs,
+        &ps.mixed,
+        &mut ps.vv_a,
+        nb,
+        (a.head_dim * a.n_head_kv) as u32,
+        bt_u,
+    )?;
+    k.qk_prep_batch(
+        gpu,
+        &mut ps.qg,
+        &ps.kk,
+        &mut ps.kn_a,
+        w.resident_f32(&format!("{b}attn_q_norm.weight"))?,
+        w.resident_f32(&format!("{b}attn_k_norm.weight"))?,
+        pos0 as u32,
+        &ps.route_state,
+        w.theta_scale,
+        a.rms_eps,
+        n_rot,
+        a.n_head as u32,
+        a.n_head_kv as u32,
+        bt_u,
+    )?;
+    let format = sess.kv_format;
+    let mask = sess.kv_ring_mask;
+    let layer = &mut sess.kv[kv_slot];
+    match &mut layer.storage {
+        KvStorage::Device { k: kbuf, v: vbuf } => {
+            k.kv_append_batch(
+                gpu,
+                &ps.kn_a,
+                &ps.vv_a,
+                kbuf,
+                vbuf,
+                pos0 as u32,
+                &ps.route_state,
+                0,
+                a.n_head_kv as u32,
+                a.head_dim as u32,
+                bt_u,
+            )?;
+        }
+        KvStorage::Host { host, ring, .. } => {
+            if format == KvFormat::Int8 {
+                k.kv_append_host_q8_batch(
+                    gpu,
+                    &ps.kn_a,
+                    &ps.vv_a,
+                    host,
+                    ring,
+                    pos0 as u32,
+                    &ps.route_state,
+                    a.n_head_kv as u32,
+                    a.head_dim as u32,
+                    mask,
+                    bt_u,
+                )?;
+            } else {
+                k.kv_append_host_f16_batch(
+                    gpu,
+                    &ps.kn_a,
+                    &ps.vv_a,
+                    host,
+                    ring,
+                    pos0 as u32,
+                    &ps.route_state,
+                    a.n_head_kv as u32,
+                    a.head_dim as u32,
+                    mask,
+                    bt_u,
+                )?;
+            }
+        }
+    }
+
+    // indexer query + pooling + scoring
+    let k_norm = w.resident_f32(&format!("{b}indexer.k_norm.weight"))?;
+    let q_norm = w.resident_f32(&format!("{b}indexer.q_norm.weight"))?;
+    let blocks = &mut sess.indexer[idx_slot].1;
+    let keys = &ps.idx_keys_ext;
+    let rows_q = a.indexer_n_heads.max(1) * dim;
+    k.bf16_gemm(
+        gpu,
+        w.resident(&format!("{b}indexer.q_proj.weight"))?,
+        &ps.mixed,
+        &mut ps.idx_q,
+        a.n_embd as u32,
+        rows_q as u32,
+        bt_u,
+    )?;
+    k.rms_norm_rows(
+        gpu,
+        &ps.idx_q,
+        q_norm,
+        &mut ps.idx_qn,
+        dim as u32,
+        a.rms_eps,
+        bt_u * a.indexer_n_heads.max(1) as u32,
+    )?;
+    k.rope_batch(
+        gpu,
+        &mut ps.idx_qn,
+        dim as u32,
+        n_rot,
+        pos0 as u32,
+        &ps.route_state,
+        a.indexer_n_heads.max(1) as u32,
+        w.theta_scale,
+        bt_u,
+    )?;
+    k.indexer_pool_complete_batch_dyn(
+        gpu,
+        keys,
+        k_norm,
+        blocks,
+        &ps.route_state,
+        bt_u,
+        ratio as u32,
+        dim as u32,
+        a.rms_eps,
+        w.theta_scale,
+        n_rot,
+    )?;
+    k.indexer_pool_tail_batch(
+        gpu,
+        keys,
+        k_norm,
+        &mut ps.qsa_tails,
+        pos0 as u32,
+        &ps.route_state,
+        (pos0 % ratio) as u32,
+        bt_u,
+        ratio as u32,
+        width as u32,
+        dim as u32,
+        a.rms_eps,
+        w.theta_scale,
+        n_rot,
+    )?;
+    let stride = n_cached_last.div_ceil(ratio);
+    // Fixed grid for graph replay: grid_x depends only on the window length
+    // (and the capture-time stride, which is already in the select regime).
+    let grid_x = {
+        let want = 2048usize.div_ceil(bt.max(1));
+        want.clamp(1, 512).min(stride.max(1)) as u32
+    };
+    k.indexer_score_batch(
+        gpu,
+        blocks,
+        &ps.qsa_tails,
+        &ps.idx_qn,
+        &mut ps.qsa_scores,
+        pos0 as u32,
+        &ps.route_state,
+        bt_u,
+        grid_x,
+        ratio as u32,
+        a.indexer_n_heads as u32,
+        dim as u32,
+        stride as u32,
+        0,
+    )?;
+    let ring = &mut sess.indexer[idx_slot].0;
+    k.indexer_ring_save_batch_state(
+        gpu,
+        &ps.idx_keys_ext,
+        ring,
+        &ps.route_state,
+        bt_u,
+        ratio as u32,
+        dim as u32,
+    )?;
+    Ok(())
+}
+
+/// Attention post-selection half for a captured verify segment: uses the cells
+/// uploaded by the host between segment graphs and writes `ps.block_out`.
+#[allow(clippy::too_many_arguments)]
+fn verify_attn_post(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    sess: &mut NvSession,
+    ps: &mut PrefillScratch,
+    il: usize,
+    kv_slot: usize,
+    pos0: usize,
+    bt: usize,
+) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+    let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+    if ratio == 0 {
+        return Err(ModelError(format!(
+            "verify segment attention layer {il} has no indexer"
+        )));
+    }
+    let width = a.indexer_top_k + ratio - 1;
+    attend_batch_dispatch(
+        gpu,
+        k,
+        sess,
+        kv_slot,
+        &ps.qg,
+        &ps.cells_rows,
+        &ps.cell_counts,
+        &mut ps.attn_gated,
+        pos0 as u32,
+        &ps.route_state,
+        width as u32,
+        a.n_head as u32,
+        a.n_head_kv as u32,
+        a.gqa_group as u32,
+        bt as u32,
+    )?;
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}attn_output.weight"))?,
+        &mut ps.contribs,
+        &ps.attn_gated,
+        &mut ps.block_out,
+        (a.head_dim * a.n_head / 32) as u32,
+        a.n_embd as u32,
+        bt as u32,
+    )?;
+    Ok(())
+}
+
+/// Device-only body of one select-regime verify segment graph: the same work as
+/// `enqueue_verify_body`, split at each QSA layer's score kernel so the host can
+/// perform cell selection and upload the fixed-width cell lists between graphs.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_verify_segment_body(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    sess: &mut NvSession,
+    ps: &mut PrefillScratch,
+    bt: usize,
+    pos0: usize,
+    capture: Option<VerifyCapture>,
+    seg: usize,
+    qsa: &[usize],
+) -> R<()> {
+    let a = &w.arch;
+    if qsa.is_empty() || seg > qsa.len() {
+        return Err(ModelError("verify segment: bad qsa segmentation".into()));
+    }
+    let bt_u = bt as u32;
+    if seg == 0 {
+        let emb_blocks = (a.n_embd / 256) as u32;
+        k.q5k_embed_batch(
+            gpu,
+            w.resident("token_embd.weight")?,
+            &mut ps.x,
+            &ps.tok_ids,
+            emb_blocks,
+            bt_u,
+        )?;
+        k.hc_bcast_batch(
+            gpu,
+            &ps.x,
+            &mut ps.res,
+            a.n_embd as u32,
+            a.hc_count as u32,
+            bt_u,
+        )?;
+        let first = qsa[0];
+        for il in 0..first {
+            if !a.recurrent[il] {
+                return Err(ModelError(format!(
+                    "verify segment 0 expected recurrent layer before QSA, got {il}"
+                )));
+            }
+            verify_recurrent_layer(gpu, k, w, sess, ps, il, bt, capture)?;
+        }
+        if a.ple_layers.contains(&first) {
+            enqueue_ple_device(gpu, k, w, ps, sess, bt)?;
+        }
+        hc_mix_batch(gpu, k, w, ps, first, "attn", bt)?;
+        let (_, kv_slot, idx_slot) = slots_before(a, first);
+        verify_attn_pre(
+            gpu, k, w, sess, ps, first, kv_slot, idx_slot, pos0, bt, capture,
+        )?;
+        return Ok(());
+    }
+    let prev = qsa[seg - 1];
+    let (_, prev_kv, _) = slots_before(a, prev);
+    verify_attn_post(gpu, k, w, sess, ps, prev, prev_kv, pos0, bt)?;
+    hc_combine_batch(gpu, k, w, ps, bt)?;
+    hc_mix_batch(gpu, k, w, ps, prev, "ffn", bt)?;
+    moe_step_batch_async(gpu, k, w, ps, prev, bt)?;
+    hc_combine_batch(gpu, k, w, ps, bt)?;
+    if seg < qsa.len() {
+        let cur = qsa[seg];
+        for il in prev + 1..cur {
+            if !a.recurrent[il] {
+                return Err(ModelError(format!(
+                    "verify segment {seg} expected recurrent layer before QSA, got {il}"
+                )));
+            }
+            verify_recurrent_layer(gpu, k, w, sess, ps, il, bt, capture)?;
+        }
+        if a.ple_layers.contains(&cur) {
+            enqueue_ple_device(gpu, k, w, ps, sess, bt)?;
+        }
+        hc_mix_batch(gpu, k, w, ps, cur, "attn", bt)?;
+        let (_, kv_slot, idx_slot) = slots_before(a, cur);
+        verify_attn_pre(
+            gpu, k, w, sess, ps, cur, kv_slot, idx_slot, pos0, bt, capture,
+        )?;
+    } else {
+        for il in prev + 1..a.n_layer {
+            if !a.recurrent[il] {
+                return Err(ModelError(format!(
+                    "verify final segment expected recurrent layer, got {il}"
+                )));
+            }
+            verify_recurrent_layer(gpu, k, w, sess, ps, il, bt, capture)?;
+        }
+    }
+    Ok(())
+}
+
+/// Record the async D2H of the current QSA score matrix for a select-regime
+/// verify segment.
+pub fn fetch_verify_scores(gpu: &Gpu, ps: &mut PrefillScratch, bt: usize, stride: usize) -> R<()> {
+    let n = bt * stride;
+    if ps.qsa_scores_pinned.len() < n || ps.qsa_scores.len() < n {
+        return Err(ModelError(format!(
+            "verify qsa scores buffer too small: need {n} floats, have {}",
+            ps.qsa_scores.len()
+        )));
+    }
+    unsafe {
+        cuda_core::memory::memcpy_dtoh_async(
+            ps.qsa_scores_pinned.as_mut_ptr(),
+            ps.qsa_scores.cu_deviceptr(),
+            n * std::mem::size_of::<f32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("verify qsa score d2h: {e:?}")))?;
+    ps.scores_event
+        .record(&gpu.stream)
+        .map_err(|e| ModelError(format!("verify qsa event record: {e:?}")))?;
+    Ok(())
+}
+
+/// Wait for the score D2H while servicing expert demand uploads.
+pub fn wait_verify_scores(w: &NvWeights, ps: &PrefillScratch) -> R<()> {
+    loop {
+        if ps
+            .scores_event
+            .query()
+            .map_err(|e| ModelError(format!("verify qsa event query: {e:?}")))?
+        {
+            return Ok(());
+        }
+        w.service_demand()?;
+        std::hint::spin_loop();
+    }
+}
+
+/// Host QSA cell selection for a select-regime verify window: applies the
+/// partial-tail bias, runs the shared ordering against the pinned scores, and
+/// uploads fixed-width cell rows/counts for the next segment graph.
+pub fn qsa_select_verify_host(
+    gpu: &Gpu,
+    ps: &mut PrefillScratch,
+    pos0: usize,
+    bt: usize,
+    ratio: usize,
+    width: usize,
+    stride: usize,
+) -> R<()> {
+    let need = bt * stride;
+    if ps.qsa_scores_pinned.len() < need || width > ps.cells_rows_pinned.len() / bt.max(1) {
+        return Err(ModelError(
+            "qsa_select_verify_host: scratch too small".into(),
+        ));
+    }
+    {
+        let sp = ps.qsa_scores_pinned.as_mut_slice();
+        for i in 0..bt {
+            let n_cached = pos0 + i + 1;
+            if n_cached > width && !n_cached.is_multiple_of(ratio) {
+                let nb = n_cached.div_ceil(ratio);
+                sp[i * stride + nb - 1] += 1e9f32;
+            }
+        }
+    }
+    let scores_all = ps.qsa_scores_pinned.as_slice();
+    let cells_all = &mut ps.cells_rows_pinned.as_mut_slice()[..bt * width];
+    let counts_all = &mut ps.cell_counts_pinned.as_mut_slice()[..bt];
+    let work = bt.saturating_mul(stride);
+    let nthreads = if work >= 32 * 1024 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 16))
+            .unwrap_or(4)
+            .min(bt.max(1))
+    } else {
+        1
+    };
+    let per = bt.div_ceil(nthreads).max(1);
+    let result: R<()> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut rest_cells = cells_all;
+        let mut rest_counts = counts_all;
+        let mut i0 = 0usize;
+        while i0 < bt {
+            let i1 = (i0 + per).min(bt);
+            let n = i1 - i0;
+            let (cell_chunk, cells_tail) = rest_cells.split_at_mut(n * width);
+            rest_cells = cells_tail;
+            let (count_chunk, counts_tail) = rest_counts.split_at_mut(n);
+            rest_counts = counts_tail;
+            handles.push(scope.spawn(move || -> R<()> {
+                let mut sel: Vec<u32> = Vec::with_capacity(width);
+                let mut order: Vec<u64> = Vec::new();
+                for k in 0..n {
+                    let i = i0 + k;
+                    let n_cached = pos0 + i + 1;
+                    let cell_row = &mut cell_chunk[k * width..(k + 1) * width];
+                    if n_cached <= width {
+                        for (c, v) in cell_row.iter_mut().take(n_cached).enumerate() {
+                            *v = c as u32;
+                        }
+                        count_chunk[k] = n_cached as u32;
+                        continue;
+                    }
+                    let nb = n_cached.div_ceil(ratio);
+                    let sc = &scores_all[i * stride..i * stride + nb];
+                    qsa_select::cells_from_blocks_into(
+                        sc, ratio, n_cached, width, &mut sel, &mut order,
+                    );
+                    if sel.len() != width {
+                        return Err(ModelError(format!(
+                            "qsa selection returned {} cells, expected {width}",
+                            sel.len()
+                        )));
+                    }
+                    forward::note_selection(sc, &sel, ratio);
+                    qsa_select::dump_selection(pos0 + i, n_cached, sc, &sel);
+                    cell_row.copy_from_slice(&sel);
+                    count_chunk[k] = width as u32;
+                }
+                Ok(())
+            }));
+            i0 = i1;
+        }
+        for h in handles {
+            match h.join() {
+                Ok(r) => r?,
+                Err(_) => return Err(ModelError("qsa host selection thread panicked".into())),
+            }
+        }
+        Ok(())
+    });
+    result?;
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            ps.cells_rows.cu_deviceptr(),
+            ps.cells_rows_pinned.as_ptr(),
+            bt * width * std::mem::size_of::<u32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("qsa verify cells h2d: {e:?}")))?;
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            ps.cell_counts.cu_deviceptr(),
+            ps.cell_counts_pinned.as_ptr(),
+            bt * std::mem::size_of::<u32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("qsa verify counts h2d: {e:?}")))?;
+    Ok(())
+}
+
 /// Eager verify tail: status D2H, done marker, service uploads until done, and
 /// validate every layer's `moe_wait_batch` status.
 pub fn finish_verify_chunk(
@@ -1104,6 +1736,7 @@ pub fn forward_chunk(
         st[DS_POS] = pos0 as u32;
         st[DS_SEQ] = 0;
         st[DS_HEAD_BASE] = 0;
+        st[DS_BT] = bt as u32;
         st[forward::DS_KV_RING_START] = if sess.kv_host_backed {
             sess.kv_ring_start
         } else {

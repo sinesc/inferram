@@ -2656,7 +2656,7 @@ fn moe_wait_exits() {
     assert_eq!(status.to_host_vec(&gpu.stream).expect("d2h")[0], 0);
     let dt = tt.elapsed().as_secs_f64();
     assert!(
-        dt >= 0.05 && dt < 1.0,
+        (0.05..1.0).contains(&dt),
         "moe_wait timeout was not wall-clock bounded: {dt:.3}s"
     );
 

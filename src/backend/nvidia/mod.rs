@@ -519,11 +519,16 @@ impl Backend for NvidiaBackend {
                 idx_dim: a.indexer_dim,
             };
             let max_dense = forward::dense_limit(a);
-            let use_graph = forward::graph_enabled()
+            let graph_ok = forward::graph_enabled()
                 && !s.graph_disabled
-                && tlen <= crate::backend::nvidia::mtp::MAX_SPEC_T
-                && start + tlen <= max_dense;
-            if use_graph {
+                && tlen <= crate::backend::nvidia::mtp::MAX_SPEC_T;
+            let use_dense_graph = graph_ok && start + tlen <= max_dense;
+            let qsa = forward::qsa_layers(a);
+            let use_select_graph = graph_ok
+                && start + tlen > max_dense
+                && forward::select_graph_supported(a)
+                && !qsa.is_empty();
+            if use_dense_graph {
                 if !s.verify_graphs.contains_key(&tlen) {
                     self.weights.gpu.stream.synchronize().map_err(|e| {
                         crate::backend::cpu::model::ModelError(format!(
@@ -567,6 +572,115 @@ impl Backend for NvidiaBackend {
                         .get(&tlen)
                         .expect("verify graph captured")
                         .launch(&self.weights.gpu)?;
+                    prefill::finish_verify_chunk(
+                        &self.weights.gpu,
+                        &self.kernels,
+                        &self.weights,
+                        s,
+                        ps,
+                        seq,
+                        tlen,
+                    )?;
+                } else {
+                    prefill::forward_chunk(
+                        &self.weights.gpu,
+                        &self.kernels,
+                        &self.weights,
+                        s,
+                        ps,
+                        tokens,
+                        start,
+                        Some(cap),
+                    )?;
+                }
+            } else if use_select_graph {
+                if !s.verify_segment_graphs.contains_key(&tlen) {
+                    self.weights.gpu.stream.synchronize().map_err(|e| {
+                        crate::backend::cpu::model::ModelError(format!(
+                            "verify select capture pre-sync: {e:?}"
+                        ))
+                    })?;
+                    let mut gs: Vec<TokenGraph> = Vec::with_capacity(qsa.len() + 1);
+                    let mut cap_err = None;
+                    for seg in 0..=qsa.len() {
+                        match TokenGraph::capture(&self.weights.gpu, || {
+                            prefill::enqueue_verify_segment_body(
+                                &self.weights.gpu,
+                                &self.kernels,
+                                &self.weights,
+                                s,
+                                ps,
+                                tlen,
+                                start,
+                                Some(cap),
+                                seg,
+                                &qsa,
+                            )
+                        }) {
+                            Ok(g) => gs.push(g),
+                            Err(e) => {
+                                cap_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = cap_err {
+                        eprintln!(
+                            "nvidia: verify select graph capture failed ({e}); falling back to eager verify"
+                        );
+                        s.graph_disabled = true;
+                        s.verify_segment_graphs.remove(&tlen);
+                    } else {
+                        s.verify_segment_graphs.insert(tlen, gs);
+                    }
+                }
+                if !s.graph_disabled && s.verify_segment_graphs.contains_key(&tlen) {
+                    let seq = prefill::prepare_verify_chunk(
+                        &self.weights.gpu,
+                        &self.weights,
+                        s,
+                        ps,
+                        tokens,
+                        start,
+                    )?;
+                    {
+                        let graphs = s
+                            .verify_segment_graphs
+                            .get(&tlen)
+                            .expect("verify segment graphs captured");
+                        if graphs.len() != qsa.len() + 1 {
+                            return Err(crate::backend::cpu::model::ModelError(format!(
+                                "verify segment graph count {} != {}",
+                                graphs.len(),
+                                qsa.len() + 1
+                            )));
+                        }
+                        for (seg, g) in graphs.iter().enumerate() {
+                            g.launch(&self.weights.gpu)?;
+                            if seg < qsa.len() {
+                                let il = qsa[seg];
+                                let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
+                                if ratio == 0 {
+                                    return Err(crate::backend::cpu::model::ModelError(format!(
+                                        "verify select layer {il} has no indexer"
+                                    )));
+                                }
+                                let width = a.indexer_top_k + ratio - 1;
+                                let stride = (start + tlen).div_ceil(ratio);
+                                prefill::fetch_verify_scores(&self.weights.gpu, ps, tlen, stride)?;
+                                prefill::wait_verify_scores(&self.weights, ps)?;
+                                prefill::qsa_select_verify_host(
+                                    &self.weights.gpu,
+                                    ps,
+                                    start,
+                                    tlen,
+                                    ratio,
+                                    width,
+                                    stride,
+                                )?;
+                            }
+                        }
+                    }
                     prefill::finish_verify_chunk(
                         &self.weights.gpu,
                         &self.kernels,

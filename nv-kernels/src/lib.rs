@@ -33,6 +33,7 @@ const DS_SEQ: usize = 2;
 const DS_HEAD_BASE: usize = 3;
 const DS_KV_RING_START: usize = 4;
 const DS_KV_RING_END: usize = 5;
+const DS_BT: usize = 6;
 
 // ---- P10b capability spikes ---------------------------------------------------
 //
@@ -1808,7 +1809,7 @@ pub fn indexer_pool_tail_batch(
     k_norm: &[f32],
     tails: &mut [f32],
     state: &[u32],
-    prefix: u32,
+    _prefix: u32,
     bt: u32,
     ratio: u32,
     width: u32,
@@ -1823,6 +1824,7 @@ pub fn indexer_pool_tail_batch(
     if r == 0 || d == 0 || d > 128 {
         return;
     }
+    let prefix = pos0 as usize % r;
     let gid = thread::index_1d().get();
     let p = (gid / 256) as usize;
     let tid = gid % 256;
@@ -1833,7 +1835,7 @@ pub fn indexer_pool_tail_batch(
     if n_cached <= width as usize || n_cached % r == 0 {
         return;
     }
-    let ext_pos = prefix as usize + p + 1;
+    let ext_pos = prefix + p + 1;
     let rel_start = (ext_pos / r) * r;
     let rows = ext_pos - rel_start;
     if rows == 0 || (rel_start + rows) * d > keys.len() {
@@ -1876,7 +1878,7 @@ pub fn indexer_pool_tail_batch(
     thread::sync_threads();
     if tid == 0 {
         let half = (n_rot / 2) as usize;
-        let base = pos0 - prefix;
+        let base = pos0 - prefix as u32;
         let start = base + rel_start as u32;
         let mut theta = start as f32;
         let mut i = 0;
@@ -1920,6 +1922,12 @@ pub fn indexer_score_batch(
     if r == 0 || d == 0 || nh == 0 || grid_x == 0 {
         return;
     }
+    let total_bt = state[DS_BT] as usize;
+    let stride = if total_bt > 0 {
+        (pos0 as usize + total_bt + r - 1) / r
+    } else {
+        stride as usize
+    };
     let gid = thread::index_1d().get();
     let blk = (gid / 256) as usize;
     let tid = gid % 256;
@@ -1944,7 +1952,7 @@ pub fn indexer_score_batch(
         if qbase + nh * d > q_idx.len() {
             return;
         }
-        let sbase = t * stride as usize;
+        let sbase = t * stride;
         if sbase + nb > scores.len() {
             return;
         }
@@ -2044,7 +2052,7 @@ pub fn indexer_score_batch(
     if qbase + nh * d > q_idx.len() {
         return;
     }
-    let sbase = t * stride as usize;
+    let sbase = t * stride;
     if sbase + nb > scores.len() {
         return;
     }

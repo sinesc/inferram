@@ -467,3 +467,49 @@ tuning.
 - Streaming server disconnects now stop generation (`client_gone`) and reset
   the session instead of burning the remaining token budget.
 
+
+### Phase 4 (select-regime verify segment graphs)
+
+Long-context verify windows (past `dense_limit`) now also replay captured
+QSA-segment graphs:
+
+- **State-driven score layout/prefix**:
+  - Added `DS_BT = 6` to the shared route state (written by both verify
+    preparation and normal prefill; decode sets it to 1).
+  - `indexer_score_batch` derives its per-token row stride from
+    `ceil((state[DS_POS] + state[DS_BT]) / ratio)` instead of the capture-time
+    scalar, so a captured segment graph keeps valid score packing as context
+    grows. The scalar argument remains as the fallback when `DS_BT == 0`.
+  - `indexer_pool_tail_batch` derives its partial-block prefix from
+    `state[DS_POS] % ratio` instead of the baked `prefix` argument.
+  - `PrefillScratch` QSA score buffers are sized for at least
+    `MAX_SPEC_T * n_blocks(cap, ratio)` so a verify window can always hold its
+    full score matrix.
+- **Verify segment body and host selection**:
+  - `verify_attn_pre` (indexer key projection/pooling/score, q/k/v projections,
+    qk prep, KV append, raw-ring save) and `verify_attn_post` (selected
+    attention + `attn_output`) split the attention layer exactly at the QSA
+    selection boundary.
+  - `enqueue_verify_segment_body` walks the model between QSA layers using the
+    existing device-only recurrent/PLE/async-MoE/capture helpers.
+  - Host helpers `fetch_verify_scores`, `wait_verify_scores` (services demand
+    uploads while polling the D2H event), and `qsa_select_verify_host` apply the
+    partial-tail bias, run the shared `qsa_select` ordering, and upload
+    fixed-width cell rows/counts for the next segment.
+  - `NvSession.verify_segment_graphs` caches one graph per layer range for each
+    verify window length; `spec_verify` uses it when `start + tlen > dense_limit`
+    and `select_graph_supported(a)`, falling back to eager verify on capture
+    failure. Dense windows keep the single whole-body graph.
+- **Measurements** (GPU0, greedy `--spec 3`, 4K prompt):
+  - steady-state verify ~29.6-29.8 ms with select graphs vs ~30.8 ms eager
+    (first window pays ~6-8 ms graph capture overhead);
+  - 2100-token prompt with `--ctx 262144` (host-backed int8 KV) greedy ids match
+    plain decoding; segment verify ~40 ms/round in that run.
+- **Experiment not kept**: raising uploader workers from 4 to 8 gave no
+  measurable change in verify time (still ~29.3-29.8 ms steady), so the worker
+  count stays at 4; the remaining wait is PCIe bandwidth on cold draft experts.
+
+Validation: clippy clean default + nvidia; lib 142; `nvidia_kernels` 29/29;
+`nvidia_forward` 8/8; `nvidia_prefill` short + long (rms `1.504e-1`);
+`nvidia_spec` now also runs a 2200-token select-regime greedy comparison
+against plain decoding and passes; parity goldens pass.
