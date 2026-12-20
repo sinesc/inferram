@@ -12,6 +12,14 @@ stays low because only active weight slices are touched.
   prebuilt as PTX (`nv-kernels/artifact/`), so building the GPU backend needs no `nvcc` -
   only [libclang](https://packages.ubuntu.com/search?keywords=libclang-dev) (`apt install
   libclang-dev`) for the host runtime.
+- **cuBLAS** (optional, `nvidia` backend only): the GPU backend loads `libcublas` at
+  runtime (`libcublas.so.13`, then `.so.12`, then plain `.so`) and uses it to accelerate
+  prompt GEMMs (BF16 dense projections and the F32 router) when present; without it, the
+  built-in kernels are used instead. It ships with the CUDA toolkit, or install just the
+  runtime package from the NVIDIA apt repository (e.g. `libcublas-13-0` for CUDA 13 or
+  `libcublas-12-9` for CUDA 12 on Ubuntu/Linux Mint). No rebuild is needed once the library
+  is on the system. Set `INFERRAM_CUBLAS=0` to force the fallback
+  (see [dev/doc/env-vars.md](dev/doc/env-vars.md)).
 - The two model files below (a trunk GGUF and an engram GGUF).
 
 ## Build
