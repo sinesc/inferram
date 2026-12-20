@@ -154,7 +154,8 @@ fn floor_char_boundary(s: &str, i: usize) -> usize {
 
 /// `INFERRAM_TPS_INTERVAL`: status interval in seconds; 0/unset/invalid disables.
 fn status_interval() -> Option<f64> {
-    std::env::var("INFERRAM_TPS_INTERVAL").ok()
+    std::env::var("INFERRAM_TPS_INTERVAL")
+        .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| *v > 0.0)
 }
@@ -179,13 +180,19 @@ impl Phase {
 }
 
 fn format_status(phase: Phase, n: usize, total: usize, k: f64) -> String {
-    format!("{}: {}/{} tokens, {:.1} token/s", phase.label(), n, total, k)
+    format!(
+        "{}: {}/{} tokens, {:.1} token/s",
+        phase.label(),
+        n,
+        total,
+        k
+    )
 }
 
 /// Per-phase progress printer. All methods are no-ops while `interval` is
 /// None, so a disabled server behaves exactly as before.
 struct Progress {
-    interval: Option<f64>,     // None = disabled
+    interval: Option<f64>, // None = disabled
     phase: Phase,
     n: usize,                  // tokens in the current phase
     total: usize,              // uncached prompt len (Reading) or max_tokens

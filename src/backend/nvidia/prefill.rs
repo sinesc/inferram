@@ -23,7 +23,7 @@ use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::forward::{self, Scratch, MAX_DENSE_CELLS};
 use crate::backend::nvidia::kernels::NvKernels;
 use crate::backend::nvidia::kv::{self, KvFormat};
-use crate::backend::nvidia::session::{KvStorage, NvSession, n_blocks};
+use crate::backend::nvidia::session::{n_blocks, KvStorage, NvSession};
 use crate::backend::nvidia::weights::NvWeights;
 use crate::backend::qsa_select;
 use crate::backend::R;
@@ -34,7 +34,10 @@ pub(crate) const MOE_PREFILL_TILE: usize = 4;
 
 /// Tokens per weight pass in the int8 tensor-core grouped kernels. Must match
 /// `const TC_TT` in `nv-kernels/src/lib.rs`.
-pub(crate) const MOE_PREFILL_TILE_TC: usize = 16;
+pub(crate) const MOE_PREFILL_TILE_TC: usize = 32;
+
+/// Tokens per PLE batch tile (keeps the six hc_dim batch buffers ~13 MiB).
+const PLE_TILE: usize = 64;
 
 /// Smallest prefill chunk that uses the tensor-core grouped MoE kernels. Below
 /// this the scalar T4 path stays bit-identical and avoids padded TC tiles.
@@ -190,6 +193,76 @@ fn alloc_pinned_u32(
         .map_err(|e| ModelError(format!("prefill pinned alloc: {e:?}")))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn q8_gemm_deq(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w_ptr: cuda_core::sys::CUdeviceptr,
+    w_len: usize,
+    scratch: &mut DeviceBuffer<f32>,
+    x: &DeviceBuffer<f32>,
+    out: &mut DeviceBuffer<f32>,
+    nb: u32,
+    rows: u32,
+    bt: u32,
+) -> R<()> {
+    let ru = rows as usize;
+    let nbu = nb as usize;
+    let btu = bt as usize;
+    let need_u32 = ru * nbu * 16;
+    let tc_blocks = btu.div_ceil(64) * ru.div_ceil(64);
+    let direct_tc = ru >= 1024 && btu >= 32 && tc_blocks >= 64;
+    if !direct_tc && btu >= 32 && ru >= 64 && tc_blocks >= 16 && need_u32 <= scratch.len() {
+        k.q8_dequant_bf16_raw(
+            gpu,
+            w_ptr,
+            w_len,
+            nb,
+            rows,
+            scratch.cu_deviceptr(),
+            scratch.len(),
+        )?;
+        k.bf16_gemm_tc_ptr(
+            gpu,
+            scratch.cu_deviceptr(),
+            need_u32 * 4,
+            x,
+            out,
+            nb * 32,
+            rows,
+            bt,
+        )
+    } else {
+        k.q8_gemm_ptr(gpu, w_ptr, w_len, x, out, nb, rows, bt)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q8_gemm_deq_w(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &DeviceBuffer<u8>,
+    scratch: &mut DeviceBuffer<f32>,
+    x: &DeviceBuffer<f32>,
+    out: &mut DeviceBuffer<f32>,
+    nb: u32,
+    rows: u32,
+    bt: u32,
+) -> R<()> {
+    q8_gemm_deq(
+        gpu,
+        k,
+        w.cu_deviceptr(),
+        w.len(),
+        scratch,
+        x,
+        out,
+        nb,
+        rows,
+        bt,
+    )
+}
+
 fn wait_event(ev: &CudaEvent) -> R<()> {
     loop {
         if ev
@@ -200,6 +273,15 @@ fn wait_event(ev: &CudaEvent) -> R<()> {
         }
         std::hint::spin_loop();
     }
+}
+
+/// Cap on the batched QSA score buffer in f32 elements (16M = 64 MiB). Chunks
+/// whose score matrix would exceed it fall back to the per-token selection path.
+const QSA_SCORE_MAX_FLOATS: usize = 16 * 1024 * 1024;
+
+fn qsa_score_cap(bt: usize, score_slots: usize) -> usize {
+    bt.saturating_mul(score_slots.max(1))
+        .clamp(1, QSA_SCORE_MAX_FLOATS)
 }
 
 /// Longest selection width any attention layer can request.
@@ -246,14 +328,17 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
     let idx_dim = a.indexer_dim.max(1);
     let ratio_max = a.compress_ratios.iter().copied().max().unwrap_or(1).max(1);
     let score_slots = n_blocks(cap, ratio_max).max(1);
-    let fixed = a.ple_embd
-        + 7 * a.hc_dim                              // ple_key/query/key_n/gated/ple_gn/ple_co/ple_res
-        + a.n_embd                                  // ple_val
+    let qsa_cap = qsa_score_cap(bt, score_slots);
+    let fixed = PLE_TILE * (2 * a.ple_embd + 2 * a.n_embd + 6 * a.hc_dim)
+        + a.ple_embd
+        + 7 * a.hc_dim
+        + a.n_embd
         + score_slots                               // scores
+        + qsa_cap + bt * idx_dim                    // batched QSA scores + partial tails
         + MAX_DENSE_CELLS * 2                       // cells + cells_pinned
         + ratio_max * idx_dim                       // idx_keys_ext prefix rows
         + a.indexer_n_heads.max(1) * idx_dim        // idx_q_row
-        + (2 * score_slots + a.ple_embd) / 2; // rough pinned staging
+        + (2 * score_slots + qsa_cap + a.ple_embd) / 2; // rough pinned staging
     (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used * MOE_PREFILL_TILE_TC + 2 * bt) * 4
 }
 
@@ -273,8 +358,7 @@ pub struct PrefillScratch {
     // gdn
     qkv: DeviceBuffer<f32>,
     z: DeviceBuffer<f32>,
-    beta_raw: DeviceBuffer<f32>,
-    alpha_raw: DeviceBuffer<f32>,
+    ba_raw: DeviceBuffer<f32>,
     beta: DeviceBuffer<f32>,
     g: DeviceBuffer<f32>,
     g_conv: DeviceBuffer<f32>,
@@ -303,6 +387,10 @@ pub struct PrefillScratch {
     scores_pinned: PinnedHostBuffer<f32>,
     scores_event: CudaEvent,
     scores_host: Vec<f32>,
+    /// batched QSA score matrix (`bt * stride` f32) and partial-tail rows
+    qsa_scores: DeviceBuffer<f32>,
+    qsa_scores_pinned: PinnedHostBuffer<f32>,
+    qsa_tails: DeviceBuffer<f32>,
     // moe
     logits_r: DeviceBuffer<f32>,
     sel: DeviceBuffer<u32>,
@@ -325,7 +413,20 @@ pub struct PrefillScratch {
     weights_pinned: PinnedHostBuffer<f32>,
     sel_event: CudaEvent,
     wave_event: CudaEvent,
-    // PLE single-row staging
+    // PLE batched tile staging
+    ple_emb_b: DeviceBuffer<f32>,
+    ple_key_b: DeviceBuffer<f32>,
+    ple_val_b: DeviceBuffer<f32>,
+    ple_query_b: DeviceBuffer<f32>,
+    ple_key_n_b: DeviceBuffer<f32>,
+    ple_gated_b: DeviceBuffer<f32>,
+    ple_gn_b: DeviceBuffer<f32>,
+    ple_res_b: DeviceBuffer<f32>,
+    ple_emb_host: [PinnedHostBuffer<f32>; 2],
+    ple_emb_events: [CudaEvent; 2],
+    ple_emb_pending: [bool; 2],
+    ple_emb_slot: usize,
+    // single-token PLE staging for short chunks (bit-exact path)
     ple_emb: DeviceBuffer<f32>,
     ple_key: DeviceBuffer<f32>,
     ple_val: DeviceBuffer<f32>,
@@ -335,7 +436,7 @@ pub struct PrefillScratch {
     ple_gn: DeviceBuffer<f32>,
     ple_co: DeviceBuffer<f32>,
     ple_res: DeviceBuffer<f32>,
-    ple_emb_host: Vec<f32>,
+    ple_emb_host_single: Vec<f32>,
     // token ids
     tok_ids: DeviceBuffer<u32>,
     tok_ids_pinned: PinnedHostBuffer<u32>,
@@ -363,8 +464,7 @@ impl PrefillScratch {
             block_out: alloc_f(gpu, bt * a.n_embd)?,
             qkv: alloc_f(gpu, bt * a.ssm_conv_channels)?,
             z: alloc_f(gpu, bt * a.ssm_inner)?,
-            beta_raw: alloc_f(gpu, bt * a.ssm_v_heads)?,
-            alpha_raw: alloc_f(gpu, bt * a.ssm_v_heads)?,
+            ba_raw: alloc_f(gpu, bt * 2 * a.ssm_v_heads)?,
             beta: alloc_f(gpu, bt * a.ssm_v_heads)?,
             g: alloc_f(gpu, bt * a.ssm_v_heads)?,
             g_conv: alloc_f(gpu, bt * a.ssm_conv_channels)?,
@@ -394,6 +494,9 @@ impl PrefillScratch {
                 .new_event()
                 .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
             scores_host: Vec::with_capacity(score_slots),
+            qsa_scores: alloc_f(gpu, qsa_score_cap(bt, score_slots))?,
+            qsa_scores_pinned: alloc_pinned_f(ctx, qsa_score_cap(bt, score_slots))?,
+            qsa_tails: alloc_f(gpu, bt * idx_dim)?,
             logits_r: alloc_f(gpu, bt * a.n_expert)?,
             sel: alloc_u32(gpu, bt * a.n_expert_used)?,
             weights_m: alloc_f(gpu, bt * a.n_expert_used)?,
@@ -419,6 +522,26 @@ impl PrefillScratch {
             wave_event: ctx
                 .new_event()
                 .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
+            ple_emb_b: alloc_f(gpu, PLE_TILE * a.ple_embd)?,
+            ple_key_b: alloc_f(gpu, PLE_TILE * a.hc_dim)?,
+            ple_val_b: alloc_f(gpu, PLE_TILE * a.n_embd)?,
+            ple_query_b: alloc_f(gpu, PLE_TILE * a.hc_dim)?,
+            ple_key_n_b: alloc_f(gpu, PLE_TILE * a.hc_dim)?,
+            ple_gated_b: alloc_f(gpu, PLE_TILE * a.hc_dim)?,
+            ple_gn_b: alloc_f(gpu, PLE_TILE * a.hc_dim)?,
+            ple_res_b: alloc_f(gpu, PLE_TILE * a.hc_dim)?,
+            ple_emb_host: [
+                alloc_pinned_f(ctx, PLE_TILE * a.ple_embd)?,
+                alloc_pinned_f(ctx, PLE_TILE * a.ple_embd)?,
+            ],
+            ple_emb_events: [
+                ctx.new_event()
+                    .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
+                ctx.new_event()
+                    .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
+            ],
+            ple_emb_pending: [false, false],
+            ple_emb_slot: 0,
             ple_emb: alloc_f(gpu, a.ple_embd)?,
             ple_key: alloc_f(gpu, a.hc_dim)?,
             ple_val: alloc_f(gpu, a.n_embd)?,
@@ -428,7 +551,7 @@ impl PrefillScratch {
             ple_gn: alloc_f(gpu, a.hc_dim)?,
             ple_co: alloc_f(gpu, a.hc_dim)?,
             ple_res: alloc_f(gpu, a.hc_dim)?,
-            ple_emb_host: vec![0.0f32; a.ple_embd],
+            ple_emb_host_single: vec![0.0f32; a.ple_embd],
             tok_ids: alloc_u32(gpu, bt)?,
             tok_ids_pinned: alloc_pinned_u32(ctx, bt)?,
             cpu: Some(CpuShareScratch {
@@ -522,31 +645,122 @@ pub fn forward_chunk(
     // its selections (matches the per-token record/decay interleaving closely
     // enough that stored cache priorities stay on the current scale)
     w.profile_begin_chunk(bt as u32);
+    let prof = std::env::var_os("INFERRAM_PREFILL_PROFILE").is_some();
+    let mut pt = [0.0f64; 8];
+    let mut pc = std::time::Instant::now();
+    if prof {
+        gpu.stream
+            .synchronize()
+            .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+        pc = std::time::Instant::now();
+    }
     let mut st = ChunkStats::default();
     let mut ssm_slot = 0usize;
     let mut kv_slot = 0usize;
     let mut idx_slot = 0usize;
     for il in 0..a.n_layer {
-        if a.ple_layers.contains(&il) {
-            for (p, &tok) in chunk.iter().enumerate() {
-                ple_step_row(gpu, k, w, ps, sess, tok, p)?;
+        if prof {
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            let n = std::time::Instant::now();
+            if il == 1 {
+                pt[0] += n.duration_since(pc).as_secs_f64() * 1e3;
+                pc = n;
             }
         }
+        if a.ple_layers.contains(&il) {
+            if bt < 32 {
+                for (p, &tok) in chunk.iter().enumerate() {
+                    ple_step_row(gpu, k, w, ps, sess, tok, p)?;
+                }
+            } else {
+                ple_layer_batch(gpu, k, w, ps, sess, chunk)?;
+            }
+        }
+        if prof && il == 1 {
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            let n = std::time::Instant::now();
+            pt[0] += n.duration_since(pc).as_secs_f64() * 1e3;
+            pc = n;
+        }
         hc_mix_batch(gpu, k, w, ps, il, "attn", bt)?;
+        if prof {
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            let n = std::time::Instant::now();
+            pt[1] += n.duration_since(pc).as_secs_f64() * 1e3;
+            pc = n;
+        }
         if a.recurrent[il] {
             gdn_step_batch(gpu, k, w, ps, sess, il, ssm_slot, bt)?;
+            if prof {
+                gpu.stream
+                    .synchronize()
+                    .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+                let n = std::time::Instant::now();
+                pt[2] += n.duration_since(pc).as_secs_f64() * 1e3;
+                pc = n;
+            }
             ssm_slot += 1;
         } else {
             attn_step_batch(gpu, k, w, ps, sess, il, kv_slot, idx_slot, pos0, bt)?;
+            if prof {
+                gpu.stream
+                    .synchronize()
+                    .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+                let n = std::time::Instant::now();
+                pt[3] += n.duration_since(pc).as_secs_f64() * 1e3;
+                pc = n;
+            }
             kv_slot += 1;
             if a.compress_ratios.get(il).copied().unwrap_or(0) > 0 {
                 idx_slot += 1;
             }
         }
         hc_combine_batch(gpu, k, w, ps, bt)?;
+        if prof {
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            let n = std::time::Instant::now();
+            pt[4] += n.duration_since(pc).as_secs_f64() * 1e3;
+            pc = n;
+        }
         hc_mix_batch(gpu, k, w, ps, il, "ffn", bt)?;
+        if prof {
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            let n = std::time::Instant::now();
+            pt[5] += n.duration_since(pc).as_secs_f64() * 1e3;
+            pc = n;
+        }
         moe_step_batch(gpu, k, w, ps, il, bt, &mut st)?;
+        if prof {
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            let n = std::time::Instant::now();
+            pt[6] += n.duration_since(pc).as_secs_f64() * 1e3;
+            pc = n;
+        }
         hc_combine_batch(gpu, k, w, ps, bt)?;
+        if prof {
+            gpu.stream
+                .synchronize()
+                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            let n = std::time::Instant::now();
+            pt[7] += n.duration_since(pc).as_secs_f64() * 1e3;
+            pc = n;
+        }
+    }
+    if prof {
+        eprintln!("prefill profile chunk bt={bt} pos0={pos0} ms: ple={:.1} hcmix_a={:.1} gdn={:.1} attn={:.1} hccomb={:.1} hcmix_f={:.1} moe={:.1} hccomb2={:.1} sum={:.1} | upload {:.1}ms {} blobs {} waves",
+            pt[0],pt[1],pt[2],pt[3],pt[4],pt[5],pt[6],pt[7],pt.iter().sum::<f64>(), st.upload_ns as f64/1e6, st.blobs, st.waves);
     }
     w.prefill_add(1, bt as u64, st.upload_ns, st.blobs, st.waves);
     sess.pos += bt;
@@ -598,10 +812,12 @@ fn hc_mix_batch(
     )?;
     let col_bytes = a.hc_dim / 32 * 34;
     let dn = w.resident(&format!("{b}down_inject.weight"))?;
-    k.q8_gemm_ptr(
+    q8_gemm_deq(
         gpu,
+        k,
         dn.cu_deviceptr(),
         a.hc_low_rank * col_bytes,
+        &mut ps.contribs,
         &ps.xn,
         &mut ps.lo,
         (a.hc_dim / 32) as u32,
@@ -610,9 +826,11 @@ fn hc_mix_batch(
     )?;
     k.silu_scaled_rows(gpu, &mut ps.lo, inv_hc, a.hc_low_rank as u32, bt_u)?;
     let up = w.resident(&format!("{b}up.weight"))?;
-    k.q8_gemm(
+    q8_gemm_deq_w(
         gpu,
+        k,
         up,
+        &mut ps.contribs,
         &ps.lo,
         &mut ps.gate,
         (a.hc_low_rank / 32) as u32,
@@ -629,10 +847,12 @@ fn hc_mix_batch(
         inv_hc,
         bt_u,
     )?;
-    k.q8_gemm_ptr(
+    q8_gemm_deq(
         gpu,
+        k,
         dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
         a.hc_count * col_bytes,
+        &mut ps.contribs,
         &ps.xn,
         &mut ps.inject,
         (a.hc_dim / 32) as u32,
@@ -681,20 +901,24 @@ fn gdn_step_batch(
     let bt_u = bt as u32;
     let qkv_cols = 2 * a.ssm_state * a.ssm_k_heads + a.ssm_inner;
     let qkvg = w.resident(&format!("{b}attn_qkv_gate.weight"))?;
-    k.q8_gemm_ptr(
+    q8_gemm_deq(
         gpu,
+        k,
         qkvg.cu_deviceptr(),
         qkv_cols * col_bytes,
+        &mut ps.contribs,
         &ps.mixed,
         &mut ps.qkv,
         nb,
         qkv_cols as u32,
         bt_u,
     )?;
-    k.q8_gemm_ptr(
+    q8_gemm_deq(
         gpu,
+        k,
         qkvg.cu_deviceptr() + (qkv_cols as u64) * col_bytes as u64,
         a.ssm_inner * col_bytes,
+        &mut ps.contribs,
         &ps.mixed,
         &mut ps.z,
         nb,
@@ -702,30 +926,21 @@ fn gdn_step_batch(
         bt_u,
     )?;
     let ba = w.resident(&format!("{b}ssm_beta_alpha.weight"))?;
-    k.q8_gemm_ptr(
+    q8_gemm_deq(
         gpu,
+        k,
         ba.cu_deviceptr(),
-        a.ssm_v_heads * col_bytes,
+        2 * a.ssm_v_heads * col_bytes,
+        &mut ps.contribs,
         &ps.mixed,
-        &mut ps.beta_raw,
+        &mut ps.ba_raw,
         nb,
-        a.ssm_v_heads as u32,
+        (2 * a.ssm_v_heads) as u32,
         bt_u,
     )?;
-    k.q8_gemm_ptr(
+    k.gdn_beta_g_batch_comb(
         gpu,
-        ba.cu_deviceptr() + (a.ssm_v_heads as u64) * col_bytes as u64,
-        a.ssm_v_heads * col_bytes,
-        &ps.mixed,
-        &mut ps.alpha_raw,
-        nb,
-        a.ssm_v_heads as u32,
-        bt_u,
-    )?;
-    k.gdn_beta_g_batch(
-        gpu,
-        &ps.beta_raw,
-        &ps.alpha_raw,
+        &ps.ba_raw,
         w.resident_f32(&format!("{b}ssm_dt.bias"))?,
         w.resident_f32(&format!("{b}ssm_a"))?,
         &mut ps.beta,
@@ -791,9 +1006,11 @@ fn gdn_step_batch(
         bt_u * vh as u32,
     )?;
     k.sigmoid_mul_rows(gpu, &mut ps.g_gn, &ps.z, a.ssm_inner as u32, bt_u)?;
-    k.q8_gemm(
+    q8_gemm_deq_w(
         gpu,
+        k,
         w.resident(&format!("{b}ssm_out.weight"))?,
+        &mut ps.contribs,
         &ps.g_gn,
         &mut ps.block_out,
         (a.ssm_inner / 32) as u32,
@@ -820,31 +1037,68 @@ fn attend_batch_dispatch(
     gqa_group: u32,
     bt: u32,
 ) -> R<()> {
+    let use_tc = bt >= 32 && width <= MAX_DENSE_CELLS as u32;
     match &sess.kv[kv_slot].storage {
-        KvStorage::Device { k: kbuf, v: vbuf } => k.attend_batch(
-            gpu, qg, kbuf, vbuf, cells, counts, out, pos0, width, n_head, n_kv, gqa_group, bt,
-        ),
-        KvStorage::Host { host, ring, stage } => k.attend_batch_host(
-            gpu,
-            qg,
-            host,
-            ring,
-            &stage.blocks,
-            &stage.table,
-            cells,
-            counts,
-            out,
-            pos0,
-            width,
-            n_head,
-            n_kv,
-            gqa_group,
-            bt,
-            sess.kv_ring_mask,
-            sess.kv_ring_start,
-            sess.kv_ring_end,
-            sess.kv_format.as_u32(),
-        ),
+        KvStorage::Device { k: kbuf, v: vbuf } => {
+            if use_tc {
+                k.attend_batch_tc(
+                    gpu, qg, kbuf, vbuf, cells, counts, out, pos0, width, n_head, n_kv, gqa_group,
+                    bt,
+                )
+            } else {
+                k.attend_batch(
+                    gpu, qg, kbuf, vbuf, cells, counts, out, pos0, width, n_head, n_kv, gqa_group,
+                    bt,
+                )
+            }
+        }
+        KvStorage::Host { host, ring, stage } => {
+            if use_tc {
+                k.attend_batch_host_tc(
+                    gpu,
+                    qg,
+                    host,
+                    ring,
+                    &stage.blocks,
+                    &stage.table,
+                    cells,
+                    counts,
+                    out,
+                    pos0,
+                    width,
+                    n_head,
+                    n_kv,
+                    gqa_group,
+                    bt,
+                    sess.kv_ring_mask,
+                    sess.kv_ring_start,
+                    sess.kv_ring_end,
+                    sess.kv_format.as_u32(),
+                )
+            } else {
+                k.attend_batch_host(
+                    gpu,
+                    qg,
+                    host,
+                    ring,
+                    &stage.blocks,
+                    &stage.table,
+                    cells,
+                    counts,
+                    out,
+                    pos0,
+                    width,
+                    n_head,
+                    n_kv,
+                    gqa_group,
+                    bt,
+                    sess.kv_ring_mask,
+                    sess.kv_ring_start,
+                    sess.kv_ring_end,
+                    sess.kv_format.as_u32(),
+                )
+            }
+        }
     }
 }
 
@@ -881,6 +1135,12 @@ fn attn_step_batch(
     let select_any = ratio > 0 && n_cached_last > width;
     let dim = a.indexer_dim;
     let n_rot = a.rope_dim_count as u32;
+    let prof = std::env::var_os("INFERRAM_PREFILL_PROFILE").is_some();
+    let mut tqsa = 0.0;
+    let mut tattn = 0.0;
+    let mut ts_score = 0.0f64;
+    let mut ts_d2h = 0.0f64;
+    let mut ts_host = 0.0f64;
 
     // indexer raw keys for all positions of the chunk
     if ratio > 0 {
@@ -919,27 +1179,33 @@ fn attn_step_batch(
     }
 
     // projections + q/k prep + KV append
-    k.q8_gemm(
+    q8_gemm_deq_w(
         gpu,
+        k,
         w.resident(&format!("{b}attn_q.weight"))?,
+        &mut ps.contribs,
         &ps.mixed,
         &mut ps.qg,
         nb,
         (2 * a.head_dim * a.n_head) as u32,
         bt_u,
     )?;
-    k.q8_gemm(
+    q8_gemm_deq_w(
         gpu,
+        k,
         w.resident(&format!("{b}attn_k.weight"))?,
+        &mut ps.contribs,
         &ps.mixed,
         &mut ps.kk,
         nb,
         (a.head_dim * a.n_head_kv) as u32,
         bt_u,
     )?;
-    k.q8_gemm(
+    q8_gemm_deq_w(
         gpu,
+        k,
         w.resident(&format!("{b}attn_v.weight"))?,
+        &mut ps.contribs,
         &ps.mixed,
         &mut ps.vv_a,
         nb,
@@ -1012,31 +1278,26 @@ fn attn_step_batch(
     // indexer blocks / selection
     if ratio > 0 {
         let k_norm = w.resident_f32(&format!("{b}indexer.k_norm.weight"))?;
-        let blocks = &sess.indexer[idx_slot].1;
+        let blocks = &mut sess.indexer[idx_slot].1;
         let base = pos0 - (pos0 % ratio);
         let keys = &ps.idx_keys_ext;
         if !select_any {
-            // dense-only chunk: pool the blocks that complete inside it
-            for p in 0..bt {
-                let n_cached = pos0 + p + 1;
-                if n_cached.is_multiple_of(ratio) {
-                    let blk = n_cached / ratio - 1;
-                    let s_abs = blk * ratio;
-                    k.indexer_pool(
-                        gpu,
-                        keys,
-                        k_norm,
-                        blocks.cu_deviceptr() + (blk * dim * 4) as u64,
-                        dim,
-                        (s_abs - base) as u32,
-                        (n_cached - base) as u32,
-                        dim as u32,
-                        a.rms_eps,
-                        w.theta_scale,
-                        n_rot,
-                        s_abs as u32,
-                    )?;
-                }
+            // dense-only chunk: pool every block completed inside it
+            let completed = (n_cached_last / ratio - pos0 / ratio) as u32;
+            if completed > 0 {
+                k.indexer_pool_complete_batch(
+                    gpu,
+                    keys,
+                    k_norm,
+                    blocks,
+                    pos0 as u32,
+                    completed,
+                    ratio as u32,
+                    dim as u32,
+                    a.rms_eps,
+                    w.theta_scale,
+                    n_rot,
+                )?;
             }
         }
         if select_any {
@@ -1070,107 +1331,276 @@ fn attn_step_batch(
                 w.theta_scale,
                 bt_u,
             )?;
-            for p in 0..bt {
-                let n_cached = pos0 + p + 1;
-                if n_cached.is_multiple_of(ratio) {
-                    // same order as the per-token path: a block that completes
-                    // at this position is pooled before this position's
-                    // selection, after earlier positions' partial-tail pools
-                    // overwrote its row
-                    let blk = n_cached / ratio - 1;
-                    let s_abs = blk * ratio;
-                    k.indexer_pool(
+            let stride = n_cached_last.div_ceil(ratio);
+            let fits = ps.qsa_scores.len() >= bt * stride;
+            if fits {
+                if prof {
+                    gpu.stream
+                        .synchronize()
+                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+                }
+                let _tq = std::time::Instant::now();
+                let completed = (n_cached_last / ratio - pos0 / ratio) as u32;
+                if completed > 0 {
+                    k.indexer_pool_complete_batch(
                         gpu,
                         keys,
                         k_norm,
-                        blocks.cu_deviceptr() + (blk * dim * 4) as u64,
-                        dim,
-                        (s_abs - base) as u32,
-                        (n_cached - base) as u32,
+                        blocks,
+                        pos0 as u32,
+                        completed,
+                        ratio as u32,
                         dim as u32,
                         a.rms_eps,
                         w.theta_scale,
                         n_rot,
-                        s_abs as u32,
                     )?;
                 }
-                if n_cached <= width {
-                    for c in 0..n_cached {
-                        ps.cells_rows_pinned.as_mut_slice()[p * width + c] = c as u32;
-                    }
-                    ps.cell_counts_pinned.as_mut_slice()[p] = n_cached as u32;
-                    continue;
-                }
-                let n_full = n_cached / ratio;
-                if !n_cached.is_multiple_of(ratio) {
-                    let s_abs = n_full * ratio;
-                    k.indexer_pool(
-                        gpu,
-                        keys,
-                        k_norm,
-                        blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
-                        dim,
-                        (s_abs - base) as u32,
-                        (n_cached - base) as u32,
-                        dim as u32,
-                        a.rms_eps,
-                        w.theta_scale,
-                        n_rot,
-                        s_abs as u32,
-                    )?;
-                }
-                unsafe {
-                    cuda_core::memory::memcpy_dtod_async(
-                        ps.iq_row.cu_deviceptr(),
-                        ps.idx_qn.cu_deviceptr() + (p * rows_q * 4) as u64,
-                        rows_q * std::mem::size_of::<f32>(),
-                        gpu.stream.cu_stream(),
-                    )
-                }
-                .map_err(|e| ModelError(format!("indexer q row copy: {e:?}")))?;
-                let nb_blocks = n_cached.div_ceil(ratio);
-                k.indexer_score(
+                k.indexer_pool_tail_batch(
                     gpu,
-                    blocks.cu_deviceptr(),
-                    blocks.len(),
-                    &ps.iq_row,
-                    &mut ps.scores,
-                    nb_blocks as u32,
+                    keys,
+                    k_norm,
+                    &mut ps.qsa_tails,
+                    pos0 as u32,
+                    (pos0 % ratio) as u32,
+                    bt_u,
+                    ratio as u32,
+                    width as u32,
+                    dim as u32,
+                    a.rms_eps,
+                    w.theta_scale,
+                    n_rot,
+                )?;
+                let grid_x = stride.div_ceil(8).clamp(1, 32) as u32;
+                let _t0 = std::time::Instant::now();
+                k.indexer_score_batch(
+                    gpu,
+                    blocks,
+                    &ps.qsa_tails,
+                    &ps.idx_qn,
+                    &mut ps.qsa_scores,
+                    pos0 as u32,
+                    bt_u,
+                    grid_x,
+                    ratio as u32,
                     a.indexer_n_heads as u32,
                     dim as u32,
+                    stride as u32,
                 )?;
+                if prof {
+                    gpu.stream
+                        .synchronize()
+                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+                }
+                ts_score += _t0.elapsed().as_secs_f64() * 1e3;
+                let _t1 = std::time::Instant::now();
                 unsafe {
                     cuda_core::memory::memcpy_dtoh_async(
-                        ps.scores_pinned.as_mut_ptr(),
-                        ps.scores.cu_deviceptr(),
-                        nb_blocks * 4,
+                        ps.qsa_scores_pinned.as_mut_ptr(),
+                        ps.qsa_scores.cu_deviceptr(),
+                        bt * stride * std::mem::size_of::<f32>(),
                         gpu.stream.cu_stream(),
                     )
                 }
-                .map_err(|e| ModelError(format!("qsa score d2h: {e:?}")))?;
+                .map_err(|e| ModelError(format!("qsa batch score d2h: {e:?}")))?;
                 ps.scores_event
                     .record(&gpu.stream)
                     .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
                 wait_event(&ps.scores_event)?;
-                let host = &mut ps.scores_host;
-                host.clear();
-                host.extend_from_slice(&ps.scores_pinned.as_slice()[..nb_blocks]);
-                if !n_cached.is_multiple_of(ratio) {
-                    let last = host.len() - 1;
-                    host[last] += 1e9f32;
+                if prof {
+                    gpu.stream
+                        .synchronize()
+                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
                 }
-                let sel = qsa_select::cells_from_blocks(host, ratio, n_cached, width);
-                if sel.len() != width {
-                    return Err(ModelError(format!(
-                        "qsa selection returned {} cells, expected {width}",
-                        sel.len()
-                    )));
+                ts_d2h += _t1.elapsed().as_secs_f64() * 1e3;
+                let _t2 = std::time::Instant::now();
+                // apply the reference's +1e9 partial-tail bias on the host
+                for p in 0..bt {
+                    let n_cached = pos0 + p + 1;
+                    if n_cached > width && !n_cached.is_multiple_of(ratio) {
+                        let nb = n_cached.div_ceil(ratio);
+                        ps.qsa_scores_pinned.as_mut_slice()[p * stride + nb - 1] += 1e9f32;
+                    }
                 }
-                forward::note_selection(host, &sel, ratio);
-                qsa_select::dump_selection(pos0 + p, n_cached, host, &sel);
-                ps.cells_rows_pinned.as_mut_slice()[p * width..p * width + width]
-                    .copy_from_slice(&sel);
-                ps.cell_counts_pinned.as_mut_slice()[p] = width as u32;
+                {
+                    let scores_all = ps.qsa_scores_pinned.as_slice();
+                    let cells_all = ps.cells_rows_pinned.as_mut_slice();
+                    let counts_all = ps.cell_counts_pinned.as_mut_slice();
+                    let nthreads = std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(1, 16))
+                        .unwrap_or(4)
+                        .min(bt.max(1));
+                    let per = bt.div_ceil(nthreads).max(1);
+                    let sel_result: R<()> = std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        let mut rest_cells = cells_all;
+                        let mut rest_counts = counts_all;
+                        let mut t0 = 0usize;
+                        while t0 < bt {
+                            let t1 = (t0 + per).min(bt);
+                            let n = t1 - t0;
+                            let (cell_chunk, cells_tail) =
+                                rest_cells.split_at_mut((t1 - t0) * width);
+                            rest_cells = cells_tail;
+                            let (count_chunk, counts_tail) = rest_counts.split_at_mut(n);
+                            rest_counts = counts_tail;
+                            handles.push(scope.spawn(move || -> R<()> {
+                                let mut sel: Vec<u32> = Vec::with_capacity(width);
+                                let mut order: Vec<u64> = Vec::new();
+                                for i in 0..n {
+                                    let p = t0 + i;
+                                    let n_cached = pos0 + p + 1;
+                                    let cell_row = &mut cell_chunk[i * width..(i + 1) * width];
+                                    if n_cached <= width {
+                                        for (c, v) in cell_row.iter_mut().take(n_cached).enumerate()
+                                        {
+                                            *v = c as u32;
+                                        }
+                                        count_chunk[i] = n_cached as u32;
+                                        continue;
+                                    }
+                                    let nb = n_cached.div_ceil(ratio);
+                                    let sc = &scores_all[p * stride..p * stride + nb];
+                                    qsa_select::cells_from_blocks_into(
+                                        sc, ratio, n_cached, width, &mut sel, &mut order,
+                                    );
+                                    if sel.len() != width {
+                                        return Err(ModelError(format!(
+                                            "qsa selection returned {} cells, expected {width}",
+                                            sel.len()
+                                        )));
+                                    }
+                                    forward::note_selection(sc, &sel, ratio);
+                                    qsa_select::dump_selection(pos0 + p, n_cached, sc, &sel);
+                                    cell_row.copy_from_slice(&sel);
+                                    count_chunk[i] = width as u32;
+                                }
+                                Ok(())
+                            }));
+                            t0 = t1;
+                        }
+                        for h in handles {
+                            match h.join() {
+                                Ok(r) => r?,
+                                Err(_) => {
+                                    return Err(ModelError(
+                                        "qsa host selection thread panicked".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    sel_result?;
+                }
+                if prof {
+                    gpu.stream
+                        .synchronize()
+                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+                    ts_host += _t2.elapsed().as_secs_f64() * 1e3;
+                    tqsa += _tq.elapsed().as_secs_f64() * 1e3;
+                }
+            } else {
+                // Fallback when the batched score matrix does not fit scratch:
+                // per-token pooling/scoring rounds (correct for any context).
+                for p in 0..bt {
+                    let n_cached = pos0 + p + 1;
+                    if n_cached.is_multiple_of(ratio) {
+                        let blk = n_cached / ratio - 1;
+                        let s_abs = blk * ratio;
+                        k.indexer_pool(
+                            gpu,
+                            keys,
+                            k_norm,
+                            blocks.cu_deviceptr() + (blk * dim * 4) as u64,
+                            dim,
+                            (s_abs - base) as u32,
+                            (n_cached - base) as u32,
+                            dim as u32,
+                            a.rms_eps,
+                            w.theta_scale,
+                            n_rot,
+                            s_abs as u32,
+                        )?;
+                    }
+                    if n_cached <= width {
+                        for c in 0..n_cached {
+                            ps.cells_rows_pinned.as_mut_slice()[p * width + c] = c as u32;
+                        }
+                        ps.cell_counts_pinned.as_mut_slice()[p] = n_cached as u32;
+                        continue;
+                    }
+                    let n_full = n_cached / ratio;
+                    if !n_cached.is_multiple_of(ratio) {
+                        let s_abs = n_full * ratio;
+                        k.indexer_pool(
+                            gpu,
+                            keys,
+                            k_norm,
+                            blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
+                            dim,
+                            (s_abs - base) as u32,
+                            (n_cached - base) as u32,
+                            dim as u32,
+                            a.rms_eps,
+                            w.theta_scale,
+                            n_rot,
+                            s_abs as u32,
+                        )?;
+                    }
+                    unsafe {
+                        cuda_core::memory::memcpy_dtod_async(
+                            ps.iq_row.cu_deviceptr(),
+                            ps.idx_qn.cu_deviceptr() + (p * rows_q * 4) as u64,
+                            rows_q * std::mem::size_of::<f32>(),
+                            gpu.stream.cu_stream(),
+                        )
+                    }
+                    .map_err(|e| ModelError(format!("indexer q row copy: {e:?}")))?;
+                    let nb_blocks = n_cached.div_ceil(ratio);
+                    k.indexer_score(
+                        gpu,
+                        blocks.cu_deviceptr(),
+                        blocks.len(),
+                        &ps.iq_row,
+                        &mut ps.scores,
+                        nb_blocks as u32,
+                        a.indexer_n_heads as u32,
+                        dim as u32,
+                    )?;
+                    unsafe {
+                        cuda_core::memory::memcpy_dtoh_async(
+                            ps.scores_pinned.as_mut_ptr(),
+                            ps.scores.cu_deviceptr(),
+                            nb_blocks * 4,
+                            gpu.stream.cu_stream(),
+                        )
+                    }
+                    .map_err(|e| ModelError(format!("qsa score d2h: {e:?}")))?;
+                    ps.scores_event
+                        .record(&gpu.stream)
+                        .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
+                    wait_event(&ps.scores_event)?;
+                    let host = &mut ps.scores_host;
+                    host.clear();
+                    host.extend_from_slice(&ps.scores_pinned.as_slice()[..nb_blocks]);
+                    if !n_cached.is_multiple_of(ratio) {
+                        let last = host.len() - 1;
+                        host[last] += 1e9f32;
+                    }
+                    let sel = qsa_select::cells_from_blocks(host, ratio, n_cached, width);
+                    if sel.len() != width {
+                        return Err(ModelError(format!(
+                            "qsa selection returned {} cells, expected {width}",
+                            sel.len()
+                        )));
+                    }
+                    forward::note_selection(host, &sel, ratio);
+                    qsa_select::dump_selection(pos0 + p, n_cached, host, &sel);
+                    ps.cells_rows_pinned.as_mut_slice()[p * width..p * width + width]
+                        .copy_from_slice(&sel);
+                    ps.cell_counts_pinned.as_mut_slice()[p] = width as u32;
+                }
             }
             unsafe {
                 cuda_core::memory::memcpy_htod_async(
@@ -1190,6 +1620,12 @@ fn attn_step_batch(
                 )
             }
             .map_err(|e| ModelError(format!("qsa counts h2d: {e:?}")))?;
+            if prof {
+                gpu.stream
+                    .synchronize()
+                    .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+            }
+            let _ta = std::time::Instant::now();
             attend_batch_dispatch(
                 gpu,
                 k,
@@ -1206,6 +1642,12 @@ fn attn_step_batch(
                 a.gqa_group as u32,
                 bt_u,
             )?;
+            if prof {
+                gpu.stream
+                    .synchronize()
+                    .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+                tattn += _ta.elapsed().as_secs_f64() * 1e3;
+            }
         } else {
             attend_batch_dispatch(
                 gpu,
@@ -1226,21 +1668,21 @@ fn attn_step_batch(
         }
     } else {
         attend_batch_dispatch(
-                gpu,
-                k,
-                sess,
-                kv_slot,
-                &ps.qg,
-                &ps.cells_empty,
-                &ps.counts_empty,
-                &mut ps.attn_gated,
-                pos0 as u32,
-                0,
-                a.n_head as u32,
-                a.n_head_kv as u32,
-                a.gqa_group as u32,
-                bt_u,
-            )?;
+            gpu,
+            k,
+            sess,
+            kv_slot,
+            &ps.qg,
+            &ps.cells_empty,
+            &ps.counts_empty,
+            &mut ps.attn_gated,
+            pos0 as u32,
+            0,
+            a.n_head as u32,
+            a.n_head_kv as u32,
+            a.gqa_group as u32,
+            bt_u,
+        )?;
     }
     if ratio > 0 {
         let prefix = pos0 % ratio;
@@ -1262,15 +1704,20 @@ fn attn_step_batch(
             .map_err(|e| ModelError(format!("indexer ring save: {e:?}")))?;
         }
     }
-    k.q8_gemm(
+    q8_gemm_deq_w(
         gpu,
+        k,
         w.resident(&format!("{b}attn_output.weight"))?,
+        &mut ps.contribs,
         &ps.attn_gated,
         &mut ps.block_out,
         (a.head_dim * a.n_head / 32) as u32,
         a.n_embd as u32,
         bt_u,
     )?;
+    if prof && il == 3 && select_any {
+        eprintln!("attn L{il} bt={bt} pos0={pos0}: qsa={tqsa:.1} (score={ts_score:.1} d2h={ts_d2h:.1} host={ts_host:.1}) attn={tattn:.1}");
+    }
     Ok(())
 }
 
@@ -1325,54 +1772,22 @@ fn launch_moe_batch(
     let table = w.slot_table();
     let n_expert = w.arch.n_expert as u32;
     if use_tc {
-        match gd {
-            23 => k.moe_gateup_silu_iq4xs_tc(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.qx,
-                &ps.qx_scale,
-                &ps.qx_sum,
-                &mut ps.act,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-                tile_offset,
-            )?,
-            12 => k.moe_gateup_silu_q4k_tc(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.qx,
-                &ps.qx_scale,
-                &ps.qx_sum,
-                &mut ps.act,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-                tile_offset,
-            )?,
-            13 => k.moe_gateup_silu_q5k_tc(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.qx,
-                &ps.qx_scale,
-                &ps.qx_sum,
-                &mut ps.act,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-                tile_offset,
-            )?,
-            d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
-        }
+        k.moe_gateup_silu_tc32(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.qx,
+            &ps.qx_scale,
+            &ps.qx_sum,
+            &mut ps.act,
+            &ps.tiles,
+            n_tiles,
+            bt_u,
+            tile_offset,
+            gd,
+        )?;
         k.quant_act_tiles(
             gpu,
             &ps.act,
@@ -1383,39 +1798,22 @@ fn launch_moe_batch(
             n_tiles,
             tile_offset,
         )?;
-        match dd {
-            13 => k.moe_down_q5k_tc(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.qa,
-                &ps.qa_scale,
-                &ps.qa_sum,
-                &mut ps.contribs,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-                tile_offset,
-            )?,
-            14 => k.moe_down_q6k_tc(
-                gpu,
-                table,
-                &ps.sel,
-                il as u32,
-                n_expert,
-                &ps.qa,
-                &ps.qa_scale,
-                &ps.qa_sum,
-                &mut ps.contribs,
-                &ps.tiles,
-                n_tiles,
-                bt_u,
-                tile_offset,
-            )?,
-            d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
-        }
+        k.moe_down_tc32(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.qa,
+            &ps.qa_scale,
+            &ps.qa_sum,
+            &mut ps.contribs,
+            &ps.tiles,
+            n_tiles,
+            bt_u,
+            tile_offset,
+            dd,
+        )?;
         return Ok(());
     }
     match gd {
@@ -1574,18 +1972,22 @@ fn moe_step_batch(
             .map_err(|e| ModelError(format!("router event record: {e:?}")))?;
 
         // shared expert (overlaps the D2H)
-        k.q8_gemm(
+        q8_gemm_deq_w(
             gpu,
+            k,
             w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+            &mut ps.contribs,
             &ps.mixed,
             &mut ps.g_sh,
             (a.n_embd / 32) as u32,
             a.n_ff_shexp as u32,
             bt_u,
         )?;
-        k.q8_gemm(
+        q8_gemm_deq_w(
             gpu,
+            k,
             w.resident(&format!("{b}ffn_up_shexp.weight"))?,
+            &mut ps.contribs,
             &ps.mixed,
             &mut ps.u_sh,
             (a.n_embd / 32) as u32,
@@ -1593,9 +1995,11 @@ fn moe_step_batch(
             bt_u,
         )?;
         k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
-        k.q8_gemm(
+        q8_gemm_deq_w(
             gpu,
+            k,
             w.resident(&format!("{b}ffn_down_shexp.weight"))?,
+            &mut ps.contribs,
             &ps.g_sh,
             &mut ps.sh,
             (a.n_ff_shexp / 32) as u32,
@@ -1933,6 +2337,166 @@ fn moe_step_batch(
     res
 }
 
+/// PLE for a whole chunk, processed in tiles of `PLE_TILE` tokens: host-side
+/// row hashing/gather, batched BF16 key/value projections, grouped norms,
+/// batched gate, and a history-carrying conv tile. Preserves the per-token
+/// PLE ring update and conv history exactly.
+#[allow(clippy::too_many_arguments)]
+fn ple_layer_batch(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    sess: &mut NvSession,
+    chunk: &[u32],
+) -> R<()> {
+    let a = &w.arch;
+    if a.ple_layers.is_empty() || chunk.is_empty() {
+        return Ok(());
+    }
+    let il = a.ple_layers[0];
+    let b = format!("blk.{il}.");
+    let eps = a.rms_eps;
+    let bt = chunk.len();
+    let hc_dim_bytes = a.hc_dim * std::mem::size_of::<f32>();
+    let hist_rows = ((a.ple_conv_kernel - 1) * a.ple_ngram) as u32;
+    let inv_sqrt = 1.0 / (a.n_embd as f32).sqrt();
+    let emb_stride = a.ple_embd;
+    let mut off = 0usize;
+    while off < bt {
+        let n = (bt - off).min(PLE_TILE);
+        // The pinned staging buffer is double-buffered; wait for the earlier
+        // H2D from this slot before overwriting it on the host.
+        let slot = ps.ple_emb_slot;
+        if ps.ple_emb_pending[slot] {
+            wait_event(&ps.ple_emb_events[slot])?;
+            ps.ple_emb_pending[slot] = false;
+        }
+        // gather the tile's embeddings into the pinned host staging buffer and
+        // advance the PLE token ring exactly once per token, in order
+        {
+            let host = ps.ple_emb_host[slot].as_mut_slice();
+            for i in 0..n {
+                let tok = chunk[off + i];
+                let rows = forward::ple_rows_hash(a, &sess.ple_toks, tok);
+                w.ple_rows(&rows, &mut host[i * emb_stride..(i + 1) * emb_stride])?;
+                sess.ple_toks.push_back(tok);
+                while sess.ple_toks.len() > a.ple_ngram - 1 {
+                    sess.ple_toks.pop_front();
+                }
+            }
+        }
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                ps.ple_emb_b.cu_deviceptr(),
+                ps.ple_emb_host[slot].as_ptr(),
+                n * emb_stride * std::mem::size_of::<f32>(),
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("ple emb batch h2d: {e:?}")))?;
+        ps.ple_emb_events[slot]
+            .record(&gpu.stream)
+            .map_err(|e| ModelError(format!("ple emb event record: {e:?}")))?;
+        ps.ple_emb_pending[slot] = true;
+        ps.ple_emb_slot = slot ^ 1;
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                ps.ple_res_b.cu_deviceptr(),
+                ps.res.cu_deviceptr() + (off * hc_dim_bytes) as u64,
+                n * hc_dim_bytes,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("ple res batch copy in: {e:?}")))?;
+        let n_u = n as u32;
+        k.bf16_gemm(
+            gpu,
+            w.resident(&format!("{b}ple_key.weight"))?,
+            &ps.ple_emb_b,
+            &mut ps.ple_key_b,
+            a.ple_embd as u32,
+            a.hc_dim as u32,
+            n_u,
+        )?;
+        k.bf16_gemm(
+            gpu,
+            w.resident(&format!("{b}ple_value.weight"))?,
+            &ps.ple_emb_b,
+            &mut ps.ple_val_b,
+            a.ple_embd as u32,
+            a.n_embd as u32,
+            n_u,
+        )?;
+        k.hc_grouped_norm_batch(
+            gpu,
+            &ps.ple_res_b,
+            w.resident_f32(&format!("{b}ple_norm_query.weight"))?,
+            &mut ps.ple_query_b,
+            a.n_embd as u32,
+            a.hc_count as u32,
+            eps,
+            n_u,
+        )?;
+        k.hc_grouped_norm_batch(
+            gpu,
+            &ps.ple_key_b,
+            w.resident_f32(&format!("{b}ple_norm_key.weight"))?,
+            &mut ps.ple_key_n_b,
+            a.n_embd as u32,
+            a.hc_count as u32,
+            eps,
+            n_u,
+        )?;
+        k.ple_gate_batch(
+            gpu,
+            &ps.ple_key_n_b,
+            &ps.ple_query_b,
+            &ps.ple_val_b,
+            &mut ps.ple_gated_b,
+            a.n_embd as u32,
+            a.hc_count as u32,
+            inv_sqrt,
+            n_u,
+        )?;
+        k.hc_grouped_norm_batch(
+            gpu,
+            &ps.ple_gated_b,
+            w.resident_f32(&format!("{b}ple_norm_conv.weight"))?,
+            &mut ps.ple_gn_b,
+            a.n_embd as u32,
+            a.hc_count as u32,
+            eps,
+            n_u,
+        )?;
+        k.ple_conv_batch(
+            gpu,
+            &ps.ple_gn_b,
+            &mut sess.ple_hist,
+            w.resident_f32(&format!("{b}ple_conv1d.weight"))?,
+            &mut ps.ple_co,
+            &mut ps.ple_res_b,
+            &ps.ple_gated_b,
+            a.hc_dim as u32,
+            hist_rows,
+            a.ple_ngram as u32,
+            a.ple_conv_kernel as u32,
+            n_u,
+        )?;
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                ps.res.cu_deviceptr() + (off * hc_dim_bytes) as u64,
+                ps.ple_res_b.cu_deviceptr(),
+                n * hc_dim_bytes,
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("ple res batch copy out: {e:?}")))?;
+        off += n;
+    }
+    Ok(())
+}
+
 /// PLE step for one position of the chunk: copies the position's residual row
 /// into the single-row PLE staging, runs the same sequence as the decode
 /// `ple_step`, and copies the row back.
@@ -1962,12 +2526,12 @@ fn ple_step_row(
     .map_err(|e| ModelError(format!("ple res copy in: {e:?}")))?;
 
     let rows = forward::ple_rows_hash(a, &sess.ple_toks, tok);
-    w.ple_rows(&rows, &mut ps.ple_emb_host)?;
+    w.ple_rows(&rows, &mut ps.ple_emb_host_single)?;
     unsafe {
         cuda_core::memory::memcpy_htod_async(
             ps.ple_emb.cu_deviceptr(),
-            ps.ple_emb_host.as_ptr(),
-            ps.ple_emb_host.len() * 4,
+            ps.ple_emb_host_single.as_ptr(),
+            ps.ple_emb_host_single.len() * 4,
             gpu.stream.cu_stream(),
         )
     }

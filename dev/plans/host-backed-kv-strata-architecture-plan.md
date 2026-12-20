@@ -468,9 +468,59 @@ Measured on GPU0:
 
 Host-backed fp16 logits are bit-exact against device-only fp16 across ring
 sizes 64/256/512/1024 on the 601-token probe. Int8 on the same probe changes
-the top logit by ~0.06. Still outstanding from this plan: Phase 4 block
-staging/overlap tuning, Phase 5 prefill compute parity, Phase 6 non-MTP decode
-tuning, and the separate MTP follow-up.
+the top logit by ~0.06. ### Phase 4 (shipped in e3a74bc)
+
+- Host-backed KV old-block staging on a dedicated `kv_stream`; selective
+  64-cell block staging with LRU eviction and mapped-host fallback; staged
+  block tables exported to dense/batch attention kernels; `INFERRAM_KV_STAGE=0`
+  A/B switch; `nvidia_forward::host_kv_staging_matches_direct_fallback_at_select`.
+
+### Phase 5 (current change - partial)
+
+Implemented:
+
+- Batched QSA selection: block-level `cells_from_blocks_into` (reused sort
+  buffers), batched indexer pooling/scoring, device score matrix D2H, parallel
+  host selection. QSA phase dropped from ~19 ms to ~2 ms per chunk.
+- Tensor-core prompt attention (`attend_batch_tc`): f16 MMA with device f16 KV
+  raw vector loads, vectorized V transpose, bank-conflict-free shared stride
+  padding; host fp16/int8 ring/stage fallback retained.
+- Batched PLE (`ple_layer_batch`): double-buffered pinned embedding staging,
+  batched BF16 key/value projections, grouped norms/gate/conv with history
+  carry; fixed `ple_conv_batch` residual-add FMA contraction so the batched
+  path stays bit-exact against per-token PLE on the short probe.
+- GDN prefill: recurrence split over row blocks, state hoisted into registers
+  for the whole chunk, 8-token shared load chunks; batched beta/alpha projection
+  fused into one 64-row Q8 GEMM.
+- Dense/MoE prefill: generic Q8 dequant + BF16 TC GEMM for small-row dense
+  projections, already-TC shapes use direct Q8 TC; MoE TC32 grouped kernels;
+  vectorized Q4_K/Q5_K/Q6_K/IQ4_XS GGUF block decoding (bit-identical outputs).
+- Config/docs: `MAX_PREFILL_BATCH=4096` (default remains 512; `scripts/run.sh`
+  uses 1024), `INFERRAM_PREFILL_PROFILE=1`, PTX artifact rebuilt.
+
+Validation: clippy clean default+nvidia; lib tests; `nvidia_kernels` 24/24
+(TC test updated to TC32 tiles); `nvidia_load` 2/2; `nvidia_forward` 8/8;
+`nvidia_prefill` short + long opt-in (rms 1.457e-1); parity goldens token-exact
+on GPU0.
+
+Measured on GPU0, 4096-token probe (synthetic repeating ids):
+
+| `--prefill-batch` | time | tok/s |
+|---:|---:|---:|
+| 512 | 1.93 s | 2,122 |
+| 1024 | 1.77 s | 2,309 |
+| 2048 | 1.60 s | 2,566 |
+| 4096 | 1.53 s | 2,677 |
+
+B=4096 phase breakdown: `ple=25`, `hcmix=151`, `gdn=412`, `attn=264`,
+`moe=653` (including ~377 ms expert upload wait), `hccomb=37` ms.
+
+Still outstanding from Phase 5: the 4K >=5.5k and 16K/32K >=6k prefill gates
+and the 477k gate are not met yet. Main remaining gaps are attention without
+cross-token KV reuse for arbitrary QSA selections, MoE TT32 weight rereads /
+profile warm-up overlap, GDN tensor-core WY recurrence, and host-backed KV
+attention path vectorization. Phase 6 non-MTP decode tuning and the separate
+MTP follow-up remain open.
 
 ## Key files
 

@@ -47,15 +47,15 @@ pub mod uploader;
 #[cfg(feature = "nvidia")]
 pub mod weights;
 
-/// Default prefill chunk size (tokens per batched forward chunk). With the
-/// int8 tensor-core MoE path the 601-token probe improves monotonically from
-/// B=256 to B=512/1024 (GPU0 967 -> 1046 -> 1101 tok/s, GPU1 209 -> 213 -> 215
-/// tok/s). 512 is the default because B=1024's extra scratch pushes a 4096-ctx
-/// session over the free-VRAM preflight on the 16 GiB cards after model load.
+/// Default prefill chunk size (tokens per batched forward chunk). 512 keeps
+/// small-context sessions/scratch compact; long prompts benefit from
+/// `--prefill-batch 1024` (fewer MoE expert uploads per token), and
+/// `scripts/run.sh` selects that for the server.
 pub const DEFAULT_PREFILL_BATCH: usize = 512;
 /// Sanity cap for `--prefill-batch` (bounds the per-session prefill scratch,
-/// ~409 KiB/token).
-pub const MAX_PREFILL_BATCH: usize = 1024;
+/// ~409 KiB/token). Larger values trade session VRAM for fewer MoE uploads per
+/// token; B=1024 is the recommended long-prompt setting on 16 GiB cards.
+pub const MAX_PREFILL_BATCH: usize = 4096;
 
 #[cfg(feature = "nvidia")]
 pub struct NvidiaBackend {
@@ -154,8 +154,8 @@ impl Backend for NvidiaBackend {
         let mib = 1024.0 * 1024.0;
         let host_backed = kv::is_host_backed(cap, self.kv_resident);
         let kv_format = self.kv_cache.resolve(host_backed);
-        let host_mib = kv::kv_host_bytes(&self.weights.arch, cap, host_backed, kv_format) as f64
-            / mib;
+        let host_mib =
+            kv::kv_host_bytes(&self.weights.arch, cap, host_backed, kv_format) as f64 / mib;
         let slots = self.weights.logical_cap();
         let sess_mib = session::session_vram_bytes(
             &self.weights.arch,

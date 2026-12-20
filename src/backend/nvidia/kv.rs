@@ -8,8 +8,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::Arch;
-use crate::backend::R;
 use crate::backend::cpu::model::ModelError;
+use crate::backend::R;
 
 /// Per-cell quantized KV group: one f16 scale per 64 values (K and V each).
 pub const KV_GROUP: usize = 64;
@@ -96,21 +96,14 @@ pub fn staging_eligible(arch: &Arch, cap: usize) -> bool {
 }
 
 /// VRAM bytes for per-layer decode staging (staged block rows + block tables).
-pub fn kv_stage_vram_bytes(
-    arch: &Arch,
-    cap: usize,
-    host_backed: bool,
-    format: KvFormat,
-) -> usize {
+pub fn kv_stage_vram_bytes(arch: &Arch, cap: usize, host_backed: bool, format: KvFormat) -> usize {
     if !host_backed || !staging_eligible(arch, cap) {
         return 0;
     }
     let row = format.row_bytes(arch.n_head_kv, arch.head_dim);
     let slots = stage_slots(cap);
     let table = stage_table_entries(cap) * std::mem::size_of::<u32>();
-    let n_full = (0..arch.n_layer)
-        .filter(|&il| !arch.recurrent[il])
-        .count();
+    let n_full = (0..arch.n_layer).filter(|&il| !arch.recurrent[il]).count();
     n_full * (slots * KV_STAGE_BLOCK * row + table)
 }
 
@@ -197,9 +190,7 @@ pub fn kv_host_bytes(arch: &Arch, cap: usize, host_backed: bool, format: KvForma
         return 0;
     }
     let row = format.row_bytes(arch.n_head_kv, arch.head_dim);
-    let n_full = (0..arch.n_layer)
-        .filter(|&il| !arch.recurrent[il])
-        .count();
+    let n_full = (0..arch.n_layer).filter(|&il| !arch.recurrent[il]).count();
     n_full * cap * row
 }
 

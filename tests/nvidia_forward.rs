@@ -429,7 +429,6 @@ fn prefix_cache_reuse_matches_fresh() {
     }
 }
 
-
 /// Host-backed KV with a small VRAM ring: fp16 rows are bit-identical to the
 /// device-only path, ring fallback works past the ring size, and prefix
 /// restore/replay rebuilds the ring and raw indexer rings correctly.
@@ -481,7 +480,9 @@ fn host_kv_fp16_ring_and_prefix_reuse_match_fresh() {
     let reuse = nv.reuse_prefix(&mut *s, &changed).expect("reuse");
     eprintln!("host kv prefix reuse {reuse} of {}", changed.len());
     assert_eq!(reuse, prompt.len(), "expected prompt checkpoint reuse");
-    let got = nv.forward(&mut *s, &changed[reuse..]).expect("reused forward");
+    let got = nv
+        .forward(&mut *s, &changed[reuse..])
+        .expect("reused forward");
 
     let mut fresh = nv.new_session(512).expect("fresh");
     let want = nv.forward(&mut *fresh, &changed).expect("fresh forward");
@@ -494,7 +495,6 @@ fn host_kv_fp16_ring_and_prefix_reuse_match_fresh() {
     assert_eq!(argmax(&got), argmax(&want), "host kv prefix argmax differs");
     assert!(maxd <= 2e-4, "host kv prefix logits diverge: {maxd}");
 }
-
 
 /// Decode staging vs direct mapped-host fallback at the select regime: with a
 /// small ring, old selected cells are copied into VRAM staging blocks on the
@@ -555,7 +555,9 @@ fn host_kv_staging_matches_direct_fallback_at_select() {
         .downcast_mut::<NvSession>()
         .expect("NvSession");
     fb.stage_enabled = false;
-    let fallback_logits = nv.forward(&mut *fallback, &prompt).expect("fallback prefill");
+    let fallback_logits = nv
+        .forward(&mut *fallback, &prompt)
+        .expect("fallback prefill");
     fallback.save_prompt_checkpoint();
     let mut fallback_dec = Vec::new();
     for tok in [2688u32, 491u32] {

@@ -2448,14 +2448,7 @@ fn state_indexer_kernels_match_scalar() {
     for pos in 0..POSITIONS {
         let state = state_dev(&gpu, 0, pos as u32, 0);
         kernels
-            .indexer_key_store_state(
-                &gpu,
-                &mut keys,
-                &idx_k,
-                &state,
-                RATIO as u32,
-                DIM as u32,
-            )
+            .indexer_key_store_state(&gpu, &mut keys, &idx_k, &state, RATIO as u32, DIM as u32)
             .expect("key store");
         let got_keys = keys.to_host_vec(&gpu.stream).expect("d2h keys");
         let mut want_keys = prev_keys.clone();
@@ -4345,69 +4338,39 @@ mod batched_prefill {
                         )
                         .unwrap(),
                 }
-                // TC tiles (16-entry), optionally reversed and offset
-                let mut tiles16 = b_tiles_w(&sel, 16, reverse_chunks);
-                let nt = (tiles16.len() / 16) as u32;
+                // TC tiles (32-entry), optionally reversed and offset
+                let mut tiles32 = b_tiles_w(&sel, 32, reverse_chunks);
+                let nt = (tiles32.len() / 32) as u32;
                 if tile_offset != 0 {
-                    let mut sh = vec![u32::MAX; 16 * tile_offset as usize];
-                    sh.extend_from_slice(&tiles16);
-                    tiles16 = sh;
+                    let mut sh = vec![u32::MAX; 32 * tile_offset as usize];
+                    sh.extend_from_slice(&tiles32);
+                    tiles32 = sh;
                 }
-                let tiles16_dev = DeviceBuffer::from_host(&gpu.stream, &tiles16).expect("tiles16");
+                let tiles32_dev = DeviceBuffer::from_host(&gpu.stream, &tiles32).expect("tiles32");
+                let dtype = match gk {
+                    "iq4xs" => 23u32,
+                    "q4k" => 12,
+                    _ => 13,
+                };
                 let mut act_tc = zeros(&gpu, bt * K * 512);
-                match gk {
-                    "iq4xs" => kernels
-                        .moe_gateup_silu_iq4xs_tc(
-                            &gpu,
-                            &table_dev,
-                            &sel_dev,
-                            0,
-                            NEXP as u32,
-                            &qx,
-                            &qxs,
-                            &qxsum,
-                            &mut act_tc,
-                            &tiles16_dev,
-                            nt,
-                            bt as u32,
-                            tile_offset,
-                        )
-                        .unwrap(),
-                    "q4k" => kernels
-                        .moe_gateup_silu_q4k_tc(
-                            &gpu,
-                            &table_dev,
-                            &sel_dev,
-                            0,
-                            NEXP as u32,
-                            &qx,
-                            &qxs,
-                            &qxsum,
-                            &mut act_tc,
-                            &tiles16_dev,
-                            nt,
-                            bt as u32,
-                            tile_offset,
-                        )
-                        .unwrap(),
-                    _ => kernels
-                        .moe_gateup_silu_q5k_tc(
-                            &gpu,
-                            &table_dev,
-                            &sel_dev,
-                            0,
-                            NEXP as u32,
-                            &qx,
-                            &qxs,
-                            &qxsum,
-                            &mut act_tc,
-                            &tiles16_dev,
-                            nt,
-                            bt as u32,
-                            tile_offset,
-                        )
-                        .unwrap(),
-                }
+                kernels
+                    .moe_gateup_silu_tc32(
+                        &gpu,
+                        &table_dev,
+                        &sel_dev,
+                        0,
+                        NEXP as u32,
+                        &qx,
+                        &qxs,
+                        &qxsum,
+                        &mut act_tc,
+                        &tiles32_dev,
+                        nt,
+                        bt as u32,
+                        tile_offset,
+                        dtype,
+                    )
+                    .unwrap();
                 let act_ref_h = act_ref.to_host_vec(&gpu.stream).unwrap();
                 let act_tc_h = act_tc.to_host_vec(&gpu.stream).unwrap();
                 let rms = b_rms_pair(
@@ -4463,48 +4426,31 @@ mod batched_prefill {
                         &mut qa,
                         &mut qas,
                         &mut qasum,
-                        &tiles16_dev,
+                        &tiles32_dev,
                         nt,
                         tile_offset,
                     )
                     .unwrap();
                 let mut contribs_tc = zeros(&gpu, bt * K * 2048);
-                match dk {
-                    "q5k" => kernels
-                        .moe_down_q5k_tc(
-                            &gpu,
-                            &table_dev,
-                            &sel_dev,
-                            0,
-                            NEXP as u32,
-                            &qa,
-                            &qas,
-                            &qasum,
-                            &mut contribs_tc,
-                            &tiles16_dev,
-                            nt,
-                            bt as u32,
-                            tile_offset,
-                        )
-                        .unwrap(),
-                    _ => kernels
-                        .moe_down_q6k_tc(
-                            &gpu,
-                            &table_dev,
-                            &sel_dev,
-                            0,
-                            NEXP as u32,
-                            &qa,
-                            &qas,
-                            &qasum,
-                            &mut contribs_tc,
-                            &tiles16_dev,
-                            nt,
-                            bt as u32,
-                            tile_offset,
-                        )
-                        .unwrap(),
-                }
+                let ddtype = if dk == "q5k" { 13 } else { 14 };
+                kernels
+                    .moe_down_tc32(
+                        &gpu,
+                        &table_dev,
+                        &sel_dev,
+                        0,
+                        NEXP as u32,
+                        &qa,
+                        &qas,
+                        &qasum,
+                        &mut contribs_tc,
+                        &tiles32_dev,
+                        nt,
+                        bt as u32,
+                        tile_offset,
+                        ddtype,
+                    )
+                    .unwrap();
                 let cr = contribs_ref.to_host_vec(&gpu.stream).unwrap();
                 let ct = contribs_tc.to_host_vec(&gpu.stream).unwrap();
                 let rms = b_rms_pair(&ct, &cr, &valid_down, &format!("down {dk} {label}"));

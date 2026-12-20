@@ -11,23 +11,15 @@ use cuda_core::{CudaEvent, DeviceBuffer, IntoResult, PinnedHostBuffer, Stream};
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::{Gpu, MappedBytes};
-use crate::backend::nvidia::kv::{
-    self, KvCache, KvFormat, DEFAULT_KV_RESIDENT,
-};
 use crate::backend::nvidia::graph::TokenGraph;
+use crate::backend::nvidia::kv::{self, KvCache, KvFormat, DEFAULT_KV_RESIDENT};
 use crate::backend::prefix::{self, PrefixCache};
 use crate::backend::BackendSession;
 use crate::backend::R;
 /// VRAM bytes a session of `cap` positions needs when all KV is in VRAM
 /// (legacy device-only budget helper).
 pub fn session_bytes(arch: &Arch, cap: usize) -> usize {
-    session_vram_bytes(
-        arch,
-        cap,
-        0,
-        KvCache::Fp16,
-        DEFAULT_KV_RESIDENT,
-    )
+    session_vram_bytes(arch, cap, 0, KvCache::Fp16, DEFAULT_KV_RESIDENT)
 }
 
 /// VRAM bytes for a session: KV storage as selected by host-backed/format,
@@ -41,13 +33,8 @@ pub fn session_vram_bytes(
 ) -> usize {
     let host_backed = kv::is_host_backed(cap, kv_resident);
     let format = cache.resolve(host_backed);
-    let mut bytes = kv::kv_storage_vram_bytes(
-        arch,
-        cap,
-        host_backed,
-        format,
-        kv_resident,
-    );
+    let batch = batch.min(cap.max(1));
+    let mut bytes = kv::kv_storage_vram_bytes(arch, cap, host_backed, format, kv_resident);
     bytes += kv::kv_stage_vram_bytes(arch, cap, host_backed, format);
     for il in 0..arch.n_layer {
         if arch.recurrent[il] {
@@ -86,9 +73,7 @@ impl KvStage {
             return Ok(());
         }
         let table_bytes = std::mem::size_of_val(self.table_host.as_slice());
-        self.table_host
-            .as_mut_slice()
-            .fill(kv::KV_STAGE_EMPTY);
+        self.table_host.as_mut_slice().fill(kv::KV_STAGE_EMPTY);
         self.slot_block.fill(kv::KV_STAGE_EMPTY);
         self.slot_stamp.fill(0);
         self.clock = 0;
@@ -129,10 +114,7 @@ pub fn raw_ring_elems(arch: &Arch) -> usize {
             if arch.recurrent[il] {
                 None
             } else {
-                arch.compress_ratios
-                    .get(il)
-                    .copied()
-                    .filter(|&r| r > 0)
+                arch.compress_ratios.get(il).copied().filter(|&r| r > 0)
             }
         })
         .map(|r| r * arch.indexer_dim)
@@ -205,6 +187,7 @@ impl NvSession {
         kv_resident: usize,
     ) -> R<Self> {
         kv::validate_kv_resident(kv_resident)?;
+        let batch = batch.min(cap.max(1));
         let host_backed = kv::is_host_backed(cap, kv_resident);
         let kv_format = kv_cache.resolve(host_backed);
         let host_need = kv::kv_host_bytes(arch, cap, host_backed, kv_format);
@@ -263,11 +246,9 @@ impl NvSession {
                     } else {
                         0
                     };
-                    let stage_blocks = DeviceBuffer::zeroed(
-                        &gpu.stream,
-                        slots * kv::KV_STAGE_BLOCK * row_bytes,
-                    )
-                    .map_err(|e| ModelError(format!("kv stage blocks alloc: {e:?}")))?;
+                    let stage_blocks =
+                        DeviceBuffer::zeroed(&gpu.stream, slots * kv::KV_STAGE_BLOCK * row_bytes)
+                            .map_err(|e| ModelError(format!("kv stage blocks alloc: {e:?}")))?;
                     let stage_table = DeviceBuffer::zeroed(&gpu.stream, entries)
                         .map_err(|e| ModelError(format!("kv stage table alloc: {e:?}")))?;
                     let mut table_host = PinnedHostBuffer::<u32>::zeroed(&gpu.ctx, entries)
@@ -348,7 +329,11 @@ impl NvSession {
             kv_host_backed: host_backed,
             kv_format,
             kv_resident,
-            kv_ring_mask: if host_backed { (kv_resident - 1) as u32 } else { 0 },
+            kv_ring_mask: if host_backed {
+                (kv_resident - 1) as u32
+            } else {
+                0
+            },
             kv_ring_start: u32::MAX,
             kv_ring_end: 0,
             kv_row_bytes: row_bytes,
@@ -565,14 +550,12 @@ impl NvSession {
             if old != kv::KV_STAGE_EMPTY {
                 stage.table_host.as_mut_slice()[old as usize] = kv::KV_STAGE_EMPTY;
             }
-            let rows = (cap - block as usize * kv::KV_STAGE_BLOCK)
-                .min(kv::KV_STAGE_BLOCK);
+            let rows = (cap - block as usize * kv::KV_STAGE_BLOCK).min(kv::KV_STAGE_BLOCK);
             let src = unsafe {
                 host.host_ptr()
                     .add(block as usize * kv::KV_STAGE_BLOCK * row_bytes)
             };
-            let dst = stage.blocks.cu_deviceptr()
-                + (slot as u64) * (block_bytes as u64);
+            let dst = stage.blocks.cu_deviceptr() + (slot as u64) * (block_bytes as u64);
             unsafe {
                 cuda_core::memory::memcpy_htod_async(
                     dst,
@@ -685,7 +668,9 @@ fn capture_recurrent_state(
     for (keys, _blocks) in indexer {
         let n = keys.len();
         if o + n > out.len() {
-            return Err(ModelError("prefix snapshot buffer too small (raw ring)".into()));
+            return Err(ModelError(
+                "prefix snapshot buffer too small (raw ring)".into(),
+            ));
         }
         let r = unsafe {
             cb::cuMemcpyDtoH_v2(
@@ -760,7 +745,9 @@ fn restore_recurrent_state(
     for (keys, _blocks) in indexer.iter_mut() {
         let n = keys.len();
         if o + n > src.len() {
-            return Err(ModelError("prefix snapshot source too small (raw ring)".into()));
+            return Err(ModelError(
+                "prefix snapshot source too small (raw ring)".into(),
+            ));
         }
         let r = unsafe {
             cb::cuMemcpyHtoD_v2(

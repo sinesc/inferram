@@ -34,14 +34,82 @@ pub fn select_cells(cell_score: &[f32], width: usize) -> Vec<u32> {
 /// `+1e9` tail bias. Every cell inherits its block's score, so a boundary block can
 /// be cut mid-way - exactly like the cell-level selection does.
 pub fn cells_from_blocks(scores: &[f32], r: usize, n_cached: usize, width: usize) -> Vec<u32> {
-    debug_assert!(r > 0 && width >= 1 && width <= n_cached);
-    let mut cell_score = vec![0.0f32; n_cached];
-    for (b, &s) in scores.iter().enumerate() {
-        let lo = (b * r).min(n_cached);
-        let hi = ((b + 1) * r).min(n_cached);
-        cell_score[lo..hi].fill(s);
+    let mut cells = Vec::with_capacity(width);
+    let mut order = Vec::new();
+    cells_from_blocks_into(scores, r, n_cached, width, &mut cells, &mut order);
+    cells
+}
+
+/// Map an f32 to a u32 whose unsigned order matches the float order (handles
+/// both signs, matching `f32::total_cmp` ordering except NaN payloads).
+#[inline]
+fn f32_order_key(x: f32) -> u32 {
+    let u = x.to_bits();
+    if u & 0x8000_0000 != 0 {
+        !u
+    } else {
+        u ^ 0x8000_0000
     }
-    select_cells(&cell_score, width)
+}
+
+/// Allocation-reusing variant of [`cells_from_blocks`]. `cells` is replaced
+/// with the selected ascending cell ids and `order` is scratch space of packed
+/// (score, index) keys.
+pub fn cells_from_blocks_into(
+    scores: &[f32],
+    r: usize,
+    n_cached: usize,
+    width: usize,
+    cells: &mut Vec<u32>,
+    order: &mut Vec<u64>,
+) {
+    debug_assert!(r > 0 && width >= 1 && width <= n_cached);
+    cells.clear();
+    order.clear();
+    let nb = scores.len();
+    if nb == 0 {
+        return;
+    }
+    // Every cell of a block inherits the block score, and cells are ordered by
+    // (score desc, cell id asc). That is exactly the block order (score desc,
+    // block id asc): within a block all cells tie and come in increasing index
+    // order, and a whole block sits before a later block on equal score. Only
+    // the last block can be partial, so at most ceil(width/r)+1 blocks can be
+    // needed before the width budget is exhausted.
+    //
+    // Pack (inverted score key, block index) into one u64 so the ordering is
+    // the plain integer ascending order and select_nth/sort avoid random score
+    // loads in the comparator.
+    let take_blocks = nb.min(width.div_ceil(r) + 1);
+    order.reserve(nb);
+    for (b, &s) in scores.iter().enumerate() {
+        let sk = u32::MAX - f32_order_key(s);
+        order.push(((sk as u64) << 32) | b as u64);
+    }
+    if take_blocks < nb {
+        order.select_nth_unstable(take_blocks - 1);
+        order.truncate(take_blocks);
+    }
+    order.sort_unstable();
+    let last_cells = n_cached - (nb - 1) * r;
+    if cells.capacity() < width {
+        cells.reserve(width - cells.len());
+    }
+    let mut remaining = width;
+    for &key in order.iter() {
+        let bi = (key & 0xFFFF_FFFF) as usize;
+        let count = if bi == nb - 1 { last_cells } else { r };
+        let take = count.min(remaining);
+        let start = (bi * r) as u32;
+        for k in 0..take {
+            cells.push(start + k as u32);
+        }
+        remaining -= take;
+        if remaining == 0 {
+            break;
+        }
+    }
+    cells.sort_unstable();
 }
 
 /// Optional per-selection trace to the file named by INFERRAM_QSA_DUMP: one line per
@@ -164,6 +232,45 @@ mod tests {
         assert!(sel.contains(&1000));
         assert!(sel.contains(&1001));
         assert!(sel.contains(&1002));
+    }
+
+    #[test]
+    fn block_select_matches_cell_expansion_with_partial_tail_and_ties() {
+        fn expand(scores: &[f32], r: usize, n_cached: usize, width: usize) -> Vec<u32> {
+            let mut cell_score = vec![0.0f32; n_cached];
+            for (b, &s) in scores.iter().enumerate() {
+                let lo = (b * r).min(n_cached);
+                let hi = ((b + 1) * r).min(n_cached);
+                cell_score[lo..hi].fill(s);
+            }
+            select_cells(&cell_score, width)
+        }
+        for &(n, seed) in &[(64usize, 1u64), (2051, 2), (2100, 3), (4096, 4)] {
+            let r = 4usize;
+            let nb = n.div_ceil(r);
+            let mut scores = lcg(seed, nb);
+            for i in (0..nb).step_by(5) {
+                scores[i] = 0.25;
+            }
+            let width = n.min(2051);
+            let got = cells_from_blocks(&scores, r, n, width);
+            let want = expand(&scores, r, n, width);
+            assert_eq!(got, want, "n={n}");
+        }
+        // partial block with tiny count at the selection boundary
+        let mut scores: Vec<f32> = (0..600).map(|i| (600 - i) as f32).collect();
+        scores[599] = 10000.0;
+        let got = cells_from_blocks(&scores, 4, 599 * 4 + 1, 2051);
+        let want = {
+            let mut cs = vec![0.0f32; 599 * 4 + 1];
+            for (b, &s) in scores.iter().enumerate() {
+                let lo = (b * 4).min(cs.len());
+                let hi = ((b + 1) * 4).min(cs.len());
+                cs[lo..hi].fill(s);
+            }
+            select_cells(&cs, 2051)
+        };
+        assert_eq!(got, want);
     }
 
     #[test]

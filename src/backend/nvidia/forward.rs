@@ -36,7 +36,7 @@ use crate::backend::nvidia::device::Gpu;
 use crate::backend::nvidia::graph::TokenGraph;
 use crate::backend::nvidia::kernels::NvKernels;
 use crate::backend::nvidia::kv::{self, KvFormat};
-use crate::backend::nvidia::session::{KvStorage, NvSession, n_blocks};
+use crate::backend::nvidia::session::{n_blocks, KvStorage, NvSession};
 use crate::backend::nvidia::weights::NvWeights;
 use crate::backend::qsa_select;
 use crate::backend::R;
@@ -1463,7 +1463,14 @@ fn attn_pre(
             StepMode::CaptureDense => {
                 // graph-captured dense sequence: fixed-argument, state-driven kernels
                 let (keys_buf, blocks_buf) = &mut sess.indexer[idx_slot];
-                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, ratio as u32, dim as u32)?;
+                k.indexer_key_store_state(
+                    gpu,
+                    keys_buf,
+                    &s.idx_k,
+                    &s.state,
+                    ratio as u32,
+                    dim as u32,
+                )?;
                 k.indexer_pool_state(
                     gpu,
                     keys_buf,
@@ -1481,7 +1488,14 @@ fn attn_pre(
             }
             StepMode::CaptureSelect => {
                 let (keys_buf, blocks_buf) = &mut sess.indexer[idx_slot];
-                k.indexer_key_store_state(gpu, keys_buf, &s.idx_k, &s.state, ratio as u32, dim as u32)?;
+                k.indexer_key_store_state(
+                    gpu,
+                    keys_buf,
+                    &s.idx_k,
+                    &s.state,
+                    ratio as u32,
+                    dim as u32,
+                )?;
                 k.indexer_pool_state(
                     gpu,
                     keys_buf,

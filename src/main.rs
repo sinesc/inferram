@@ -338,15 +338,15 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--kv-cache" => match next(&mut i).and_then(|s| {
-                inferram::backend::nvidia::kv::KvCache::parse(&s)
-            }) {
-                Some(v) => kv_cache_opt = v,
-                None => {
-                    eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
-                    return ExitCode::FAILURE;
+            "--kv-cache" => {
+                match next(&mut i).and_then(|s| inferram::backend::nvidia::kv::KvCache::parse(&s)) {
+                    Some(v) => kv_cache_opt = v,
+                    None => {
+                        eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
+                        return ExitCode::FAILURE;
+                    }
                 }
-            },
+            }
             "--kv-resident" => match next(&mut i).and_then(|s| s.parse().ok()) {
                 Some(n) => kv_resident = n,
                 None => {
@@ -648,15 +648,15 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--kv-cache" => match next(&mut i).and_then(|s| {
-                inferram::backend::nvidia::kv::KvCache::parse(&s)
-            }) {
-                Some(v) => kv_cache_opt = v,
-                None => {
-                    eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
-                    return ExitCode::FAILURE;
+            "--kv-cache" => {
+                match next(&mut i).and_then(|s| inferram::backend::nvidia::kv::KvCache::parse(&s)) {
+                    Some(v) => kv_cache_opt = v,
+                    None => {
+                        eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
+                        return ExitCode::FAILURE;
+                    }
                 }
-            },
+            }
             "--kv-resident" => match next(&mut i).and_then(|s| s.parse().ok()) {
                 Some(n) => kv_resident = n,
                 None => {
@@ -1058,15 +1058,15 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--kv-cache" => match next(&mut i).and_then(|s| {
-                inferram::backend::nvidia::kv::KvCache::parse(&s)
-            }) {
-                Some(v) => kv_cache_opt = v,
-                None => {
-                    eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
-                    return ExitCode::FAILURE;
+            "--kv-cache" => {
+                match next(&mut i).and_then(|s| inferram::backend::nvidia::kv::KvCache::parse(&s)) {
+                    Some(v) => kv_cache_opt = v,
+                    None => {
+                        eprintln!("ERROR: --kv-cache expects auto, fp16 or int8");
+                        return ExitCode::FAILURE;
+                    }
                 }
-            },
+            }
             "--kv-resident" => match next(&mut i).and_then(|s| s.parse().ok()) {
                 Some(n) => kv_resident = n,
                 None => {
