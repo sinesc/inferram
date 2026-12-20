@@ -184,7 +184,7 @@ fn workers() -> usize {
     std::env::var("INFERRAM_UPLOAD_WORKERS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(4)
+        .unwrap_or(8)
         .clamp(1, 16)
 }
 /// Pinned ring slots per worker: 8 x ~896 KiB in flight per worker, which the x16

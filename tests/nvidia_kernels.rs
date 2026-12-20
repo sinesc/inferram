@@ -4822,6 +4822,328 @@ mod batched_prefill {
         }
         eprintln!("PASS batched_moe_tc_kernels_match_scalar");
     }
+
+    #[test]
+    fn moe_device_planner_and_wide_tc_match_scalar() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+        const NEXP: usize = 256;
+        const K: usize = 8;
+        let bt = 32usize;
+        let n_entries = bt * K;
+        // Counts force multiple tiles per expert for tw 32/64/128.
+        let mut sel = vec![0u32; n_entries];
+        let mut want_counts = vec![0u32; NEXP];
+        let mut pat = Vec::with_capacity(n_entries);
+        pat.extend(std::iter::repeat_n(0u32, 200));
+        pat.extend(std::iter::repeat_n(7u32, 30));
+        pat.extend(std::iter::repeat_n(255u32, 26));
+        for i in 0..n_entries {
+            sel[i] = pat[(i * 37) % n_entries];
+            want_counts[sel[i] as usize] += 1;
+        }
+        let sel_dev = DeviceBuffer::from_host(&gpu.stream, &sel).unwrap();
+        let mut counts_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, NEXP).unwrap();
+        kernels
+            .moe_count_experts_256(
+                &gpu,
+                &sel_dev,
+                &mut counts_dev,
+                n_entries as u32,
+                NEXP as u32,
+            )
+            .unwrap();
+        assert_eq!(
+            counts_dev.to_host_vec(&gpu.stream).unwrap(),
+            want_counts,
+            "planner counts"
+        );
+        let mut offsets_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, NEXP + 1).unwrap();
+        let mut cursor_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, NEXP).unwrap();
+        let mut order_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, n_entries).unwrap();
+        kernels
+            .moe_prefix_experts_256(
+                &gpu,
+                &counts_dev,
+                &mut offsets_dev,
+                &mut cursor_dev,
+                NEXP as u32,
+            )
+            .unwrap();
+        kernels
+            .moe_scatter_order(
+                &gpu,
+                &sel_dev,
+                &cursor_dev,
+                &mut order_dev,
+                n_entries as u32,
+            )
+            .unwrap();
+        let _offsets = offsets_dev.to_host_vec(&gpu.stream).unwrap();
+        let order = order_dev.to_host_vec(&gpu.stream).unwrap();
+        let mut seen = vec![false; n_entries];
+        for (i, &o) in order.iter().enumerate() {
+            let o = o as usize;
+            assert!(!seen[o], "duplicate entry {o}");
+            seen[o] = true;
+            if i > 0 {
+                assert!(sel[order[i - 1] as usize] <= sel[o], "order not sorted");
+            }
+        }
+        let mut meta_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, 4).unwrap();
+        let perm: Vec<u32> = (0..NEXP as u32).collect();
+        let perm_dev = DeviceBuffer::from_host(&gpu.stream, &perm).unwrap();
+
+        let gbytes = 512 * 8 * 144usize;
+        let dbytes = 2048 * 2 * 176usize;
+        let gate = b_blob(144, gbytes / 144, 0, 41, true);
+        let up = b_blob(144, gbytes / 144, 0, 42, true);
+        let down = b_blob(176, dbytes / 176, 0, 43, true);
+        let gate_dev = DeviceBuffer::from_host(&gpu.stream, &gate).unwrap();
+        let up_dev = DeviceBuffer::from_host(&gpu.stream, &up).unwrap();
+        let down_dev = DeviceBuffer::from_host(&gpu.stream, &down).unwrap();
+        let mut table = vec![0u64; NEXP * 3];
+        for e in [0usize, 7, 255] {
+            table[e * 3] = gate_dev.cu_deviceptr();
+            table[e * 3 + 1] = up_dev.cu_deviceptr();
+            table[e * 3 + 2] = down_dev.cu_deviceptr();
+        }
+        let table_dev = DeviceBuffer::from_host(&gpu.stream, &table).unwrap();
+        let x = b_rand(bt * 2048, 77);
+        let x_dev = h2d(&gpu, &x);
+        let mut qx = DeviceBuffer::<u32>::zeroed(&gpu.stream, bt * 512).unwrap();
+        let mut qxs = zeros(&gpu, bt * 64);
+        let mut qxsum = zeros(&gpu, bt * 64);
+        kernels
+            .quant_act_rows(&gpu, &x_dev, &mut qx, &mut qxs, &mut qxsum, bt as u32, 64)
+            .unwrap();
+        let tiles4 = b_tiles_w(&sel, 4, false);
+        let n4 = (tiles4.len() / 4) as u32;
+        let tiles4_dev = DeviceBuffer::from_host(&gpu.stream, &tiles4).unwrap();
+        let mut act_ref = zeros(&gpu, n_entries * 512);
+        kernels
+            .moe_gateup_silu_q4k_batch(
+                &gpu,
+                &table_dev,
+                &sel_dev,
+                0,
+                NEXP as u32,
+                &x_dev,
+                &mut act_ref,
+                &tiles4_dev,
+                n4,
+                bt as u32,
+                0,
+            )
+            .unwrap();
+        let act_ref_h = act_ref.to_host_vec(&gpu.stream).unwrap();
+        let valid_act = vec![true; n_entries * 512];
+        let valid_down = vec![true; n_entries * 2048];
+        let mut contribs_ref = zeros(&gpu, n_entries * 2048);
+        kernels
+            .moe_down_q5k_batch(
+                &gpu,
+                &table_dev,
+                &sel_dev,
+                0,
+                NEXP as u32,
+                &act_ref,
+                &mut contribs_ref,
+                &tiles4_dev,
+                n4,
+                bt as u32,
+                0,
+            )
+            .unwrap();
+        let contribs_ref_h = contribs_ref.to_host_vec(&gpu.stream).unwrap();
+
+        for tw in [32usize, 64, 128] {
+            let max_tiles = n_entries.min(NEXP + n_entries.div_ceil(tw));
+            let mut tiles_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, max_tiles * tw).unwrap();
+            kernels
+                .moe_make_tiles_width(
+                    &gpu,
+                    &order_dev,
+                    &offsets_dev,
+                    &perm_dev,
+                    &mut tiles_dev,
+                    &mut meta_dev,
+                    NEXP as u32,
+                    tw as u32,
+                )
+                .unwrap();
+            let meta = meta_dev.to_host_vec(&gpu.stream).unwrap();
+            let want_tiles =
+                (200usize.div_ceil(tw) + 30usize.div_ceil(tw) + 26usize.div_ceil(tw)) as u32;
+            assert_eq!(meta[0], want_tiles, "tile count tw={tw}");
+            let tiles_h = tiles_dev.to_host_vec(&gpu.stream).unwrap();
+            let mut seen2 = vec![false; n_entries];
+            for t in 0..meta[0] as usize {
+                let mut ex = None;
+                for k in 0..tw {
+                    let v = tiles_h[t * tw + k];
+                    if v == u32::MAX {
+                        continue;
+                    }
+                    let e = sel[v as usize];
+                    if let Some(prev) = ex {
+                        assert_eq!(prev, e, "mixed experts in tile {t} tw={tw}");
+                    } else {
+                        ex = Some(e);
+                    }
+                    assert!(!seen2[v as usize], "duplicate planner entry");
+                    seen2[v as usize] = true;
+                }
+            }
+            assert!(seen2.iter().all(|&x| x), "planner dropped entries tw={tw}");
+            if tw == 32 {
+                continue;
+            }
+            // Run the device-produced tiles through the wide TC kernels.
+            let tile_offset = 0u32;
+            let n_tiles = meta[0];
+            for off in [0u32, meta[0] / 2] {
+                let nt = if off == 0 { n_tiles } else { n_tiles - off };
+                let mut act_tc = zeros(&gpu, n_entries * 512);
+                match tw {
+                    64 => kernels
+                        .moe_gateup_silu_tc64(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &qx,
+                            &qxs,
+                            &qxsum,
+                            &mut act_tc,
+                            &tiles_dev,
+                            nt,
+                            bt as u32,
+                            off,
+                            12,
+                        )
+                        .unwrap(),
+                    _ => kernels
+                        .moe_gateup_silu_tc128(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &qx,
+                            &qxs,
+                            &qxsum,
+                            &mut act_tc,
+                            &tiles_dev,
+                            nt,
+                            bt as u32,
+                            off,
+                            12,
+                        )
+                        .unwrap(),
+                }
+                let got = act_tc.to_host_vec(&gpu.stream).unwrap();
+                let mut mask = valid_act.clone();
+                if off != 0 {
+                    // only tiles from `off` onward are computed
+                    let mut valid_entries = vec![false; n_entries];
+                    for t in off as usize..n_tiles as usize {
+                        for k in 0..tw {
+                            let v = tiles_h[t * tw + k];
+                            if v != u32::MAX {
+                                valid_entries[v as usize] = true;
+                            }
+                        }
+                    }
+                    for e in 0..n_entries {
+                        if !valid_entries[e] {
+                            for r in 0..512 {
+                                mask[e * 512 + r] = false;
+                            }
+                        }
+                    }
+                }
+                let rms = b_rms_pair(&got, &act_ref_h, &mask, &format!("gateup_tc{tw} off={off}"));
+                eprintln!("gateup_tc{tw} off={off}: rms_rel={rms:.3e}");
+                assert!(rms <= 5e-2, "gateup_tc{tw}: {rms}");
+
+                let mut qa = DeviceBuffer::<u32>::zeroed(&gpu.stream, n_entries * 128).unwrap();
+                let mut qas = zeros(&gpu, n_entries * 16);
+                let mut qasum = zeros(&gpu, n_entries * 16);
+                kernels
+                    .quant_act_tiles_w(
+                        &gpu, &act_tc, &mut qa, &mut qas, &mut qasum, &tiles_dev, nt, off,
+                        tw as u32,
+                    )
+                    .unwrap();
+                let mut contribs_tc = zeros(&gpu, n_entries * 2048);
+                match tw {
+                    64 => kernels
+                        .moe_down_tc64(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &qa,
+                            &qas,
+                            &qasum,
+                            &mut contribs_tc,
+                            &tiles_dev,
+                            nt,
+                            bt as u32,
+                            off,
+                            13,
+                        )
+                        .unwrap(),
+                    _ => kernels
+                        .moe_down_tc128(
+                            &gpu,
+                            &table_dev,
+                            &sel_dev,
+                            0,
+                            NEXP as u32,
+                            &qa,
+                            &qas,
+                            &qasum,
+                            &mut contribs_tc,
+                            &tiles_dev,
+                            nt,
+                            bt as u32,
+                            off,
+                            13,
+                        )
+                        .unwrap(),
+                }
+                let ct = contribs_tc.to_host_vec(&gpu.stream).unwrap();
+                let mut dmask = valid_down.clone();
+                if off != 0 {
+                    for e in 0..n_entries {
+                        if !mask[e * 512] {
+                            for r in 0..2048 {
+                                dmask[e * 2048 + r] = false;
+                            }
+                        }
+                    }
+                }
+                let rms = b_rms_pair(
+                    &ct,
+                    &contribs_ref_h,
+                    &dmask,
+                    &format!("down_tc{tw} off={off}"),
+                );
+                eprintln!("down_tc{tw} off={off}: rms_rel={rms:.3e}");
+                assert!(rms <= 5e-2, "down_tc{tw}: {rms}");
+                let _ = tile_offset;
+            }
+        }
+        eprintln!("PASS moe_device_planner_and_wide_tc_match_scalar");
+    }
 }
 
 #[test]

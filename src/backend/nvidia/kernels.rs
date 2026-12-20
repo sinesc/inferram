@@ -157,6 +157,14 @@ pub struct NvKernels {
     moe_down_q6k_tc: Function,
     moe_gateup_silu_tc32: Function,
     moe_down_tc32: Function,
+    moe_gateup_silu_tc64: Function,
+    moe_down_tc64: Function,
+    moe_gateup_silu_tc128: Function,
+    moe_down_tc128: Function,
+    moe_count_experts_256: Function,
+    moe_prefix_experts_256: Function,
+    moe_scatter_order: Function,
+    moe_make_tiles_width: Function,
 }
 
 /// Warps to split one Q8_0 row's block range across. Warp-per-element is
@@ -342,6 +350,14 @@ impl NvKernels {
             moe_down_q6k_tc: resolve("moe_down_q6k_tc")?,
             moe_gateup_silu_tc32: resolve("moe_gateup_silu_tc32")?,
             moe_down_tc32: resolve("moe_down_tc32")?,
+            moe_gateup_silu_tc64: resolve("moe_gateup_silu_tc64")?,
+            moe_down_tc64: resolve("moe_down_tc64")?,
+            moe_gateup_silu_tc128: resolve("moe_gateup_silu_tc128")?,
+            moe_down_tc128: resolve("moe_down_tc128")?,
+            moe_count_experts_256: resolve("moe_count_experts_256")?,
+            moe_prefix_experts_256: resolve("moe_prefix_experts_256")?,
+            moe_scatter_order: resolve("moe_scatter_order")?,
+            moe_make_tiles_width: resolve("moe_make_tiles_width")?,
             module,
         })
     }
@@ -6848,7 +6864,7 @@ impl NvKernels {
         self.launch(gpu, &self.quant_act_rows, blocks, &mut params)
     }
 
-    /// Quantize the `act[e]` rows named by a wave's 16-entry tiles.
+    /// Quantize the `act[e]` rows named by a wave's tiles (width 32).
     #[allow(clippy::too_many_arguments)]
     pub fn quant_act_tiles(
         &self,
@@ -6861,17 +6877,37 @@ impl NvKernels {
         n_tiles: u32,
         tile_offset: u32,
     ) -> R<()> {
+        self.quant_act_tiles_w(gpu, act, q, qsc, qsum, tiles, n_tiles, tile_offset, 32)
+    }
+
+    /// Quantize the `act[e]` rows named by a wave's tiles of `tile_width`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_act_tiles_w(
+        &self,
+        gpu: &Gpu,
+        act: &DeviceBuffer<f32>,
+        q: &mut DeviceBuffer<u32>,
+        qsc: &mut DeviceBuffer<f32>,
+        qsum: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        tile_offset: u32,
+        tile_width: u32,
+    ) -> R<()> {
         if n_tiles == 0 {
             return Ok(());
         }
-        if tiles.len() < (tile_offset as usize + n_tiles as usize) * 32
+        if tile_width != 32 && tile_width != 64 && tile_width != 128 {
+            return Err(ModelError("quant_act_tiles: bad tile width".into()));
+        }
+        if tiles.len() < (tile_offset as usize + n_tiles as usize) * tile_width as usize
             || q.is_empty()
             || qsc.is_empty()
             || qsum.is_empty()
         {
             return Err(ModelError("quant_act_tiles: bad shapes".into()));
         }
-        let blocks = n_tiles * 64;
+        let blocks = n_tiles * tile_width * 2;
         let mut p_act = act.cu_deviceptr();
         let mut p_act_l = act.len();
         let mut p_q = q.cu_deviceptr();
@@ -6884,7 +6920,8 @@ impl NvKernels {
         let mut p_tiles_l = tiles.len();
         let mut p_n_tiles = n_tiles;
         let mut p_tile_offset = tile_offset;
-        let mut params: [*mut c_void; 12] = [
+        let mut p_tile_width = tile_width;
+        let mut params: [*mut c_void; 13] = [
             (&mut p_act as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_act_l as *mut usize).cast(),
             (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -6897,14 +6934,170 @@ impl NvKernels {
             (&mut p_tiles_l as *mut usize).cast(),
             (&mut p_n_tiles as *mut u32).cast(),
             (&mut p_tile_offset as *mut u32).cast(),
+            (&mut p_tile_width as *mut u32).cast(),
         ];
         self.launch(gpu, &self.quant_act_tiles, blocks, &mut params)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn moe_gateup_silu_tc32(
+    /// Zero and histogram a layer's expert selections on device (1 block).
+    pub fn moe_count_experts_256(
         &self,
         gpu: &Gpu,
+        sel: &DeviceBuffer<u32>,
+        counts: &mut DeviceBuffer<u32>,
+        n_entries: u32,
+        n_expert: u32,
+    ) -> R<()> {
+        if n_expert == 0 || n_expert > 256 || n_entries == 0 {
+            return Err(ModelError("moe_count_experts_256: bad shape".into()));
+        }
+        if sel.len() < n_entries as usize || counts.len() < n_expert as usize {
+            return Err(ModelError("moe_count_experts_256: bad shapes".into()));
+        }
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_c = counts.cu_deviceptr();
+        let mut p_c_l = counts.len();
+        let mut p_n = n_entries;
+        let mut p_ne = n_expert;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_c_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_ne as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_count_experts_256, 1, &mut params)
+    }
+
+    /// Exclusive prefix sum of expert counts, initializing the scatter cursor.
+    pub fn moe_prefix_experts_256(
+        &self,
+        gpu: &Gpu,
+        counts: &DeviceBuffer<u32>,
+        offsets: &mut DeviceBuffer<u32>,
+        cursor: &mut DeviceBuffer<u32>,
+        n_expert: u32,
+    ) -> R<()> {
+        if n_expert == 0 || n_expert > 256 {
+            return Err(ModelError("moe_prefix_experts_256: bad shape".into()));
+        }
+        if counts.len() < n_expert as usize
+            || offsets.len() < n_expert as usize + 1
+            || cursor.len() < n_expert as usize
+        {
+            return Err(ModelError("moe_prefix_experts_256: bad shapes".into()));
+        }
+        let mut p_c = counts.cu_deviceptr();
+        let mut p_c_l = counts.len();
+        let mut p_o = offsets.cu_deviceptr();
+        let mut p_o_l = offsets.len();
+        let mut p_cur = cursor.cu_deviceptr();
+        let mut p_cur_l = cursor.len();
+        let mut p_ne = n_expert;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_c_l as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o_l as *mut usize).cast(),
+            (&mut p_cur as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cur_l as *mut usize).cast(),
+            (&mut p_ne as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_prefix_experts_256, 1, &mut params)
+    }
+
+    /// Scatter entry indices into expert-sorted `order` using `cursor`.
+    pub fn moe_scatter_order(
+        &self,
+        gpu: &Gpu,
+        sel: &DeviceBuffer<u32>,
+        cursor: &DeviceBuffer<u32>,
+        order: &mut DeviceBuffer<u32>,
+        n_entries: u32,
+    ) -> R<()> {
+        if n_entries == 0 || sel.len() < n_entries as usize || order.len() < n_entries as usize {
+            return Err(ModelError("moe_scatter_order: bad shapes".into()));
+        }
+        let blocks = n_entries.div_ceil(256);
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_cur = cursor.cu_deviceptr();
+        let mut p_cur_l = cursor.len();
+        let mut p_ord = order.cu_deviceptr();
+        let mut p_ord_l = order.len();
+        let mut p_n = n_entries;
+        let mut params: [*mut c_void; 7] = [
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_cur as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cur_l as *mut usize).cast(),
+            (&mut p_ord as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ord_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_scatter_order, blocks, &mut params)
+    }
+
+    /// Build fixed-width MoE tiles on device from expert-sorted `order`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_make_tiles_width(
+        &self,
+        gpu: &Gpu,
+        order: &DeviceBuffer<u32>,
+        offsets: &DeviceBuffer<u32>,
+        perm: &DeviceBuffer<u32>,
+        tiles: &mut DeviceBuffer<u32>,
+        meta: &mut DeviceBuffer<u32>,
+        n_expert: u32,
+        tile_width: u32,
+    ) -> R<()> {
+        if n_expert == 0
+            || n_expert > 256
+            || !matches!(tile_width, 32 | 64 | 128)
+            || offsets.len() < n_expert as usize + 1
+            || perm.len() < n_expert as usize
+            || meta.is_empty()
+        {
+            return Err(ModelError("moe_make_tiles_width: bad shapes".into()));
+        }
+        let mut p_ord = order.cu_deviceptr();
+        let mut p_ord_l = order.len();
+        let mut p_off = offsets.cu_deviceptr();
+        let mut p_off_l = offsets.len();
+        let mut p_perm = perm.cu_deviceptr();
+        let mut p_perm_l = perm.len();
+        let mut p_t = tiles.cu_deviceptr();
+        let mut p_t_l = tiles.len();
+        let mut p_meta = meta.cu_deviceptr();
+        let mut p_meta_l = meta.len();
+        let mut p_ne = n_expert;
+        let mut p_tw = tile_width;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_ord as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ord_l as *mut usize).cast(),
+            (&mut p_off as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_off_l as *mut usize).cast(),
+            (&mut p_perm as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_perm_l as *mut usize).cast(),
+            (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_t_l as *mut usize).cast(),
+            (&mut p_meta as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_meta_l as *mut usize).cast(),
+            (&mut p_ne as *mut u32).cast(),
+            (&mut p_tw as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_make_tiles_width, 1, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gateup_silu_tc_launch(
+        &self,
+        gpu: &Gpu,
+        f: &Function,
+        tt: usize,
+        bpe: usize,
         table: &DeviceBuffer<u64>,
         sel: &DeviceBuffer<u32>,
         layer: u32,
@@ -6920,19 +7113,19 @@ impl NvKernels {
         dtype: u32,
     ) -> R<()> {
         if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
-            return Err(ModelError("moe_gateup_silu_tc32: bad shape".into()));
+            return Err(ModelError("moe_gateup_silu_tc: bad shape".into()));
         }
         if q.len() < bt as usize * 512
             || qsc.len() < bt as usize * 64
             || qsum.len() < bt as usize * 64
             || act.len() < bt as usize * 8 * 512
             || sel.len() < bt as usize * 8
-            || tiles.len() < (tile_offset as usize + n_tiles as usize) * 32
+            || tiles.len() < (tile_offset as usize + n_tiles as usize) * tt
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
-            return Err(ModelError("moe_gateup_silu_tc32: bad shapes".into()));
+            return Err(ModelError("moe_gateup_silu_tc: bad shapes".into()));
         }
-        let blocks = n_tiles * 8;
+        let blocks = n_tiles * bpe as u32;
         let mut p_table = table.cu_deviceptr();
         let mut p_table_l = table.len();
         let mut p_sel = sel.cu_deviceptr();
@@ -6973,13 +7166,133 @@ impl NvKernels {
             (&mut p_tile_offset as *mut u32).cast(),
             (&mut p_dtype as *mut u32).cast(),
         ];
-        self.launch(gpu, &self.moe_gateup_silu_tc32, blocks, &mut params)
+        self.launch(gpu, f, blocks, &mut params)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_down_tc32(
+    pub fn moe_gateup_silu_tc32(
         &self,
         gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        q: &DeviceBuffer<u32>,
+        qsc: &DeviceBuffer<f32>,
+        qsum: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        bt: u32,
+        tile_offset: u32,
+        dtype: u32,
+    ) -> R<()> {
+        self.moe_gateup_silu_tc_launch(
+            gpu,
+            &self.moe_gateup_silu_tc32,
+            32,
+            8,
+            table,
+            sel,
+            layer,
+            n_expert,
+            q,
+            qsc,
+            qsum,
+            act,
+            tiles,
+            n_tiles,
+            bt,
+            tile_offset,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gateup_silu_tc64(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        q: &DeviceBuffer<u32>,
+        qsc: &DeviceBuffer<f32>,
+        qsum: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        bt: u32,
+        tile_offset: u32,
+        dtype: u32,
+    ) -> R<()> {
+        self.moe_gateup_silu_tc_launch(
+            gpu,
+            &self.moe_gateup_silu_tc64,
+            64,
+            16,
+            table,
+            sel,
+            layer,
+            n_expert,
+            q,
+            qsc,
+            qsum,
+            act,
+            tiles,
+            n_tiles,
+            bt,
+            tile_offset,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gateup_silu_tc128(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        q: &DeviceBuffer<u32>,
+        qsc: &DeviceBuffer<f32>,
+        qsum: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        bt: u32,
+        tile_offset: u32,
+        dtype: u32,
+    ) -> R<()> {
+        self.moe_gateup_silu_tc_launch(
+            gpu,
+            &self.moe_gateup_silu_tc128,
+            128,
+            32,
+            table,
+            sel,
+            layer,
+            n_expert,
+            q,
+            qsc,
+            qsum,
+            act,
+            tiles,
+            n_tiles,
+            bt,
+            tile_offset,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_down_tc_launch(
+        &self,
+        gpu: &Gpu,
+        f: &Function,
+        tt: usize,
+        bpe: usize,
         table: &DeviceBuffer<u64>,
         sel: &DeviceBuffer<u32>,
         layer: u32,
@@ -6995,19 +7308,19 @@ impl NvKernels {
         dtype: u32,
     ) -> R<()> {
         if bt == 0 || n_expert == 0 || n_tiles == 0 || n_tiles > bt * 8 {
-            return Err(ModelError("moe_down_tc32: bad shape".into()));
+            return Err(ModelError("moe_down_tc: bad shape".into()));
         }
         if q.len() < bt as usize * 1024
             || qsc.len() < bt as usize * 128
             || qsum.len() < bt as usize * 128
             || contribs.len() < bt as usize * 8 * 2048
             || sel.len() < bt as usize * 8
-            || tiles.len() < (tile_offset as usize + n_tiles as usize) * 32
+            || tiles.len() < (tile_offset as usize + n_tiles as usize) * tt
             || table.len() < (layer as usize + 1) * n_expert as usize * 3
         {
-            return Err(ModelError("moe_down_tc32: bad shapes".into()));
+            return Err(ModelError("moe_down_tc: bad shapes".into()));
         }
-        let blocks = n_tiles * 32;
+        let blocks = n_tiles * bpe as u32;
         let mut p_table = table.cu_deviceptr();
         let mut p_table_l = table.len();
         let mut p_sel = sel.cu_deviceptr();
@@ -7048,7 +7361,124 @@ impl NvKernels {
             (&mut p_tile_offset as *mut u32).cast(),
             (&mut p_dtype as *mut u32).cast(),
         ];
-        self.launch(gpu, &self.moe_down_tc32, blocks, &mut params)
+        self.launch(gpu, f, blocks, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_tc32(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        q: &DeviceBuffer<u32>,
+        qsc: &DeviceBuffer<f32>,
+        qsum: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        bt: u32,
+        tile_offset: u32,
+        dtype: u32,
+    ) -> R<()> {
+        self.moe_down_tc_launch(
+            gpu,
+            &self.moe_down_tc32,
+            32,
+            32,
+            table,
+            sel,
+            layer,
+            n_expert,
+            q,
+            qsc,
+            qsum,
+            contribs,
+            tiles,
+            n_tiles,
+            bt,
+            tile_offset,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_tc64(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        q: &DeviceBuffer<u32>,
+        qsc: &DeviceBuffer<f32>,
+        qsum: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        bt: u32,
+        tile_offset: u32,
+        dtype: u32,
+    ) -> R<()> {
+        self.moe_down_tc_launch(
+            gpu,
+            &self.moe_down_tc64,
+            64,
+            64,
+            table,
+            sel,
+            layer,
+            n_expert,
+            q,
+            qsc,
+            qsum,
+            contribs,
+            tiles,
+            n_tiles,
+            bt,
+            tile_offset,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_tc128(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        q: &DeviceBuffer<u32>,
+        qsc: &DeviceBuffer<f32>,
+        qsum: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        bt: u32,
+        tile_offset: u32,
+        dtype: u32,
+    ) -> R<()> {
+        self.moe_down_tc_launch(
+            gpu,
+            &self.moe_down_tc128,
+            128,
+            128,
+            table,
+            sel,
+            layer,
+            n_expert,
+            q,
+            qsc,
+            qsum,
+            contribs,
+            tiles,
+            n_tiles,
+            bt,
+            tile_offset,
+            dtype,
+        )
     }
     /// Raw-pointer Q8_0 gemv for slices of a resident tensor / scratch buffer
     /// (addresses passed as usize and cast inside unsafe).

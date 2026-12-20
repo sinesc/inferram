@@ -21,7 +21,7 @@ These are accepted by `forward`, `generate` and `serve`.
 | `--engram <file.gguf>` | none | Engram (PLE n-gram table) GGUF. Required when the model has PLE layers. |
 | `--backend cpu\|nvidia` | `cpu` | Compute backend. `nvidia` needs a build with `--features nvidia` and a CUDA GPU. One backend per process. |
 | `--ctx <N>` | `16384` | Context window in positions. Capped to what the backend/artifact allows (up to the model's `context_length`). On `nvidia`, when `--ctx` exceeds `--kv-resident` the full-context KV lives in pinned host RAM and only a sliding VRAM ring stays on the card, so large contexts no longer starve the expert cache; host RAM use is about 5.2 GiB int8 / 10.3 GiB fp16 at 512k and 10.3 / 20.6 GiB at 1M. |
-| `--prefill-batch <N>` | 256 (cpu) / 512 (nvidia) | Tokens per prefill chunk. Larger = more throughput, more memory. |
+| `--prefill-batch <N>` | 256 (cpu) / 2048 (nvidia; `scripts/run.sh` 4096) | Tokens per prefill chunk. Larger = more throughput, more memory: prefill scratch costs ~409 KiB/token and is taken from the expert-cache VRAM budget, so 4096 can cost ~100+ cache slots per layer compared with 512. |
 | `--threads <N>` | physical cores | Size of the worker thread pool. The default (physical cores, SMT siblings counted once) is usually fastest; lower it to leave cores free. |
 | `--vram-reserve-mib <N>` | `512` | *(nvidia)* MiB of VRAM left unallocated for the driver/other processes. |
 | `--expert-profile <file>` | none | *(nvidia)* Routing-frequency profile that drives background expert prefill. A missing file on first run is normal, not an error. |

@@ -1567,6 +1567,17 @@ impl NvWeights {
         }
     }
 
+    /// Record a layer's routing from the device planner's per-expert counts
+    /// (equivalent to recording each selection in `sel`).
+    pub fn profile_record_counts(&self, layer: usize, counts: &[u32]) {
+        let mut p = self.profile.lock().unwrap();
+        for (e, &c) in counts.iter().enumerate() {
+            for _ in 0..c {
+                p.record(layer, e);
+            }
+        }
+    }
+
     /// Close a token: slide the decay window and drop the eviction pins, since no
     /// kernel of the finished token is in flight any more.
     pub fn profile_end_token(&self) {

@@ -207,12 +207,15 @@ fn segment_graphs_match_eager_at_crossover() {
     use inferram::backend::{Backend, LoadOpts};
 
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let nv = nvidia::open_backend(
+    let mut nv = nvidia::open_backend(
         Path::new(&trunk),
         Some(Path::new(&engram)),
         &LoadOpts::default(),
     )
     .expect("nvidia open");
+    // Two 4096-ctx sessions with the default 2048-token prefill scratch do not
+    // fit a 16 GiB card (this test only forwards single tokens).
+    nv.set_prefill_batch(512);
     let mut graph_sess = nv.new_session(4096).expect("session");
     let mut eager_sess = nv.new_session(4096).expect("session");
     let (gs, es) = (

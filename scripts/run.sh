@@ -17,5 +17,5 @@ exec ./target/release/inferram serve \
     --host "$HOST" \
     --port "$PORT" \
     --expert-profile "$PROFILE" \
-    --prefill-batch "${PREFILL_BATCH:-2048}" \
+    --prefill-batch "${PREFILL_BATCH:-4096}" \
     "$@"

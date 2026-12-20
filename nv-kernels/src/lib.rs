@@ -9454,19 +9454,22 @@ pub fn quant_act_tiles(
     tiles: &[u32],
     n_tiles: u32,
     tile_offset: u32,
+    tile_width: u32,
 ) {
     let gid = thread::index_1d().get();
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
     let lane = warp::lane_id() as usize;
     let wid = tid / 32;
-    let rel = blk / 64;
+    let tw = tile_width as usize;
+    let bpt = tw * 2;
+    let rel = blk / bpt;
     if rel >= n_tiles as usize {
         return;
     }
     let tile = tile_offset as usize + rel;
-    let base = tile * 32;
-    let w = (blk % 64) * 8 + wid;
+    let base = tile * tw;
+    let w = (blk % bpt) * 8 + wid;
     let tok = w / 16;
     let kb = w % 16;
     let e = tiles[base + tok];
@@ -11196,6 +11199,1191 @@ pub fn moe_down_tc32(
             thread::sync_threads();
         }
         kb += 1;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    if ec0A != u32::MAX {
+        unsafe {
+            contribs[ec0A as usize * ROWS + r0g] = aA[0];
+            contribs[ec0A as usize * ROWS + r1g] = aA[2];
+        }
+    }
+    if ec1A != u32::MAX {
+        unsafe {
+            contribs[ec1A as usize * ROWS + r0g] = aA[1];
+            contribs[ec1A as usize * ROWS + r1g] = aA[3];
+        }
+    }
+    if ec0B != u32::MAX {
+        unsafe {
+            contribs[ec0B as usize * ROWS + r0g] = aB[0];
+            contribs[ec0B as usize * ROWS + r1g] = aB[2];
+        }
+    }
+    if ec1B != u32::MAX {
+        unsafe {
+            contribs[ec1B as usize * ROWS + r0g] = aB[1];
+            contribs[ec1B as usize * ROWS + r1g] = aB[3];
+        }
+    }
+}
+
+// ---- P11 phase 2.2: device MoE planning + TT64/TT128 TC kernels ----
+
+/// Shared-weight swizzle for the wider TC tiles: 32-word row stride with a
+/// row-dependent XOR so one warp reading 8 rows x 4 K words hits 32 banks.
+#[device]
+fn sw32(row: usize, kw: usize) -> usize {
+    row * 32 + (kw ^ ((row & 7) << 2))
+}
+
+#[device]
+fn tc_load_a32(sw: *mut u32, r0: usize, r1: usize, kw: usize) -> [u32; 4] {
+    unsafe {
+        [
+            *sw.add(sw32(r0, kw)),
+            *sw.add(sw32(r1, kw)),
+            *sw.add(sw32(r0, kw + 4)),
+            *sw.add(sw32(r1, kw + 4)),
+        ]
+    }
+}
+
+/// Zero `counts[0..n_expert]` and histogram `sel[0..n_entries]` into it.
+/// One block of 256 threads: 256 experts fit exactly and the shared-free
+/// global atomics are cheap at prompt chunk sizes (<= 33k entries).
+#[kernel]
+pub fn moe_count_experts_256(
+    sel: &[u32],
+    counts: &[DeviceAtomicU32],
+    n_entries: u32,
+    n_expert: u32,
+) {
+    let tid = thread::index_1d().get() as usize;
+    let ne = n_expert as usize;
+    if tid < ne {
+        counts[tid].store(0, AtomicOrdering::Relaxed);
+    }
+    thread::sync_threads();
+    let mut i = tid;
+    let n = n_entries as usize;
+    while i < n {
+        let e = sel[i] as usize;
+        if e < ne {
+            counts[e].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        i += 256;
+    }
+}
+
+/// Exclusive prefix sum of `counts` into `offsets[0..=n_expert]` and copy of
+/// the group start positions into `cursor` for `moe_scatter_order`.
+#[kernel]
+pub fn moe_prefix_experts_256(
+    counts: &[u32],
+    offsets: &mut [u32],
+    cursor: &mut [u32],
+    n_expert: u32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    let ne = n_expert as usize;
+    let mut sum = 0u32;
+    let mut e = 0usize;
+    while e < ne {
+        offsets[e] = sum;
+        cursor[e] = sum;
+        sum += counts[e];
+        e += 1;
+    }
+    offsets[ne] = sum;
+}
+
+/// Scatter entry indices into expert-sorted order using `cursor` as the
+/// per-expert next position (atomic, order within a group is arbitrary).
+#[kernel]
+pub fn moe_scatter_order(
+    sel: &[u32],
+    cursor: &[DeviceAtomicU32],
+    order: &mut [u32],
+    n_entries: u32,
+) {
+    let gid = thread::index_1d().get() as usize;
+    if gid >= n_entries as usize {
+        return;
+    }
+    let e = sel[gid] as usize;
+    let pos = cursor[e].fetch_add(1, AtomicOrdering::Relaxed) as usize;
+    order[pos] = gid as u32;
+}
+
+/// Pack expert-sorted `order` entries into fixed-width `tile_width` tiles.
+/// `offsets` is the entry prefix from `moe_prefix_experts_256`; blocks per
+/// expert are written at tile prefix indices computed in shared memory. Unused
+/// tail slots are `u32::MAX`; `meta[0]` receives the total tile count.
+#[kernel]
+pub fn moe_make_tiles_width(
+    order: &[u32],
+    offsets: &[u32],
+    perm: &[u32],
+    tiles: &mut [u32],
+    meta: &mut [u32],
+    n_expert: u32,
+    tile_width: u32,
+) {
+    static mut TP: SharedArray<u32, 257> = SharedArray::UNINIT;
+    let tid = thread::index_1d().get() as usize;
+    let ne = n_expert as usize;
+    let tw = tile_width as usize;
+    if tid == 0 {
+        let mut sum = 0u32;
+        let mut p = 0usize;
+        while p < ne {
+            unsafe {
+                TP[p] = sum;
+            }
+            let e = perm[p] as usize;
+            let c = offsets[e + 1] - offsets[e];
+            sum += (c + tile_width - 1) / tile_width;
+            p += 1;
+        }
+        unsafe {
+            TP[ne] = sum;
+        }
+        meta[0] = sum;
+    }
+    thread::sync_threads();
+    if tid < ne {
+        let e = perm[tid] as usize;
+        let mut i = offsets[e] as usize;
+        let end = offsets[e + 1] as usize;
+        let mut tile = unsafe { TP[tid] } as usize;
+        while i < end {
+            let take = (end - i).min(tw);
+            let base = tile * tw;
+            let mut k = 0usize;
+            while k < tw {
+                let v = if k < take { order[i + k] } else { u32::MAX };
+                unsafe {
+                    tiles[base + k] = v;
+                }
+                k += 1;
+            }
+            tile += 1;
+            i += take;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_gateup_silu_tc64(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    act: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+    dtype: u32,
+) {
+    const TT: usize = 64;
+    const ROWS: usize = 512;
+    const RPB: usize = 32;
+    const BPE: usize = ROWS / RPB;
+    const WN: usize = 4;
+    const KB_STEP: usize = 2;
+    const TPR: usize = 256 / RPB;
+    static mut SWG: SharedArray<u32, 1024> = SharedArray::UNINIT;
+    static mut SWU: SharedArray<u32, 1024> = SharedArray::UNINIT;
+    static mut SWSG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWSU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    let swg_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWG) };
+    let swu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWU) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let (blob, sb, block_bytes) = if dtype == 23 {
+        (ROWS * 8 * 136, 8usize, 136usize)
+    } else if dtype == 12 {
+        (ROWS * 8 * 144, 8usize, 144usize)
+    } else {
+        (ROWS * 8 * 176, 8usize, 176usize)
+    };
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, blob) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, blob) };
+    let local_row = tid / TPR;
+    let qs = tid % TPR;
+    let sub = qs / 4;
+    let q4 = qs & 3;
+    let row_g = row_base + local_row;
+    let row_off = row_g * sb * block_bytes;
+    let wm = wid / WN;
+    let wn = wid % WN;
+    let gA = wn * 2;
+    let gB = wn * 2 + 1;
+    let egA = tiles[base + gA * 8 + group];
+    let egB = tiles[base + gB * 8 + group];
+    let ec0A = tiles[base + gA * 8 + 2 * tig];
+    let ec1A = tiles[base + gA * 8 + 2 * tig + 1];
+    let ec0B = tiles[base + gB * 8 + 2 * tig];
+    let ec1B = tiles[base + gB * 8 + 2 * tig + 1];
+    let qrow_gA = if egA != u32::MAX { (egA as usize / 8) * 64 } else { 0 };
+    let qrow_gB = if egB != u32::MAX { (egB as usize / 8) * 64 } else { 0 };
+    let qrow_c0A = if ec0A != u32::MAX { (ec0A as usize / 8) * 64 } else { 0 };
+    let qrow_c1A = if ec1A != u32::MAX { (ec1A as usize / 8) * 64 } else { 0 };
+    let qrow_c0B = if ec0B != u32::MAX { (ec0B as usize / 8) * 64 } else { 0 };
+    let qrow_c1B = if ec1B != u32::MAX { (ec1B as usize / 8) * 64 } else { 0 };
+    let is_iq = dtype == 23;
+    let mut agA = [0.0f32; 4];
+    let mut auA = [0.0f32; 4];
+    let mut agB = [0.0f32; 4];
+    let mut auB = [0.0f32; 4];
+    let mut kb0 = 0usize;
+    while kb0 < 64 {
+        let kb_row = kb0 + sub;
+        let (glo, ghi, gws, gwm) = if dtype == 23 {
+            tc_decode_iq4xs(w, row_off, kb_row, q4)
+        } else if dtype == 12 {
+            tc_decode_q4k(w, row_off, kb_row, q4)
+        } else {
+            tc_decode_q5k(w, row_off, kb_row, q4)
+        };
+        let (ulo, uhi, uws, uwm) = if dtype == 23 {
+            tc_decode_iq4xs(u, row_off, kb_row, q4)
+        } else if dtype == 12 {
+            tc_decode_q4k(u, row_off, kb_row, q4)
+        } else {
+            tc_decode_q5k(u, row_off, kb_row, q4)
+        };
+        let kw = sub * 8 + 2 * q4;
+        unsafe {
+            SWG[sw32(local_row, kw)] = glo;
+            SWG[sw32(local_row, kw + 1)] = ghi;
+            SWU[sw32(local_row, kw)] = ulo;
+            SWU[sw32(local_row, kw + 1)] = uhi;
+            if q4 == 0 {
+                let si = sub * RPB + local_row;
+                SWSG[si] = gws;
+                SWSU[si] = uws;
+                SWMG[si] = gwm;
+                SWMU[si] = uwm;
+            }
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let mut h = 0usize;
+        while h < KB_STEP {
+            let kwl = h * 8 + tig;
+            let ag = tc_load_a32(swg_p, r0, r1, kwl);
+            let au = tc_load_a32(swu_p, r0, r1, kwl);
+            let si0 = h * RPB + r0;
+            let si1 = h * RPB + r1;
+            let sw0 = unsafe { SWSG[si0] };
+            let sw1 = unsafe { SWSG[si1] };
+            let su0 = unsafe { SWSU[si0] };
+            let su1 = unsafe { SWSU[si1] };
+            let mg0 = unsafe { SWMG[si0] };
+            let mg1 = unsafe { SWMG[si1] };
+            let mu0 = unsafe { SWMU[si0] };
+            let mu1 = unsafe { SWMU[si1] };
+            let kb = kb0 + h;
+            {
+                let b = if egA != u32::MAX {
+                    let qb = (qrow_gA + kb) * 8;
+                    [q[qb + tig], q[qb + tig + 4]]
+                } else {
+                    [0, 0]
+                };
+                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
+                let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+                let sx0 = if ec0A != u32::MAX {
+                    qsc[qrow_c0A + kb]
+                } else {
+                    0.0
+                };
+                let sx1 = if ec1A != u32::MAX {
+                    qsc[qrow_c1A + kb]
+                } else {
+                    0.0
+                };
+                if is_iq {
+                    agA[0] += (dg[0] as f32) * sw0 * sx0;
+                    agA[1] += (dg[1] as f32) * sw0 * sx1;
+                    agA[2] += (dg[2] as f32) * sw1 * sx0;
+                    agA[3] += (dg[3] as f32) * sw1 * sx1;
+                    auA[0] += (du[0] as f32) * su0 * sx0;
+                    auA[1] += (du[1] as f32) * su0 * sx1;
+                    auA[2] += (du[2] as f32) * su1 * sx0;
+                    auA[3] += (du[3] as f32) * su1 * sx1;
+                } else {
+                    let sm0 = if ec0A != u32::MAX {
+                        qsum[qrow_c0A + kb]
+                    } else {
+                        0.0
+                    };
+                    let sm1 = if ec1A != u32::MAX {
+                        qsum[qrow_c1A + kb]
+                    } else {
+                        0.0
+                    };
+                    agA[0] += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
+                    agA[1] += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
+                    agA[2] += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
+                    agA[3] += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
+                    auA[0] += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
+                    auA[1] += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
+                    auA[2] += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
+                    auA[3] += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+                }
+            }
+            {
+                let b = if egB != u32::MAX {
+                    let qb = (qrow_gB + kb) * 8;
+                    [q[qb + tig], q[qb + tig + 4]]
+                } else {
+                    [0, 0]
+                };
+                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
+                let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+                let sx0 = if ec0B != u32::MAX {
+                    qsc[qrow_c0B + kb]
+                } else {
+                    0.0
+                };
+                let sx1 = if ec1B != u32::MAX {
+                    qsc[qrow_c1B + kb]
+                } else {
+                    0.0
+                };
+                if is_iq {
+                    agB[0] += (dg[0] as f32) * sw0 * sx0;
+                    agB[1] += (dg[1] as f32) * sw0 * sx1;
+                    agB[2] += (dg[2] as f32) * sw1 * sx0;
+                    agB[3] += (dg[3] as f32) * sw1 * sx1;
+                    auB[0] += (du[0] as f32) * su0 * sx0;
+                    auB[1] += (du[1] as f32) * su0 * sx1;
+                    auB[2] += (du[2] as f32) * su1 * sx0;
+                    auB[3] += (du[3] as f32) * su1 * sx1;
+                } else {
+                    let sm0 = if ec0B != u32::MAX {
+                        qsum[qrow_c0B + kb]
+                    } else {
+                        0.0
+                    };
+                    let sm1 = if ec1B != u32::MAX {
+                        qsum[qrow_c1B + kb]
+                    } else {
+                        0.0
+                    };
+                    agB[0] += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
+                    agB[1] += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
+                    agB[2] += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
+                    agB[3] += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
+                    auB[0] += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
+                    auB[1] += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
+                    auB[2] += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
+                    auB[3] += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+                }
+            }
+            h += 1;
+        }
+        thread::sync_threads();
+        kb0 += KB_STEP;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    if ec0A != u32::MAX {
+        let e = ec0A as usize * ROWS + r0g;
+        unsafe { act[e] = agA[0] * (1.0 / (1.0 + (-agA[0]).exp())) * auA[0] };
+        let e2 = ec0A as usize * ROWS + r1g;
+        unsafe { act[e2] = agA[2] * (1.0 / (1.0 + (-agA[2]).exp())) * auA[2] };
+    }
+    if ec1A != u32::MAX {
+        let e = ec1A as usize * ROWS + r0g;
+        unsafe { act[e] = agA[1] * (1.0 / (1.0 + (-agA[1]).exp())) * auA[1] };
+        let e2 = ec1A as usize * ROWS + r1g;
+        unsafe { act[e2] = agA[3] * (1.0 / (1.0 + (-agA[3]).exp())) * auA[3] };
+    }
+    if ec0B != u32::MAX {
+        let e = ec0B as usize * ROWS + r0g;
+        unsafe { act[e] = agB[0] * (1.0 / (1.0 + (-agB[0]).exp())) * auB[0] };
+        let e2 = ec0B as usize * ROWS + r1g;
+        unsafe { act[e2] = agB[2] * (1.0 / (1.0 + (-agB[2]).exp())) * auB[2] };
+    }
+    if ec1B != u32::MAX {
+        let e = ec1B as usize * ROWS + r0g;
+        unsafe { act[e] = agB[1] * (1.0 / (1.0 + (-agB[1]).exp())) * auB[1] };
+        let e2 = ec1B as usize * ROWS + r1g;
+        unsafe { act[e2] = agB[3] * (1.0 / (1.0 + (-agB[3]).exp())) * auB[3] };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_gateup_silu_tc128(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    act: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+    dtype: u32,
+) {
+    const TT: usize = 128;
+    const ROWS: usize = 512;
+    const RPB: usize = 16;
+    const BPE: usize = ROWS / RPB;
+    const WN: usize = 8;
+    const KB_STEP: usize = 4;
+    const TPR: usize = 256 / RPB;
+    static mut SWG: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWU: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWSG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWSU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMG: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWMU: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWB: SharedArray<u32, 4096> = SharedArray::UNINIT;
+    static mut SX: SharedArray<f32, 512> = SharedArray::UNINIT;
+    static mut SM: SharedArray<f32, 512> = SharedArray::UNINIT;
+    let swg_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWG) };
+    let swu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWU) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase] == 0 {
+        return;
+    }
+    let (blob, sb, block_bytes) = if dtype == 23 {
+        (ROWS * 8 * 136, 8usize, 136usize)
+    } else if dtype == 12 {
+        (ROWS * 8 * 144, 8usize, 144usize)
+    } else {
+        (ROWS * 8 * 176, 8usize, 176usize)
+    };
+    let w = unsafe { core::slice::from_raw_parts(table[tbase] as *const u8, blob) };
+    let u = unsafe { core::slice::from_raw_parts(table[tbase + 1] as *const u8, blob) };
+    let local_row = tid / TPR;
+    let qs = tid % TPR;
+    let sub = qs / 4;
+    let q4 = qs & 3;
+    let row_g = row_base + local_row;
+    let row_off = row_g * sb * block_bytes;
+    let wm = wid / WN;
+    let wn = wid % WN;
+    let gA = wn * 2;
+    let gB = wn * 2 + 1;
+    let egA = tiles[base + gA * 8 + group];
+    let egB = tiles[base + gB * 8 + group];
+    let ec0A = tiles[base + gA * 8 + 2 * tig];
+    let ec1A = tiles[base + gA * 8 + 2 * tig + 1];
+    let ec0B = tiles[base + gB * 8 + 2 * tig];
+    let ec1B = tiles[base + gB * 8 + 2 * tig + 1];
+    let sGA = gA * 8 + group;
+    let sGB = gB * 8 + group;
+    let sC0A = gA * 8 + 2 * tig;
+    let sC1A = sC0A + 1;
+    let sC0B = gB * 8 + 2 * tig;
+    let sC1B = sC0B + 1;
+    let is_iq = dtype == 23;
+    let mut agA = [0.0f32; 4];
+    let mut auA = [0.0f32; 4];
+    let mut agB = [0.0f32; 4];
+    let mut auB = [0.0f32; 4];
+    let mut kb0 = 0usize;
+    while kb0 < 64 {
+        let kb_row = kb0 + sub;
+        let (glo, ghi, gws, gwm) = if dtype == 23 {
+            tc_decode_iq4xs(w, row_off, kb_row, q4)
+        } else if dtype == 12 {
+            tc_decode_q4k(w, row_off, kb_row, q4)
+        } else {
+            tc_decode_q5k(w, row_off, kb_row, q4)
+        };
+        let (ulo, uhi, uws, uwm) = if dtype == 23 {
+            tc_decode_iq4xs(u, row_off, kb_row, q4)
+        } else if dtype == 12 {
+            tc_decode_q4k(u, row_off, kb_row, q4)
+        } else {
+            tc_decode_q5k(u, row_off, kb_row, q4)
+        };
+        let kw = sub * 8 + 2 * q4;
+        unsafe {
+            SWG[sw32(local_row, kw)] = glo;
+            SWG[sw32(local_row, kw + 1)] = ghi;
+            SWU[sw32(local_row, kw)] = ulo;
+            SWU[sw32(local_row, kw + 1)] = uhi;
+            if q4 == 0 {
+                let si = sub * RPB + local_row;
+                SWSG[si] = gws;
+                SWSU[si] = uws;
+                SWMG[si] = gwm;
+                SWMU[si] = uwm;
+            }
+        }
+        // Stage this K block's activation words and scales into shared memory
+        // cooperatively, so the MMA loop only touches global-free shared loads.
+        let pairs = TT * KB_STEP;
+        let mut pp = tid;
+        while pp < pairs {
+            let slot = pp / KB_STEP;
+            let hh = pp % KB_STEP;
+            let e = tiles[base + slot];
+            let out = slot * (KB_STEP * 8) + hh * 8;
+            if e != u32::MAX {
+                let eu = e as usize;
+                let tok = eu / 8;
+                let qrow = tok * 64 + kb0 + hh;
+                let qb = qrow * 8;
+                unsafe {
+                    let mut wv = 0usize;
+                    while wv < 8 {
+                        SWB[out + wv] = q[qb + wv];
+                        wv += 1;
+                    }
+                    SX[slot * KB_STEP + hh] = qsc[qrow];
+                    SM[slot * KB_STEP + hh] = qsum[qrow];
+                }
+            } else {
+                unsafe {
+                    let mut wv = 0usize;
+                    while wv < 8 {
+                        SWB[out + wv] = 0;
+                        wv += 1;
+                    }
+                    SX[slot * KB_STEP + hh] = 0.0;
+                    SM[slot * KB_STEP + hh] = 0.0;
+                }
+            }
+            pp += 256;
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let mut h = 0usize;
+        while h < KB_STEP {
+            let kwl = h * 8 + tig;
+            let ag = tc_load_a32(swg_p, r0, r1, kwl);
+            let au = tc_load_a32(swu_p, r0, r1, kwl);
+            let si0 = h * RPB + r0;
+            let si1 = h * RPB + r1;
+            let sw0 = unsafe { SWSG[si0] };
+            let sw1 = unsafe { SWSG[si1] };
+            let su0 = unsafe { SWSU[si0] };
+            let su1 = unsafe { SWSU[si1] };
+            let mg0 = unsafe { SWMG[si0] };
+            let mg1 = unsafe { SWMG[si1] };
+            let mu0 = unsafe { SWMU[si0] };
+            let mu1 = unsafe { SWMU[si1] };
+            // group A
+            {
+                let so = sGA * (KB_STEP * 8) + h * 8;
+                let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
+                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
+                let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+                let sx0 = unsafe { SX[sC0A * KB_STEP + h] };
+                let sx1 = unsafe { SX[sC1A * KB_STEP + h] };
+                if is_iq {
+                    agA[0] += (dg[0] as f32) * (sw0 * sx0);
+                    agA[1] += (dg[1] as f32) * (sw0 * sx1);
+                    agA[2] += (dg[2] as f32) * (sw1 * sx0);
+                    agA[3] += (dg[3] as f32) * (sw1 * sx1);
+                    auA[0] += (du[0] as f32) * (su0 * sx0);
+                    auA[1] += (du[1] as f32) * (su0 * sx1);
+                    auA[2] += (du[2] as f32) * (su1 * sx0);
+                    auA[3] += (du[3] as f32) * (su1 * sx1);
+                } else {
+                    let sm0 = unsafe { SM[sC0A * KB_STEP + h] };
+                    let sm1 = unsafe { SM[sC1A * KB_STEP + h] };
+                    agA[0] += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
+                    agA[1] += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
+                    agA[2] += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
+                    agA[3] += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
+                    auA[0] += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
+                    auA[1] += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
+                    auA[2] += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
+                    auA[3] += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+                }
+            }
+            // group B
+            {
+                let so = sGB * (KB_STEP * 8) + h * 8;
+                let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
+                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
+                let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+                let sx0 = unsafe { SX[sC0B * KB_STEP + h] };
+                let sx1 = unsafe { SX[sC1B * KB_STEP + h] };
+                if is_iq {
+                    agB[0] += (dg[0] as f32) * (sw0 * sx0);
+                    agB[1] += (dg[1] as f32) * (sw0 * sx1);
+                    agB[2] += (dg[2] as f32) * (sw1 * sx0);
+                    agB[3] += (dg[3] as f32) * (sw1 * sx1);
+                    auB[0] += (du[0] as f32) * (su0 * sx0);
+                    auB[1] += (du[1] as f32) * (su0 * sx1);
+                    auB[2] += (du[2] as f32) * (su1 * sx0);
+                    auB[3] += (du[3] as f32) * (su1 * sx1);
+                } else {
+                    let sm0 = unsafe { SM[sC0B * KB_STEP + h] };
+                    let sm1 = unsafe { SM[sC1B * KB_STEP + h] };
+                    agB[0] += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
+                    agB[1] += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
+                    agB[2] += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
+                    agB[3] += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
+                    auB[0] += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
+                    auB[1] += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
+                    auB[2] += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
+                    auB[3] += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+                }
+            }
+            h += 1;
+        }
+        thread::sync_threads();
+        kb0 += KB_STEP;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    if ec0A != u32::MAX {
+        let e = ec0A as usize * ROWS + r0g;
+        unsafe { act[e] = agA[0] * (1.0 / (1.0 + (-agA[0]).exp())) * auA[0] };
+        let e2 = ec0A as usize * ROWS + r1g;
+        unsafe { act[e2] = agA[2] * (1.0 / (1.0 + (-agA[2]).exp())) * auA[2] };
+    }
+    if ec1A != u32::MAX {
+        let e = ec1A as usize * ROWS + r0g;
+        unsafe { act[e] = agA[1] * (1.0 / (1.0 + (-agA[1]).exp())) * auA[1] };
+        let e2 = ec1A as usize * ROWS + r1g;
+        unsafe { act[e2] = agA[3] * (1.0 / (1.0 + (-agA[3]).exp())) * auA[3] };
+    }
+    if ec0B != u32::MAX {
+        let e = ec0B as usize * ROWS + r0g;
+        unsafe { act[e] = agB[0] * (1.0 / (1.0 + (-agB[0]).exp())) * auB[0] };
+        let e2 = ec0B as usize * ROWS + r1g;
+        unsafe { act[e2] = agB[2] * (1.0 / (1.0 + (-agB[2]).exp())) * auB[2] };
+    }
+    if ec1B != u32::MAX {
+        let e = ec1B as usize * ROWS + r0g;
+        unsafe { act[e] = agB[1] * (1.0 / (1.0 + (-agB[1]).exp())) * auB[1] };
+        let e2 = ec1B as usize * ROWS + r1g;
+        unsafe { act[e2] = agB[3] * (1.0 / (1.0 + (-agB[3]).exp())) * auB[3] };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_down_tc64(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    contribs: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+    dtype: u32,
+) {
+    const TT: usize = 64;
+    const ROWS: usize = 2048;
+    const RPB: usize = 32;
+    const BPE: usize = ROWS / RPB;
+    const WN: usize = 4;
+    const KB_STEP: usize = 2;
+    const TPR: usize = 256 / RPB;
+    static mut SWD: SharedArray<u32, 1024> = SharedArray::UNINIT;
+    static mut SWS0: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWS1: SharedArray<f32, 64> = SharedArray::UNINIT;
+    let swd_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWD) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
+    let is_q6 = dtype == 14;
+    let blob = if is_q6 { ROWS * 2 * 210 } else { ROWS * 2 * 176 };
+    let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, blob) };
+    let local_row = tid / TPR;
+    let qs = tid % TPR;
+    let sub = qs / 4;
+    let q4 = qs & 3;
+    let row_g = row_base + local_row;
+    let row_off = if is_q6 {
+        row_g * 2 * 210
+    } else {
+        row_g * 2 * 176
+    };
+    let wm = wid / WN;
+    let wn = wid % WN;
+    let gA = wn * 2;
+    let gB = wn * 2 + 1;
+    let egA = tiles[base + gA * 8 + group];
+    let egB = tiles[base + gB * 8 + group];
+    let ec0A = tiles[base + gA * 8 + 2 * tig];
+    let ec1A = tiles[base + gA * 8 + 2 * tig + 1];
+    let ec0B = tiles[base + gB * 8 + 2 * tig];
+    let ec1B = tiles[base + gB * 8 + 2 * tig + 1];
+    let qrow_gA = if egA != u32::MAX { egA as usize * 16 } else { 0 };
+    let qrow_gB = if egB != u32::MAX { egB as usize * 16 } else { 0 };
+    let qrow_c0A = if ec0A != u32::MAX { ec0A as usize * 16 } else { 0 };
+    let qrow_c1A = if ec1A != u32::MAX { ec1A as usize * 16 } else { 0 };
+    let qrow_c0B = if ec0B != u32::MAX { ec0B as usize * 16 } else { 0 };
+    let qrow_c1B = if ec1B != u32::MAX { ec1B as usize * 16 } else { 0 };
+    let mut aA = [0.0f32; 4];
+    let mut aB = [0.0f32; 4];
+    let mut kb0 = 0usize;
+    while kb0 < 16 {
+        let kb_row = kb0 + sub;
+        if is_q6 {
+            let (lo, hi, ws0, ws1) = tc_decode_q6k(w, row_off, kb_row, q4);
+            let kw = sub * 8 + 2 * q4;
+            unsafe {
+                SWD[sw32(local_row, kw)] = lo;
+                SWD[sw32(local_row, kw + 1)] = hi;
+                if q4 == 0 {
+                    let si = sub * RPB + local_row;
+                    SWS0[si] = ws0;
+                    SWS1[si] = ws1;
+                }
+            }
+            thread::sync_threads();
+            let r0 = wm * 16 + group;
+            let r1 = r0 + 8;
+            let mut h = 0usize;
+            while h < KB_STEP {
+                let kwl = h * 8 + tig;
+                let a0h = unsafe { [SWD[sw32(r0, kwl)], SWD[sw32(r1, kwl)]] };
+                let a1h = unsafe { [SWD[sw32(r0, kwl + 4)], SWD[sw32(r1, kwl + 4)]] };
+                let si0 = h * RPB + r0;
+                let si1 = h * RPB + r1;
+                let sw00 = unsafe { SWS0[si0] };
+                let sw01 = unsafe { SWS1[si0] };
+                let sw10 = unsafe { SWS0[si1] };
+                let sw11 = unsafe { SWS1[si1] };
+                let kb = kb0 + h;
+                {
+                    let b = if egA != u32::MAX {
+                        let qb = (qrow_gA + kb) * 8;
+                        [q[qb + tig], q[qb + tig + 4]]
+                    } else {
+                        [0, 0]
+                    };
+                    let d0 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a0h, b[0]) };
+                    let d1 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a1h, b[1]) };
+                    let sx0 = if ec0A != u32::MAX { qsc[qrow_c0A + kb] } else { 0.0 };
+                    let sx1 = if ec1A != u32::MAX { qsc[qrow_c1A + kb] } else { 0.0 };
+                    aA[0] += ((d0[0] as f32) * sw00 + (d1[0] as f32) * sw01) * sx0;
+                    aA[1] += ((d0[1] as f32) * sw00 + (d1[1] as f32) * sw01) * sx1;
+                    aA[2] += ((d0[2] as f32) * sw10 + (d1[2] as f32) * sw11) * sx0;
+                    aA[3] += ((d0[3] as f32) * sw10 + (d1[3] as f32) * sw11) * sx1;
+                }
+                {
+                    let b = if egB != u32::MAX {
+                        let qb = (qrow_gB + kb) * 8;
+                        [q[qb + tig], q[qb + tig + 4]]
+                    } else {
+                        [0, 0]
+                    };
+                    let d0 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a0h, b[0]) };
+                    let d1 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a1h, b[1]) };
+                    let sx0 = if ec0B != u32::MAX { qsc[qrow_c0B + kb] } else { 0.0 };
+                    let sx1 = if ec1B != u32::MAX { qsc[qrow_c1B + kb] } else { 0.0 };
+                    aB[0] += ((d0[0] as f32) * sw00 + (d1[0] as f32) * sw01) * sx0;
+                    aB[1] += ((d0[1] as f32) * sw00 + (d1[1] as f32) * sw01) * sx1;
+                    aB[2] += ((d0[2] as f32) * sw10 + (d1[2] as f32) * sw11) * sx0;
+                    aB[3] += ((d0[3] as f32) * sw10 + (d1[3] as f32) * sw11) * sx1;
+                }
+                h += 1;
+            }
+            thread::sync_threads();
+        } else {
+            let (lo, hi, ws, wm_v) = tc_decode_q5k(w, row_off, kb_row, q4);
+            let kw = sub * 8 + 2 * q4;
+            unsafe {
+                SWD[sw32(local_row, kw)] = lo;
+                SWD[sw32(local_row, kw + 1)] = hi;
+                if q4 == 0 {
+                    let si = sub * RPB + local_row;
+                    SWS0[si] = ws;
+                    SWS1[si] = wm_v;
+                }
+            }
+            thread::sync_threads();
+            let r0 = wm * 16 + group;
+            let r1 = r0 + 8;
+            let mut h = 0usize;
+            while h < KB_STEP {
+                let kwl = h * 8 + tig;
+                let a = tc_load_a32(swd_p, r0, r1, kwl);
+                let si0 = h * RPB + r0;
+                let si1 = h * RPB + r1;
+                let sw0 = unsafe { SWS0[si0] };
+                let sw1 = unsafe { SWS0[si1] };
+                let mg0 = unsafe { SWS1[si0] };
+                let mg1 = unsafe { SWS1[si1] };
+                let kb = kb0 + h;
+                {
+                    let b = if egA != u32::MAX {
+                        let qb = (qrow_gA + kb) * 8;
+                        [q[qb + tig], q[qb + tig + 4]]
+                    } else {
+                        [0, 0]
+                    };
+                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], a, b) };
+                    let sx0 = if ec0A != u32::MAX { qsc[qrow_c0A + kb] } else { 0.0 };
+                    let sx1 = if ec1A != u32::MAX { qsc[qrow_c1A + kb] } else { 0.0 };
+                    let sm0 = if ec0A != u32::MAX { qsum[qrow_c0A + kb] } else { 0.0 };
+                    let sm1 = if ec1A != u32::MAX { qsum[qrow_c1A + kb] } else { 0.0 };
+                    aA[0] += sx0 * (sw0 * d[0] as f32 - mg0 * sm0);
+                    aA[1] += sx1 * (sw0 * d[1] as f32 - mg0 * sm1);
+                    aA[2] += sx0 * (sw1 * d[2] as f32 - mg1 * sm0);
+                    aA[3] += sx1 * (sw1 * d[3] as f32 - mg1 * sm1);
+                }
+                {
+                    let b = if egB != u32::MAX {
+                        let qb = (qrow_gB + kb) * 8;
+                        [q[qb + tig], q[qb + tig + 4]]
+                    } else {
+                        [0, 0]
+                    };
+                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], a, b) };
+                    let sx0 = if ec0B != u32::MAX { qsc[qrow_c0B + kb] } else { 0.0 };
+                    let sx1 = if ec1B != u32::MAX { qsc[qrow_c1B + kb] } else { 0.0 };
+                    let sm0 = if ec0B != u32::MAX { qsum[qrow_c0B + kb] } else { 0.0 };
+                    let sm1 = if ec1B != u32::MAX { qsum[qrow_c1B + kb] } else { 0.0 };
+                    aB[0] += sx0 * (sw0 * d[0] as f32 - mg0 * sm0);
+                    aB[1] += sx1 * (sw0 * d[1] as f32 - mg0 * sm1);
+                    aB[2] += sx0 * (sw1 * d[2] as f32 - mg1 * sm0);
+                    aB[3] += sx1 * (sw1 * d[3] as f32 - mg1 * sm1);
+                }
+                h += 1;
+            }
+            thread::sync_threads();
+        }
+        kb0 += KB_STEP;
+    }
+    let r0g = row_base + wm * 16 + group;
+    let r1g = r0g + 8;
+    if ec0A != u32::MAX {
+        unsafe {
+            contribs[ec0A as usize * ROWS + r0g] = aA[0];
+            contribs[ec0A as usize * ROWS + r1g] = aA[2];
+        }
+    }
+    if ec1A != u32::MAX {
+        unsafe {
+            contribs[ec1A as usize * ROWS + r0g] = aA[1];
+            contribs[ec1A as usize * ROWS + r1g] = aA[3];
+        }
+    }
+    if ec0B != u32::MAX {
+        unsafe {
+            contribs[ec0B as usize * ROWS + r0g] = aB[0];
+            contribs[ec0B as usize * ROWS + r1g] = aB[2];
+        }
+    }
+    if ec1B != u32::MAX {
+        unsafe {
+            contribs[ec1B as usize * ROWS + r0g] = aB[1];
+            contribs[ec1B as usize * ROWS + r1g] = aB[3];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn moe_down_tc128(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    q: &[u32],
+    qsc: &[f32],
+    qsum: &[f32],
+    contribs: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_offset: u32,
+    dtype: u32,
+) {
+    const TT: usize = 128;
+    const ROWS: usize = 2048;
+    const RPB: usize = 16;
+    const BPE: usize = ROWS / RPB;
+    const WN: usize = 8;
+    const KB_STEP: usize = 4;
+    const TPR: usize = 256 / RPB;
+    static mut SWD: SharedArray<u32, 512> = SharedArray::UNINIT;
+    static mut SWS0: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWS1: SharedArray<f32, 64> = SharedArray::UNINIT;
+    static mut SWB: SharedArray<u32, 4096> = SharedArray::UNINIT;
+    static mut SX: SharedArray<f32, 512> = SharedArray::UNINIT;
+    static mut SM: SharedArray<f32, 512> = SharedArray::UNINIT;
+    let swd_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWD) };
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let wid = tid / 32;
+    let group = lane / 4;
+    let tig = lane % 4;
+    let rel = blk / BPE;
+    if rel >= n_tiles as usize {
+        return;
+    }
+    let tile = tile_offset as usize + rel;
+    let fb = blk % BPE;
+    let row_base = fb * RPB;
+    let base = tile * TT;
+    let t0 = tiles[base];
+    if t0 == u32::MAX {
+        return;
+    }
+    let eid = sel[t0 as usize] as usize;
+    let tbase = (layer as usize * n_expert as usize + eid) * 3;
+    if table[tbase + 2] == 0 {
+        return;
+    }
+    let is_q6 = dtype == 14;
+    let blob = if is_q6 { ROWS * 2 * 210 } else { ROWS * 2 * 176 };
+    let w = unsafe { core::slice::from_raw_parts(table[tbase + 2] as *const u8, blob) };
+    let local_row = tid / TPR;
+    let qs = tid % TPR;
+    let sub = qs / 4;
+    let q4 = qs & 3;
+    let row_g = row_base + local_row;
+    let row_off = if is_q6 {
+        row_g * 2 * 210
+    } else {
+        row_g * 2 * 176
+    };
+    let wm = wid / WN;
+    let wn = wid % WN;
+    let gA = wn * 2;
+    let gB = wn * 2 + 1;
+    let egA = tiles[base + gA * 8 + group];
+    let egB = tiles[base + gB * 8 + group];
+    let ec0A = tiles[base + gA * 8 + 2 * tig];
+    let ec1A = tiles[base + gA * 8 + 2 * tig + 1];
+    let ec0B = tiles[base + gB * 8 + 2 * tig];
+    let ec1B = tiles[base + gB * 8 + 2 * tig + 1];
+    let sGA = gA * 8 + group;
+    let sGB = gB * 8 + group;
+    let sC0A = gA * 8 + 2 * tig;
+    let sC1A = sC0A + 1;
+    let sC0B = gB * 8 + 2 * tig;
+    let sC1B = sC0B + 1;
+    let mut aA = [0.0f32; 4];
+    let mut aB = [0.0f32; 4];
+    let mut kb0 = 0usize;
+    while kb0 < 16 {
+        let kb_row = kb0 + sub;
+        if is_q6 {
+            let (lo, hi, ws0, ws1) = tc_decode_q6k(w, row_off, kb_row, q4);
+            let kw = sub * 8 + 2 * q4;
+            unsafe {
+                SWD[sw32(local_row, kw)] = lo;
+                SWD[sw32(local_row, kw + 1)] = hi;
+                if q4 == 0 {
+                    let si = sub * RPB + local_row;
+                    SWS0[si] = ws0;
+                    SWS1[si] = ws1;
+                }
+            }
+        } else {
+            let (lo, hi, ws, wm_v) = tc_decode_q5k(w, row_off, kb_row, q4);
+            let kw = sub * 8 + 2 * q4;
+            unsafe {
+                SWD[sw32(local_row, kw)] = lo;
+                SWD[sw32(local_row, kw + 1)] = hi;
+                if q4 == 0 {
+                    let si = sub * RPB + local_row;
+                    SWS0[si] = ws;
+                    SWS1[si] = wm_v;
+                }
+            }
+        }
+        // Stage the tile's quantized down-input rows and scales into shared.
+        let pairs = TT * KB_STEP;
+        let mut pp = tid;
+        while pp < pairs {
+            let slot = pp / KB_STEP;
+            let hh = pp % KB_STEP;
+            let e = tiles[base + slot];
+            let out = slot * (KB_STEP * 8) + hh * 8;
+            if e != u32::MAX {
+                let eu = e as usize;
+                let qrow = eu * 16 + kb0 + hh;
+                let qb = qrow * 8;
+                unsafe {
+                    let mut wv = 0usize;
+                    while wv < 8 {
+                        SWB[out + wv] = q[qb + wv];
+                        wv += 1;
+                    }
+                    SX[slot * KB_STEP + hh] = qsc[qrow];
+                    SM[slot * KB_STEP + hh] = qsum[qrow];
+                }
+            } else {
+                unsafe {
+                    let mut wv = 0usize;
+                    while wv < 8 {
+                        SWB[out + wv] = 0;
+                        wv += 1;
+                    }
+                    SX[slot * KB_STEP + hh] = 0.0;
+                    SM[slot * KB_STEP + hh] = 0.0;
+                }
+            }
+            pp += 256;
+        }
+        thread::sync_threads();
+        let r0 = wm * 16 + group;
+        let r1 = r0 + 8;
+        let mut h = 0usize;
+        while h < KB_STEP {
+            let kwl = h * 8 + tig;
+            let si0 = h * RPB + r0;
+            let si1 = h * RPB + r1;
+            if is_q6 {
+                let a0h = unsafe { [SWD[sw32(r0, kwl)], SWD[sw32(r1, kwl)]] };
+                let a1h = unsafe { [SWD[sw32(r0, kwl + 4)], SWD[sw32(r1, kwl + 4)]] };
+                let sw00 = unsafe { SWS0[si0] };
+                let sw01 = unsafe { SWS1[si0] };
+                let sw10 = unsafe { SWS0[si1] };
+                let sw11 = unsafe { SWS1[si1] };
+                {
+                    let so = sGA * (KB_STEP * 8) + h * 8;
+                    let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
+                    let d0 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a0h, b[0]) };
+                    let d1 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a1h, b[1]) };
+                    let sx0 = unsafe { SX[sC0A * KB_STEP + h] };
+                    let sx1 = unsafe { SX[sC1A * KB_STEP + h] };
+                    aA[0] += ((d0[0] as f32) * sw00 + (d1[0] as f32) * sw01) * sx0;
+                    aA[1] += ((d0[1] as f32) * sw00 + (d1[1] as f32) * sw01) * sx1;
+                    aA[2] += ((d0[2] as f32) * sw10 + (d1[2] as f32) * sw11) * sx0;
+                    aA[3] += ((d0[3] as f32) * sw10 + (d1[3] as f32) * sw11) * sx1;
+                }
+                {
+                    let so = sGB * (KB_STEP * 8) + h * 8;
+                    let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
+                    let d0 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a0h, b[0]) };
+                    let d1 = unsafe { wmma::mma_m16n8k16_s32_s8([0; 4], a1h, b[1]) };
+                    let sx0 = unsafe { SX[sC0B * KB_STEP + h] };
+                    let sx1 = unsafe { SX[sC1B * KB_STEP + h] };
+                    aB[0] += ((d0[0] as f32) * sw00 + (d1[0] as f32) * sw01) * sx0;
+                    aB[1] += ((d0[1] as f32) * sw00 + (d1[1] as f32) * sw01) * sx1;
+                    aB[2] += ((d0[2] as f32) * sw10 + (d1[2] as f32) * sw11) * sx0;
+                    aB[3] += ((d0[3] as f32) * sw10 + (d1[3] as f32) * sw11) * sx1;
+                }
+            } else {
+                let a = tc_load_a32(swd_p, r0, r1, kwl);
+                let sw0 = unsafe { SWS0[si0] };
+                let sw1 = unsafe { SWS0[si1] };
+                let mg0 = unsafe { SWS1[si0] };
+                let mg1 = unsafe { SWS1[si1] };
+                {
+                    let so = sGA * (KB_STEP * 8) + h * 8;
+                    let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
+                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], a, b) };
+                    let sx0 = unsafe { SX[sC0A * KB_STEP + h] };
+                    let sx1 = unsafe { SX[sC1A * KB_STEP + h] };
+                    let sm0 = unsafe { SM[sC0A * KB_STEP + h] };
+                    let sm1 = unsafe { SM[sC1A * KB_STEP + h] };
+                    aA[0] += sx0 * (sw0 * d[0] as f32 - mg0 * sm0);
+                    aA[1] += sx1 * (sw0 * d[1] as f32 - mg0 * sm1);
+                    aA[2] += sx0 * (sw1 * d[2] as f32 - mg1 * sm0);
+                    aA[3] += sx1 * (sw1 * d[3] as f32 - mg1 * sm1);
+                }
+                {
+                    let so = sGB * (KB_STEP * 8) + h * 8;
+                    let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
+                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], a, b) };
+                    let sx0 = unsafe { SX[sC0B * KB_STEP + h] };
+                    let sx1 = unsafe { SX[sC1B * KB_STEP + h] };
+                    let sm0 = unsafe { SM[sC0B * KB_STEP + h] };
+                    let sm1 = unsafe { SM[sC1B * KB_STEP + h] };
+                    aB[0] += sx0 * (sw0 * d[0] as f32 - mg0 * sm0);
+                    aB[1] += sx1 * (sw0 * d[1] as f32 - mg0 * sm1);
+                    aB[2] += sx0 * (sw1 * d[2] as f32 - mg1 * sm0);
+                    aB[3] += sx1 * (sw1 * d[3] as f32 - mg1 * sm1);
+                }
+            }
+            h += 1;
+        }
+        thread::sync_threads();
+        kb0 += KB_STEP;
     }
     let r0g = row_base + wm * 16 + group;
     let r1g = r0g + 8;

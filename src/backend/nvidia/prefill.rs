@@ -50,6 +50,38 @@ const MOE_PREFILL_TC_MIN_BT: usize = 32;
 /// stays bit-exact against per-token decode.
 const MOE_CPU_SHARE_MIN_BT: usize = 32;
 
+/// CPU share only pays off when a chunk has few routed tokens per expert; past
+/// this size the device planner path is used (the CPU path's `sel` D2H and host
+/// tile packing are only kept for short chunks).
+const MOE_CPU_SHARE_MAX_BT: usize = 512;
+
+/// Tile width rule from the strata-parity plan: average routed entries per
+/// expert = bt * n_used / n_expert; 128 when >= 112, 64 when >= 24, else 32.
+pub(crate) fn moe_device_tile_width(bt: usize, n_expert: usize, n_used: usize) -> usize {
+    static FORCE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(w) = *FORCE.get_or_init(|| {
+        std::env::var("INFERRAM_MOE_TILE_WIDTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|w| matches!(w, 32 | 64 | 128))
+    }) {
+        return w;
+    }
+    let avg = bt * n_used / n_expert.max(1);
+    if avg >= 112 {
+        128
+    } else if avg >= 24 {
+        64
+    } else {
+        32
+    }
+}
+
+/// Fixed-grid bound for the device tile planner, in tiles.
+fn moe_max_tiles_bound(n_entries: usize, n_expert: usize, tile_width: usize) -> usize {
+    n_entries.min(n_expert + n_entries.div_ceil(tile_width.max(1)))
+}
+
 /// Runtime knobs for the prefill CPU expert share. Environment overrides are
 /// read once:
 /// - `INFERRAM_MOE_CPU_SHARE=0|off` disables it; `1|on` forces it on; default
@@ -360,7 +392,6 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + 2 * a.n_ff_shexp                          // g_sh, u_sh
         + a.n_embd                                  // sh
         + 1                                         // shgate
-        + a.n_expert_used * MOE_PREFILL_TILE_TC     // tiles (u32)
         + 1920                                      // TC quantized activation scratch
         + 1                                         // tok_ids (u32)
         + width_max(a)                              // cells_rows (u32)
@@ -380,7 +411,16 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + MAX_DENSE_CELLS * 2                       // cells + cells_pinned
         + ratio_max * idx_dim                       // idx_keys_ext prefix rows
         + (qsa_cap + a.ple_embd) / 2; // rough pinned staging
-    (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used * MOE_PREFILL_TILE_TC + 2 * bt) * 4
+    let tw_alloc = moe_device_tile_width(bt, a.n_expert, a.n_expert_used);
+    let planner_elems = moe_max_tiles_bound(bt * a.n_expert_used, a.n_expert, tw_alloc) * tw_alloc;
+    let host_tile_elems = bt.min(MOE_CPU_SHARE_MAX_BT) * a.n_expert_used * MOE_PREFILL_TILE_TC;
+    let tiles_elems = host_tile_elems.max(planner_elems);
+    let moe_extra = tiles_elems
+        + bt * a.n_expert_used // moe_order
+        + a.n_expert * 4       // counts, cursor, perm, pinned
+        + (a.n_expert + 1)     // offsets
+        + 4 + 2 * bt; // meta + tok_ids
+    (bt + 1) * f(per_tok) + f(fixed) + moe_extra * 4
 }
 
 /// Batched per-chunk scratch buffers. Allocated once per session, sized for
@@ -440,6 +480,15 @@ pub struct PrefillScratch {
     shgate: DeviceBuffer<f32>,
     tiles: DeviceBuffer<u32>,
     tiles_pinned: PinnedHostBuffer<u32>,
+    /// device MoE planner buffers (counts/offsets/cursor/order/meta)
+    moe_counts: DeviceBuffer<u32>,
+    moe_offsets: DeviceBuffer<u32>,
+    moe_cursor: DeviceBuffer<u32>,
+    moe_order: DeviceBuffer<u32>,
+    moe_meta: DeviceBuffer<u32>,
+    moe_perm: DeviceBuffer<u32>,
+    moe_perm_pinned: PinnedHostBuffer<u32>,
+    moe_counts_pinned: PinnedHostBuffer<u32>,
     qx: DeviceBuffer<u32>,
     qx_scale: DeviceBuffer<f32>,
     qx_sum: DeviceBuffer<f32>,
@@ -498,6 +547,12 @@ impl PrefillScratch {
             crate::backend::nvidia::mtp::MAX_SPEC_T,
             score_slots,
         ));
+        let tw_alloc = moe_device_tile_width(bt, a.n_expert, a.n_expert_used);
+        let planner_elems =
+            moe_max_tiles_bound(bt * a.n_expert_used, a.n_expert, tw_alloc) * tw_alloc;
+        let host_bt = bt.min(MOE_CPU_SHARE_MAX_BT);
+        let host_tile_elems = host_bt * a.n_expert_used * MOE_PREFILL_TILE_TC;
+        let tiles_elems = host_tile_elems.max(planner_elems).max(1);
         Ok(PrefillScratch {
             bt,
             x: alloc_f(gpu, bt * a.n_embd)?,
@@ -548,8 +603,16 @@ impl PrefillScratch {
             u_sh: alloc_f(gpu, bt * a.n_ff_shexp)?,
             sh: alloc_f(gpu, bt * a.n_embd)?,
             shgate: alloc_f(gpu, bt)?,
-            tiles: alloc_u32(gpu, bt * a.n_expert_used * MOE_PREFILL_TILE_TC)?,
-            tiles_pinned: alloc_pinned_u32(ctx, bt * a.n_expert_used * MOE_PREFILL_TILE_TC)?,
+            tiles: alloc_u32(gpu, tiles_elems)?,
+            tiles_pinned: alloc_pinned_u32(ctx, host_tile_elems.max(1))?,
+            moe_counts: alloc_u32(gpu, a.n_expert)?,
+            moe_offsets: alloc_u32(gpu, a.n_expert + 1)?,
+            moe_cursor: alloc_u32(gpu, a.n_expert)?,
+            moe_order: alloc_u32(gpu, bt * a.n_expert_used)?,
+            moe_meta: alloc_u32(gpu, 4)?,
+            moe_perm: alloc_u32(gpu, a.n_expert)?,
+            moe_perm_pinned: alloc_pinned_u32(ctx, a.n_expert)?,
+            moe_counts_pinned: alloc_pinned_u32(ctx, a.n_expert)?,
             qx: alloc_u32(gpu, bt * 512)?,
             qx_scale: alloc_f(gpu, bt * 64)?,
             qx_sum: alloc_f(gpu, bt * 64)?,
@@ -3030,28 +3093,62 @@ fn launch_moe_batch(
     tile_offset: u32,
     n_tiles: u32,
     bt_u: u32,
-    use_tc: bool,
+    tile_width: usize,
 ) -> R<()> {
     let table = w.slot_table();
     let n_expert = w.arch.n_expert as u32;
-    if use_tc {
-        k.moe_gateup_silu_tc32(
-            gpu,
-            table,
-            &ps.sel,
-            il as u32,
-            n_expert,
-            &ps.qx,
-            &ps.qx_scale,
-            &ps.qx_sum,
-            &mut ps.act,
-            &ps.tiles,
-            n_tiles,
-            bt_u,
-            tile_offset,
-            gd,
-        )?;
-        k.quant_act_tiles(
+    if tile_width > 0 {
+        match tile_width {
+            32 => k.moe_gateup_silu_tc32(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qx,
+                &ps.qx_scale,
+                &ps.qx_sum,
+                &mut ps.act,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+                gd,
+            )?,
+            64 => k.moe_gateup_silu_tc64(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qx,
+                &ps.qx_scale,
+                &ps.qx_sum,
+                &mut ps.act,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+                gd,
+            )?,
+            _ => k.moe_gateup_silu_tc128(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qx,
+                &ps.qx_scale,
+                &ps.qx_sum,
+                &mut ps.act,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+                gd,
+            )?,
+        }
+        k.quant_act_tiles_w(
             gpu,
             &ps.act,
             &mut ps.qa,
@@ -3060,23 +3157,58 @@ fn launch_moe_batch(
             &ps.tiles,
             n_tiles,
             tile_offset,
+            tile_width as u32,
         )?;
-        k.moe_down_tc32(
-            gpu,
-            table,
-            &ps.sel,
-            il as u32,
-            n_expert,
-            &ps.qa,
-            &ps.qa_scale,
-            &ps.qa_sum,
-            &mut ps.contribs,
-            &ps.tiles,
-            n_tiles,
-            bt_u,
-            tile_offset,
-            dd,
-        )?;
+        match tile_width {
+            32 => k.moe_down_tc32(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qa,
+                &ps.qa_scale,
+                &ps.qa_sum,
+                &mut ps.contribs,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+                dd,
+            )?,
+            64 => k.moe_down_tc64(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qa,
+                &ps.qa_scale,
+                &ps.qa_sum,
+                &mut ps.contribs,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+                dd,
+            )?,
+            _ => k.moe_down_tc128(
+                gpu,
+                table,
+                &ps.sel,
+                il as u32,
+                n_expert,
+                &ps.qa,
+                &ps.qa_scale,
+                &ps.qa_sum,
+                &mut ps.contribs,
+                &ps.tiles,
+                n_tiles,
+                bt_u,
+                tile_offset,
+                dd,
+            )?,
+        }
         return Ok(());
     }
     match gd {
@@ -3324,6 +3456,298 @@ fn moe_step_batch_async(
     Ok(())
 }
 
+/// Batched MoE with device-side expert planning (P11 phase 2.2): the router's
+/// selections never do a full `sel` D2H. Count/prefix/scatter/tile kernels
+/// build the per-layer tiles on device; only the 256-entry histogram
+/// (1 KiB) is copied back, overlapped with the shared-expert GEMMs. The host
+/// builds the wave/group schedule from the counts and launches contiguous
+/// tile ranges matching the expert-sorted tile layout.
+fn moe_step_batch_dev(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    il: usize,
+    bt: usize,
+    st: &mut ChunkStats,
+) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+    let n_expert = a.n_expert as u32;
+    let n_used = a.n_expert_used as u32;
+    let bt_u = bt as u32;
+    let n_entries = bt * a.n_expert_used;
+    let tile_width = moe_device_tile_width(bt, a.n_expert, a.n_expert_used);
+
+    // router
+    let router_w = w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?;
+    let router_gemm = if let Some(cb) = gpu.cublas() {
+        cb.gemm_f32(
+            bt,
+            n_expert as usize,
+            a.n_embd,
+            router_w.cu_deviceptr(),
+            ps.mixed.cu_deviceptr(),
+            ps.logits_r.cu_deviceptr(),
+        )?;
+        true
+    } else {
+        false
+    };
+    if !router_gemm {
+        k.f32_gemm(
+            gpu,
+            router_w,
+            &ps.mixed,
+            &mut ps.logits_r,
+            a.n_embd as u32,
+            n_expert,
+            bt_u,
+        )?;
+    }
+    k.softmax_rows(gpu, &mut ps.logits_r, n_expert, bt_u)?;
+    k.moe_router_topk_batch(
+        gpu,
+        &ps.logits_r,
+        &mut ps.sel,
+        &mut ps.weights_m,
+        n_expert,
+        n_used,
+        bt_u,
+    )?;
+
+    // device planner: count -> prefix -> scatter -> tiles
+    k.moe_count_experts_256(gpu, &ps.sel, &mut ps.moe_counts, n_entries as u32, n_expert)?;
+    unsafe {
+        cuda_core::memory::memcpy_dtoh_async(
+            ps.moe_counts_pinned.as_mut_ptr(),
+            ps.moe_counts.cu_deviceptr(),
+            n_expert as usize * 4,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("router counts d2h: {e:?}")))?;
+    ps.sel_event
+        .record(&gpu.stream)
+        .map_err(|e| ModelError(format!("router event record: {e:?}")))?;
+    k.moe_prefix_experts_256(
+        gpu,
+        &ps.moe_counts,
+        &mut ps.moe_offsets,
+        &mut ps.moe_cursor,
+        n_expert,
+    )?;
+    k.moe_scatter_order(
+        gpu,
+        &ps.sel,
+        &ps.moe_cursor,
+        &mut ps.moe_order,
+        n_entries as u32,
+    )?;
+    // Tile order: resident experts first (one contiguous launch per wave),
+    // then missing experts so their uploads overlap the remaining chunks.
+    let ne = a.n_expert;
+    let mut perm_v: Vec<u32> = Vec::with_capacity(ne);
+    for e in 0..ne {
+        if w.expert_is_resident(il as u32, e as u32) {
+            perm_v.push(e as u32);
+        }
+    }
+    for e in 0..ne {
+        if !w.expert_is_resident(il as u32, e as u32) {
+            perm_v.push(e as u32);
+        }
+    }
+    ps.moe_perm_pinned.as_mut_slice()[..ne].copy_from_slice(&perm_v);
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            ps.moe_perm.cu_deviceptr(),
+            ps.moe_perm_pinned.as_ptr(),
+            ne * 4,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("moe perm h2d: {e:?}")))?;
+    k.moe_make_tiles_width(
+        gpu,
+        &ps.moe_order,
+        &ps.moe_offsets,
+        &ps.moe_perm,
+        &mut ps.tiles,
+        &mut ps.moe_meta,
+        n_expert,
+        tile_width as u32,
+    )?;
+
+    // shared expert (overlaps the counts D2H)
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+        &mut ps.contribs,
+        &ps.mixed,
+        &mut ps.g_sh,
+        (a.n_embd / 32) as u32,
+        a.n_ff_shexp as u32,
+        bt_u,
+    )?;
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
+        &mut ps.contribs,
+        &ps.mixed,
+        &mut ps.u_sh,
+        (a.n_embd / 32) as u32,
+        a.n_ff_shexp as u32,
+        bt_u,
+    )?;
+    k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
+        &mut ps.contribs,
+        &ps.g_sh,
+        &mut ps.sh,
+        (a.n_ff_shexp / 32) as u32,
+        a.n_embd as u32,
+        bt_u,
+    )?;
+    k.vec_dot_batch(
+        gpu,
+        &ps.mixed,
+        w.resident_f32(&format!("{b}ffn_gate_inp_shexp.weight"))?,
+        &mut ps.shgate,
+        a.n_embd as u32,
+        bt_u,
+    )?;
+    k.quant_act_rows(
+        gpu,
+        &ps.mixed,
+        &mut ps.qx,
+        &mut ps.qx_scale,
+        &mut ps.qx_sum,
+        bt_u,
+        64,
+    )?;
+    wait_event(&ps.sel_event)?;
+
+    let counts: Vec<u32> = ps.moe_counts_pinned.as_slice()[..n_expert as usize].to_vec();
+    w.profile_record_counts(il, &counts);
+    let mut groups: Vec<(u32, usize, usize)> = Vec::new();
+    let mut tpre: Vec<usize> = vec![0];
+    let mut off = 0usize;
+    for &eu in &perm_v {
+        let e = eu as usize;
+        let c = counts[e];
+        if c == 0 {
+            continue;
+        }
+        let sz = c as usize;
+        groups.push((e as u32, off, off + sz));
+        off += sz;
+        tpre.push(tpre.last().copied().unwrap_or(0) + sz.div_ceil(tile_width));
+    }
+    let (gd, _ud, dd) = w.expert_dtypes(il as u32)?;
+    let slots = w.layer_batch_slots(il as u32);
+    let cap = if groups.len() <= slots.saturating_sub(w.arch.n_expert_used) {
+        groups.len().max(1)
+    } else {
+        slots.clamp(1, 32)
+    };
+    let mut g0 = 0usize;
+    while g0 < groups.len() {
+        let g1 = (g0 + cap).min(groups.len());
+        if g0 > 0 {
+            wait_event(&ps.wave_event)?;
+        }
+        let wave_experts: Vec<u32> = groups[g0..g1].iter().map(|g| g.0).collect();
+        st.blobs += wave_experts.len() as u64;
+        st.waves += 1;
+        let any_missing = wave_experts
+            .iter()
+            .any(|&e| !w.expert_is_resident(il as u32, e));
+        let tpost = std::time::Instant::now();
+        let mut upload_ns = tpost.elapsed().as_nanos() as u64;
+        let res = (|| -> R<()> {
+            if any_missing {
+                w.expert_resident_begin(il as u32, &wave_experts)?;
+                upload_ns += tpost.elapsed().as_nanos() as u64;
+            }
+            // Contiguous tile ranges: a fully resident wave is one launch;
+            // otherwise fixed sub-waves of groups let uploads overlap compute
+            // while the device's expert-sorted tiles stay contiguous.
+            let mut g = g0;
+            while g < g1 {
+                let ge = if any_missing {
+                    (g + MOE_PREFILL_SUBWAVE).min(g1)
+                } else {
+                    g1
+                };
+                if any_missing {
+                    let wait: Vec<u32> = groups[g..ge]
+                        .iter()
+                        .map(|x| x.0)
+                        .filter(|&e| !w.expert_is_resident(il as u32, e))
+                        .collect();
+                    if !wait.is_empty() {
+                        let tw = std::time::Instant::now();
+                        w.expert_resident_wait(il as u32, &wait)?;
+                        upload_ns += tw.elapsed().as_nanos() as u64;
+                    }
+                }
+                let tile_off = tpre[g];
+                let n_tiles = tpre[ge] - tpre[g];
+                if n_tiles > 0 {
+                    launch_moe_batch(
+                        gpu,
+                        k,
+                        w,
+                        ps,
+                        il,
+                        gd,
+                        dd,
+                        tile_off as u32,
+                        n_tiles as u32,
+                        bt_u,
+                        tile_width,
+                    )?;
+                }
+                g = ge;
+            }
+            Ok(())
+        })();
+        if any_missing {
+            w.expert_resident_end(il as u32);
+            st.upload_ns += upload_ns;
+        }
+        res?;
+        ps.wave_event
+            .record(&gpu.stream)
+            .map_err(|e| ModelError(format!("wave event record: {e:?}")))?;
+        g0 = g1;
+    }
+    k.weighted_add_batch(
+        gpu,
+        &mut ps.block_out,
+        &ps.contribs,
+        &ps.weights_m,
+        n_used,
+        a.n_embd as u32,
+        bt_u,
+    )?;
+    k.shared_add_batch(
+        gpu,
+        &mut ps.block_out,
+        &ps.sh,
+        &ps.shgate,
+        a.n_embd as u32,
+        bt_u,
+    )?;
+    Ok(())
+}
+
 fn moe_step_batch(
     gpu: &Gpu,
     k: &NvKernels,
@@ -3341,7 +3765,12 @@ fn moe_step_batch(
     let n_sel_total = bt * a.n_expert_used;
     let use_tc = bt >= MOE_PREFILL_TC_MIN_BT;
     let cfg = cpu_share_cfg();
-    let use_cpu = cpu_share_enabled(&cfg, gpu) && bt >= MOE_CPU_SHARE_MIN_BT && cfg.max_experts > 0;
+    let use_cpu = cpu_share_enabled(&cfg, gpu)
+        && (MOE_CPU_SHARE_MIN_BT..=MOE_CPU_SHARE_MAX_BT).contains(&bt)
+        && cfg.max_experts > 0;
+    if use_tc && !use_cpu {
+        return moe_step_batch_dev(gpu, k, w, ps, il, bt, st);
+    }
     let tile_width = if use_tc {
         MOE_PREFILL_TILE_TC
     } else {
@@ -3683,7 +4112,7 @@ fn moe_step_batch(
                                 b.tile_offset as u32,
                                 b.n_tiles,
                                 bt_u,
-                                use_tc,
+                                if use_tc { MOE_PREFILL_TILE_TC } else { 0 },
                             )?;
                         }
                         Ok(())
@@ -3716,7 +4145,7 @@ fn moe_step_batch(
                             b.tile_offset as u32,
                             b.n_tiles,
                             bt_u,
-                            use_tc,
+                            if use_tc { MOE_PREFILL_TILE_TC } else { 0 },
                         )?;
                     }
                 }

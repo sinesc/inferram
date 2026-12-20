@@ -385,6 +385,66 @@ Exit gates (GPU0, real prompts, profile loaded, chunk 4096):
   other dense <= 100 ms, upload wait <= 150 ms (or fully hidden).
 - Quality gates pass on 4K/16K/32K prompts and needle test.
 
+### Phase 2 implementation follow-up (partial: 2.1 + 2.2 shipped)
+
+2.1 chunk size:
+
+- `DEFAULT_PREFILL_BATCH = 2048`, `MAX_PREFILL_BATCH = 4096`;
+  `scripts/run.sh` selects 4096. Documented in `doc/cli-arguments.md` with
+  the ~409 KiB/token scratch tradeoff. Session preflight already counts the
+  scratch, so the cache shrinks automatically (GPU0 ctx 32768: 142 slots/layer
+  at B=512, 132 at B=2048, 121 at B=4096).
+
+2.2 device MoE planning + wide TC tiles:
+
+- New kernels: `moe_count_experts_256` (1-block global histogram),
+  `moe_prefix_experts_256`, `moe_scatter_order`, `moe_make_tiles_width`
+  (expert permutation input: host puts resident experts first so every
+  fully-resident wave is one contiguous launch and missing experts follow),
+  `moe_gateup_silu_tc64/tc128` and `moe_down_tc64/tc128` (same 16-row x
+  16-column warp work as tc32: RPB=32/TT64 with 2 K blocks per shared
+  iteration, RPB=16/TT128 with 4; 32-word swizzled shared tiles; no spills),
+  and `quant_act_tiles` takes a tile-width parameter.
+- The non-CPU-share TC path (`bt >= 32`, `INFERRAM_MOE_CPU_SHARE` auto is off
+  on x16 links) no longer does a full `sel` D2H: it launches the planner,
+  copies back only the 256-entry histogram (1 KiB) overlapped with the
+  shared-expert GEMMs, feeds the profile from the histogram, and computes
+  wave tile ranges from the counts. The CPU-share host path is kept for
+  short chunks (`bt <= 512`) where it applies.
+- `moe_gateup_silu_tc128` and `moe_down_tc128` cooperatively stage each K
+  step's quantized activations and scales into shared memory with the weight
+  decode (one barrier), removing dependent global loads from the MMA loop;
+  this cut gateup tc128 from 119 to 80 registers (3 blocks/SM) and ~10% of
+  MoE time. `INFERRAM_MOE_TILE_WIDTH` is a debug A/B override.
+
+Measured on GPU0 (RTX 5070 Ti, 4417-token prompt, `/tmp/prof_real2.bin`, 64
+protected/scratch partition, `INFERRAM_MOE_CPU_SHARE=0`):
+
+| run | B=512 | B=2048 | B=4096 |
+|---|---:|---:|---:|
+| forward tok/s (host-sel path before 2.2) | 2713-2893 | 3089 | 3083 |
+| forward tok/s (device planner + wide tiles) | 2550 | 3013 | 3098 |
+| MoE ms chunk 0 / later | 237 / 76-83 | 367 / 211 | 503 / 105 |
+
+- 4K chunk profile with B=4096: ple 41, hcmix_a 149 (first-chunk cuBLAS
+  warmup; later chunks 35), gdn 263, attn+QSA 181, hccomb 19, hcmix_f 70,
+  moe 503, hccomb2 19. Gateup tc128 222 -> ~190 ms and down ~100 -> ~90 ms
+  after staging (nsys before staging: tc128 gateup 222 ms, down 100 ms,
+  quant_act_tiles 11 ms, moe_make_tiles_width 8 ms).
+- Upload waits stay small (63 ms over 161 waves on the 4K chunk); protected
+  slots stay 100% resident. Kernel correctness: planner + tc64/tc128 vs
+  scalar differential tests pass (`rms_rel <= 5e-2`).
+- **Not yet at the Phase 2 exit gate**: 4K is ~3.1k tok/s vs 5.5k target.
+  The 503 ms MoE (target <= 300) is still instruction-issue bound: each
+  tc128 K step executes ~174 instructions around 4 MMA instructions for
+  scale/min conversion and activation math, and at 4096 tokens the observed
+  ~35 TFLOPS is ~8% of the 400 TFLOPS int8 MMA microbenchmark on this card.
+  GDN (263 ms vs <= 90 target) and attention+QSA (181 vs <= 110) plus the
+  2.5 dense fusions are also still open. Next Phase 2 work: cut the scale/
+  min f32 instruction count (or move MoE to BF16 MMA, which the microbench
+  puts at 102 TFLOPS and which needs no per-K-block rescale), GDN WY,
+  device QSA selection, and dense warmup/fusions.
+
 ## Phase 3 - Small-batch decode and verify engine parity
 
 Goal: bring a 4-row verify window from ~30-40 ms to <= 12 ms and unlock

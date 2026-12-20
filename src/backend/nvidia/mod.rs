@@ -90,14 +90,14 @@ pub fn install_signal_cleanup() {
     }
 }
 
-/// Default prefill chunk size (tokens per batched forward chunk). 512 keeps
-/// small-context sessions/scratch compact; long prompts benefit from
-/// `--prefill-batch 1024` (fewer MoE expert uploads per token), and
-/// `scripts/run.sh` selects that for the server.
-pub const DEFAULT_PREFILL_BATCH: usize = 512;
+/// Default prefill chunk size (tokens per batched forward chunk). Phase 2.1
+/// raises it to 2048: one chunk amortises each layer's expert weight pass over
+/// ~2k tokens, while the protected/scratch policy (Phase 1) keeps the profile
+/// cache intact. `scripts/run.sh` selects 4096 for the server configuration;
+/// larger values trade session VRAM for fewer expert uploads per token.
+pub const DEFAULT_PREFILL_BATCH: usize = 2048;
 /// Sanity cap for `--prefill-batch` (bounds the per-session prefill scratch,
-/// ~409 KiB/token). Larger values trade session VRAM for fewer MoE uploads per
-/// token; B=1024 is the recommended long-prompt setting on 16 GiB cards.
+/// ~409 KiB/token). 4096 is the largest useful prompt chunk on a 16 GiB card.
 pub const MAX_PREFILL_BATCH: usize = 4096;
 
 #[cfg(feature = "nvidia")]
