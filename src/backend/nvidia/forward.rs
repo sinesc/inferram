@@ -242,7 +242,6 @@ pub struct Scratch {
     xn: DeviceBuffer<f32>,
     mixed: DeviceBuffer<f32>,
     lo: DeviceBuffer<f32>,
-    gate: DeviceBuffer<f32>,
     inject: DeviceBuffer<f32>,
     block_out: DeviceBuffer<f32>,
     // PLE
@@ -311,7 +310,6 @@ pub struct Scratch {
     act: DeviceBuffer<f32>,
     contribs: DeviceBuffer<f32>,
     g_sh: DeviceBuffer<f32>,
-    u_sh: DeviceBuffer<f32>,
     sh: DeviceBuffer<f32>,
     shgate: DeviceBuffer<f32>,
     // output
@@ -346,7 +344,6 @@ impl Scratch {
             xn: alloc_f(gpu, a.hc_dim)?,
             mixed: alloc_f(gpu, a.n_embd)?,
             lo: alloc_f(gpu, a.hc_low_rank)?,
-            gate: alloc_f(gpu, a.hc_dim)?,
             inject: alloc_f(gpu, a.hc_count)?,
             block_out: alloc_f(gpu, a.n_embd)?,
             emb: alloc_f(gpu, a.ple_embd)?,
@@ -407,7 +404,6 @@ impl Scratch {
             act: alloc_f(gpu, a.n_expert_used * a.n_ff_exp)?,
             contribs: alloc_f(gpu, a.n_expert_used * a.n_embd)?,
             g_sh: alloc_f(gpu, a.n_ff_shexp)?,
-            u_sh: alloc_f(gpu, a.n_ff_shexp)?,
             sh: alloc_f(gpu, a.n_embd)?,
             shgate: alloc_f(gpu, 1)?,
             logits: alloc_f(gpu, a.vocab)?,
@@ -1105,42 +1101,35 @@ fn hc_mix(
         eps,
     )?;
 
-    // down: first hc_low_rank columns of the Q8_0 [hc_dim, hc_low_rank+hc_count]
-    // down_inject; one column = hc_dim/32 * 34 bytes
-    let col_bytes = a.hc_dim / 32 * 34;
+    // down + silu + inject: the Q8_0 [hc_dim, hc_low_rank+hc_count]
+    // down_inject columns are 260 contiguous rows (256 low-rank + 4 inject);
+    // one fused launch keeps both reductions in their original block layout.
     let dn = w.resident(&format!("{b}down_inject.weight"))?;
-    k.q8_gemv_ptr(
+    k.q8_gemv_dual_ptr(
         gpu,
         dn.cu_deviceptr(),
-        a.hc_low_rank * col_bytes,
+        dn.len(),
         &s.xn,
         &mut s.lo,
+        &mut s.inject,
         (a.hc_dim / 32) as u32,
-    )?;
-    k.silu_scaled(gpu, &mut s.lo, inv_hc)?;
-
-    // up: [hc_low_rank, hc_dim] Q8_0 = row-major [hc_dim][hc_low_rank]
-    let up = w.resident(&format!("{b}up.weight"))?;
-    k.q8_gemv(gpu, up, &s.lo, &mut s.gate, (a.hc_low_rank / 32) as u32)?;
-
-    k.hc_mix_mean(
-        gpu,
-        &s.xn,
-        &s.gate,
-        &mut s.mixed,
-        a.n_embd as u32,
-        a.hc_count as u32,
+        true,
         inv_hc,
     )?;
 
-    // inject: last hc_count columns
-    k.q8_gemv_ptr(
+    // up + hc_mix_mean: compute each embedding element's gate channels and mix
+    // in one warp, without materialising the hc_dim gate buffer.
+    let up = w.resident(&format!("{b}up.weight"))?;
+    k.q8_gemv_up_mix(
         gpu,
-        dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
-        a.hc_count * col_bytes,
+        up,
+        &s.lo,
         &s.xn,
-        &mut s.inject,
-        (a.hc_dim / 32) as u32,
+        &mut s.mixed,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        (a.hc_low_rank / 32) as u32,
+        inv_hc,
     )?;
     Ok(())
 }
@@ -1165,14 +1154,15 @@ pub(crate) fn hc_mix_final(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scra
     k.q8_gemv(gpu, dn, &s.xn, &mut s.lo, (a.hc_dim / 32) as u32)?;
     k.silu_scaled(gpu, &mut s.lo, inv_hc)?;
     let up = w.resident("output_hc_up.weight")?;
-    k.q8_gemv(gpu, up, &s.lo, &mut s.gate, (a.hc_low_rank / 32) as u32)?;
-    k.hc_mix_mean(
+    k.q8_gemv_up_mix(
         gpu,
+        up,
+        &s.lo,
         &s.xn,
-        &s.gate,
         &mut s.mixed,
         a.n_embd as u32,
         a.hc_count as u32,
+        (a.hc_low_rank / 32) as u32,
         inv_hc,
     )?;
     Ok(())
@@ -1251,47 +1241,33 @@ fn gdn_step(
     let a = &w.arch;
     let eps = a.rms_eps;
     let b = format!("blk.{il}.");
-    let col_bytes = a.n_embd / 32 * 34; // Q8_0 column of n_embd elements
     let nb = (a.n_embd / 32) as u32;
 
-    // qkv + z from the merged attn_qkv_gate
+    // qkv + z from the merged attn_qkv_gate (contiguous rows), and beta/alpha
+    // from the merged ssm_beta_alpha: two fused launches per layer.
     let mixed = &s.mixed;
-    let qkv_cols = 2 * a.ssm_state * a.ssm_k_heads + a.ssm_inner;
     let qkvg = w.resident(&format!("{b}attn_qkv_gate.weight"))?;
-    k.q8_gemv_ptr(
+    k.q8_gemv_dual_seg1_ptr(
         gpu,
         qkvg.cu_deviceptr(),
-        qkv_cols * col_bytes,
+        qkvg.len(),
         mixed,
         &mut s.qkv,
-        nb,
-    )?;
-    k.q8_gemv_ptr(
-        gpu,
-        qkvg.cu_deviceptr() + (qkv_cols as u64) * col_bytes as u64,
-        a.ssm_inner * col_bytes,
-        mixed,
         &mut s.z,
         nb,
     )?;
 
-    // beta / alpha from the merged ssm_beta_alpha
     let ba = w.resident(&format!("{b}ssm_beta_alpha.weight"))?;
-    k.q8_gemv_ptr(
+    k.q8_gemv_dual_ptr(
         gpu,
         ba.cu_deviceptr(),
-        a.ssm_v_heads * col_bytes,
+        ba.len(),
         mixed,
         &mut s.beta_raw,
-        nb,
-    )?;
-    k.q8_gemv_ptr(
-        gpu,
-        ba.cu_deviceptr() + (a.ssm_v_heads as u64) * col_bytes as u64,
-        a.ssm_v_heads * col_bytes,
-        mixed,
         &mut s.alpha_raw,
         nb,
+        false,
+        0.0,
     )?;
     k.gdn_beta_g(
         gpu,
@@ -2022,21 +1998,14 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
     // shgate)). They do not depend on the routed selection, so they sit between
     // the router and the wait: the device does useful work while the host is
     // still fetching the misses the router just logged.
-    k.q8_gemv(
+    k.q8_gemv_gateup_silu(
         gpu,
         w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
         &s.mixed,
         &mut s.g_sh,
         (a.n_embd / 32) as u32,
     )?;
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
-        &s.mixed,
-        &mut s.u_sh,
-        (a.n_embd / 32) as u32,
-    )?;
-    k.silu_mul(gpu, &mut s.g_sh, &s.u_sh)?;
     k.q8_gemv(
         gpu,
         w.resident(&format!("{b}ffn_down_shexp.weight"))?,

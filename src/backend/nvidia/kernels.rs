@@ -31,6 +31,10 @@ pub struct NvKernels {
     #[allow(dead_code)]
     module: Arc<Module>,
     q8_gemv: Function,
+    q8_gemv_dual: Function,
+    q8_gemv_dual_seg1: Function,
+    q8_gemv_up_mix: Function,
+    q8_gemv_gateup_silu: Function,
     q5k_gemv: Function,
     q4k_gemv: Function,
     q6k_gemv: Function,
@@ -199,6 +203,10 @@ impl NvKernels {
         };
         Ok(NvKernels {
             q8_gemv: resolve("q8_gemv")?,
+            q8_gemv_dual: resolve("q8_gemv_dual")?,
+            q8_gemv_dual_seg1: resolve("q8_gemv_dual_seg1")?,
+            q8_gemv_up_mix: resolve("q8_gemv_up_mix")?,
+            q8_gemv_gateup_silu: resolve("q8_gemv_gateup_silu")?,
             q5k_gemv: resolve("q5k_gemv")?,
             q4k_gemv: resolve("q4k_gemv")?,
             q6k_gemv: resolve("q6k_gemv")?,
@@ -493,6 +501,227 @@ impl NvKernels {
             (&mut p_seg as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q8_gemv, blocks, &mut params)
+    }
+
+    /// Fused Q8_0 gemv pair over one contiguous row stack `[out0 rows | out1
+    /// rows]`. Each part uses the same block layout and reduction order as
+    /// separate `q8_gemv` calls. `silu0` folds `silu(v*scale0)` into `out0`.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn q8_gemv_dual_ptr(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out0: &mut DeviceBuffer<f32>,
+        out1: &mut DeviceBuffer<f32>,
+        nb: u32,
+        silu0: bool,
+        scale0: f32,
+    ) -> R<()> {
+        let (rows0, rows1, x_len) = (out0.len(), out1.len(), x.len());
+        let need = (rows0 + rows1) * nb as usize * 34;
+        if w_len < need {
+            return Err(ModelError(format!(
+                "q8_gemv_dual: w has {w_len} bytes, need {need}"
+            )));
+        }
+        if x_len < nb as usize * 32 {
+            return Err(ModelError("q8_gemv_dual: x too short".into()));
+        }
+        let seg0 = q8_seg(rows0, nb as usize) as u32;
+        let seg1 = q8_seg(rows1.max(1), nb as usize) as u32;
+        let blocks0 = (rows0 * seg0 as usize * 32).div_ceil(256) as u32;
+        let blocks1 = if rows1 == 0 {
+            0
+        } else {
+            (rows1 * seg1 as usize * 32).div_ceil(256) as u32
+        };
+        let blocks = blocks0 + blocks1;
+        if blocks == 0 {
+            return Err(ModelError("q8_gemv_dual: empty shape".into()));
+        }
+        let mut p_w = w;
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x_len;
+        let mut p_o0 = out0.cu_deviceptr();
+        let mut p_o0l = rows0;
+        let mut p_o1 = out1.cu_deviceptr();
+        let mut p_o1l = rows1;
+        let mut p_nb = nb;
+        let mut p_seg0 = seg0;
+        let mut p_seg1 = seg1;
+        let mut p_blocks0 = blocks0;
+        let mut p_silu0 = u32::from(silu0);
+        let mut p_scale0 = scale0;
+        let mut params: [*mut c_void; 14] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o0 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o0l as *mut usize).cast(),
+            (&mut p_o1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o1l as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_seg0 as *mut u32).cast(),
+            (&mut p_seg1 as *mut u32).cast(),
+            (&mut p_blocks0 as *mut u32).cast(),
+            (&mut p_silu0 as *mut u32).cast(),
+            (&mut p_scale0 as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv_dual, blocks, &mut params)
+    }
+
+    /// Seg=1 fused Q8_0 gemv pair over contiguous rows `[out0 | out1]`.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn q8_gemv_dual_seg1_ptr(
+        &self,
+        gpu: &Gpu,
+        w: cuda_core::sys::CUdeviceptr,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out0: &mut DeviceBuffer<f32>,
+        out1: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        let (rows0, rows1, x_len) = (out0.len(), out1.len(), x.len());
+        let rows = rows0 + rows1;
+        let need = rows * nb as usize * 34;
+        if w_len < need {
+            return Err(ModelError(format!(
+                "q8_gemv_dual_seg1: w has {w_len} bytes, need {need}"
+            )));
+        }
+        if x_len < nb as usize * 32 {
+            return Err(ModelError("q8_gemv_dual_seg1: x too short".into()));
+        }
+        let blocks = (rows * 32).div_ceil(256) as u32;
+        let mut p_w = w;
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x_len;
+        let mut p_o0 = out0.cu_deviceptr();
+        let mut p_o0l = rows0;
+        let mut p_o1 = out1.cu_deviceptr();
+        let mut p_o1l = rows1;
+        let mut p_nb = nb;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o0 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o0l as *mut usize).cast(),
+            (&mut p_o1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o1l as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv_dual_seg1, blocks, &mut params)
+    }
+
+    /// Fused HC up projection + `hc_mix_mean`.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn q8_gemv_up_mix(
+        &self,
+        gpu: &Gpu,
+        w: &DeviceBuffer<u8>,
+        lo: &DeviceBuffer<f32>,
+        xn: &DeviceBuffer<f32>,
+        mixed: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        nb: u32,
+        inv_hc: f32,
+    ) -> R<()> {
+        let (w_len, lo_len, xn_len, m_len) = (w.len(), lo.len(), xn.len(), mixed.len());
+        let need = hc_count as usize * n as usize * nb as usize * 34;
+        if w_len < need {
+            return Err(ModelError(format!(
+                "q8_gemv_up_mix: w has {w_len} bytes, need {need}"
+            )));
+        }
+        if lo_len < nb as usize * 32 {
+            return Err(ModelError("q8_gemv_up_mix: lo too short".into()));
+        }
+        if xn_len < hc_count as usize * n as usize || m_len < n as usize {
+            return Err(ModelError("q8_gemv_up_mix: bad shapes".into()));
+        }
+        let blocks = n.div_ceil(8);
+        let mut p_w = w.cu_deviceptr();
+        let mut p_wl = w_len;
+        let mut p_lo = lo.cu_deviceptr();
+        let mut p_lol = lo_len;
+        let mut p_xn = xn.cu_deviceptr();
+        let mut p_xnl = xn_len;
+        let mut p_m = mixed.cu_deviceptr();
+        let mut p_ml = m_len;
+        let mut p_n = n;
+        let mut p_c = hc_count;
+        let mut p_nb = nb;
+        let mut p_ihc = inv_hc;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_lo as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_lol as *mut usize).cast(),
+            (&mut p_xn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xnl as *mut usize).cast(),
+            (&mut p_m as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ml as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_c as *mut u32).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_ihc as *mut f32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv_up_mix, blocks, &mut params)
+    }
+
+    /// Fused shared-expert gate/up gemvs + silu multiply.
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
+    pub fn q8_gemv_gateup_silu(
+        &self,
+        gpu: &Gpu,
+        wg: &DeviceBuffer<u8>,
+        wu: &DeviceBuffer<u8>,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+    ) -> R<()> {
+        let (wg_len, wu_len, x_len, rows) = (wg.len(), wu.len(), x.len(), out.len());
+        let need = rows * nb as usize * 34;
+        if wg_len < need || wu_len < need {
+            return Err(ModelError("q8_gemv_gateup_silu: weights too short".into()));
+        }
+        if x_len < nb as usize * 32 {
+            return Err(ModelError("q8_gemv_gateup_silu: x too short".into()));
+        }
+        let seg = q8_seg(rows, nb as usize) as u32;
+        let blocks = (rows * seg as usize * 32).div_ceil(256) as u32;
+        let mut p_wg = wg.cu_deviceptr();
+        let mut p_wgl = wg_len;
+        let mut p_wu = wu.cu_deviceptr();
+        let mut p_wul = wu_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x_len;
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = rows;
+        let mut p_nb = nb;
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_wg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wgl as *mut usize).cast(),
+            (&mut p_wu as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wul as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv_gateup_silu, blocks, &mut params)
     }
 
     /// Q5_K dequant gemv (256-element super-blocks of 176 bytes).
@@ -1960,6 +2189,7 @@ impl NvKernels {
     /// State-driven indexer scoring for captured graphs: fixed grid over the
     /// whole scores buffer, block count derived from state on device.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // ABI wrapper
     pub fn indexer_score_state(
         &self,
         gpu: &Gpu,
@@ -1983,7 +2213,12 @@ impl NvKernels {
         {
             return Err(ModelError("indexer_score_state: bad shapes".into()));
         }
-        let grid = scores.len().div_ceil(BLOCK as usize) as u32;
+        let max_blocks = scores.len();
+        let grid = max_blocks
+            .div_ceil(32)
+            .min(256)
+            .max(max_blocks.div_ceil(BLOCK as usize))
+            .max(1) as u32;
         let mut p_b = blocks.cu_deviceptr();
         let mut p_bl = blocks.len();
         let mut p_q = q_idx.cu_deviceptr();

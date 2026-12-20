@@ -692,6 +692,67 @@ for demand uploads (expert cache misses/PCIe latency), `indexer_score_state`
 the small Q8 projection launches and reducing MoE upload wait latency; the MTP
 follow-up remains the path to the 200-235 tok/s headline target.
 
+### Phase 6 follow-up 2 (decode q8 fusion, router warp top-k, indexer spread)
+
+Non-MTP decode kernel profile after follow-up 1: `q8_gemv` 4.50 ms/token over
+553 launches, `moe_wait` 3.47, select V 1.02 (now 0.49 after host row/scale
+preload), router top-k 0.56, indexer score 0.49, MoE experts ~2.0, GDN
+recurrence 0.28. The next round removed launches and short-kernel latency:
+
+- **Fused Q8 launches** (all arithmetic bit-identical to the previous kernels,
+  verified by new kernel test `q8_gemv_fusions_match_separate`):
+  - `q8_gemv_dual`: one launch over a contiguous row stack `[out0 | out1]`,
+    preserving each part's original `seg`, block layout and reduction order;
+    optional `silu(v*scale)` folded into `out0`. Used for HC down+inject+silu
+    (80/81 HC mixes; 2 launches remain per mix) and GDN beta+alpha.
+  - `q8_gemv_dual_seg1`: specialized seg=1 contiguous pair for GDN qkv+z
+    (`attn_qkv_gate` merged rows).
+  - `q8_gemv_up_mix`: one warp per embedding element computes the 4 HC gate
+    rows and their sigmoid mix in one pass, without materialising the `hc_dim`
+    gate buffer (replaces HC up + `hc_mix_mean`; also used by final HC mix).
+  - `q8_gemv_gateup_silu`: shared-expert gate/up dot products plus
+    `silu(gate)*up` in one launch (replaces 3 launches).
+  - Per-layer q8 launches dropped from ~19 to ~9; total graph nodes per token
+    from ~1636 to ~1255 before router/indexer changes.
+- **Router top-k warp-only:** `moe_router_topk` now uses one 32-thread warp,
+  each lane holding 8 candidates (registers), and k rounds of warp-shuffle
+  argmax + `shuffle_sync` winner broadcast + per-lane dead bitmask; no
+  `sync_threads` barriers. Selection order/weights bit-identical to CPU in
+  `moe_step_matches_cpu`; router kernel cost ~0.56 -> ~0.1 ms/token.
+- **Indexer decode score spread:** `indexer_score_state` keeps the exact
+  sequential per-block dot order but maps threads column-major over a fixed
+  grid derived from `scores.len()` (`t = block + tid*grid`, grid =
+  `ceil(max/32).min(256).max(ceil(max/256))`), spreading a 1k-block context
+  from 4 SMs to ~32-256 blocks. The kernel still reads `state[DS_POS]` for the
+  current block count. Indexer score phase core time dropped substantially
+  with zero arithmetic change (`nvidia_kernels` state indexer test still
+  bit-equal to scalar; `nvidia_prefill` long rms stayed 1.504e-1).
+- **Graph-capture constraint found:** select decode uses CUDA segment graphs
+  replayed across tokens, so kernel arguments and grid dimensions are baked at
+  capture time. Passing host `pos+1` into `indexer_score_state` froze the score
+  block count at capture (long prefill vs per-token test rms rose to 0.247
+  while argmax still matched); fixing it to state-driven `nb` + capacity-fixed
+  grid restored 0.1504.
+- **Uploader findings (no code change):** `WORKERS=8` and `--expert-prefill
+  off` were both neutral/slightly worse at ctx262k (~76-77 tok/s pre-fusion),
+  so the remaining `moe_wait` (~3.5 ms/token, concentrated in ~8 layers with
+  missed experts) is upload bandwidth/read latency bound rather than worker
+  queue depth.
+- **Measured decode** (GPU0, real 4096 prompt, greedy, `prof_real2`):
+  - ctx 8192 fp16: 82.5 -> 91.0 tok/s (100 tokens, 1.10 s)
+  - ctx 262144 int8: 77.2 -> 84.0 tok/s (60 tokens, 0.71 s)
+  - ctx 524288 int8: 76.2 -> 81.6 tok/s (60 tokens, 0.74 s)
+- **Validation:** clippy both; lib 142; `nvidia_kernels` 26 (new fusion test
+  bit-exact); `nvidia_forward` 8 incl. staging select; `nvidia_prefill` short
+  + long rms 1.504e-1; parity goldens token-exact; PTX sm_89 rebuilt.
+
+Remaining non-MTP targets before MTP: `moe_wait` upload latency (overlap
+per-expert ready inside gateup or host-side cache; workers/prefetch tuning was
+neutral), q8 shared-attention projections (~0.4 ms), select V host kernel can
+share each kv head across its 8 query heads (~0.3 ms), and further HC/GDN
+launch or kernel tuning. MTP/speculative decode remains the separate follow-up
+plan toward the 200-235 tok/s headline target.
+
 Still outstanding from Phase 5: the 4K >=5.5k and 16K/32K >=6k prefill gates
 and the 477k gate are not met yet. Main remaining gaps are attention without
 cross-token KV reuse for arbitrary QSA selections, MoE upload/cache locality

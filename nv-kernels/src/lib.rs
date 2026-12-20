@@ -218,6 +218,338 @@ pub fn q8_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, seg: u32) {
     }
 }
 
+/// Seg=1 pair of Q8_0 gemvs over one contiguous row stack, specialized for
+/// the GDN qkv+z projection (both parts have large row counts and nb=64, so
+/// the launcher's `q8_seg` is 1 for both). One warp per row, a single branch
+/// only on the output store; arithmetic matches two separate `q8_gemv` calls.
+#[kernel]
+pub fn q8_gemv_dual_seg1(
+    w: &[u8],
+    x: &[f32],
+    out0: &mut [f32],
+    out1: &mut [f32],
+    nb: u32,
+) {
+    let gid = thread::index_1d().get();
+    let wid = gid / 32;
+    let lane = gid % 32;
+    let row = wid;
+    let nb = nb as usize;
+    let rows0 = out0.len();
+    let rows = rows0 + out1.len();
+    let valid = row < rows;
+    let mut acc = 0.0f32;
+    if valid && nb > 0 {
+        let g = lane / 16;
+        let j = lane % 16;
+        let base = row * nb * 34;
+        // SAFETY: x holds at least nb*32 floats (launcher validates).
+        let xv = unsafe { core::slice::from_raw_parts(x.as_ptr() as *const F32x2, nb * 16) };
+        let nfull = nb / 2;
+        let mut p = 0;
+        while p < nfull {
+            let b = 2 * p + g;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
+            p += 1;
+        }
+        if (nb & 1) != 0 && g == 0 {
+            let b = nb - 1;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
+        }
+    }
+    let sum = warp::reduce_sum_f32(acc);
+    if valid && lane == 0 {
+        if row < rows0 {
+            out0[row] = sum;
+        } else {
+            out1[row - rows0] = sum;
+        }
+    }
+}
+
+/// Two independent Q8_0 gemvs from one launch. The weight matrix is a single
+/// contiguous row stack `[rows0 | rows1]`; each part keeps its own segmentation
+/// and block layout, so every row's reduction order and arithmetic are identical
+/// to launching `q8_gemv` separately for `out0` and `out1`. Used for the HC
+/// down+inject columns, GDN qkv+z and GDN beta+alpha pairs.
+///
+/// `silu0` applies the HC activation (`v = sum*scale0; v*sigmoid(v)`) to the
+/// first output, folding `silu_scaled` into the down gemv.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn q8_gemv_dual(
+    w: &[u8],
+    x: &[f32],
+    out0: &mut [f32],
+    out1: &mut [f32],
+    nb: u32,
+    seg0: u32,
+    seg1: u32,
+    blocks0: u32,
+    silu0: u32,
+    scale0: f32,
+) {
+    let gid = thread::index_1d().get();
+    let block = gid / 256;
+    let wb = (gid % 256) / 32;
+    let lane = gid % 32;
+    let part1 = block >= blocks0 as usize;
+    let lb = if part1 {
+        block - blocks0 as usize
+    } else {
+        block
+    };
+    let seg = if part1 { seg1 } else { seg0 } as usize;
+    let wid_local = lb * 8 + wb;
+    let row = wid_local / seg;
+    let part = wb % seg;
+    let nb = nb as usize;
+    let per = (nb + seg - 1) / seg;
+    let lo = part * per;
+    let hi = (lo + per).min(nb);
+    let out_len = if part1 { out1.len() } else { out0.len() };
+    let valid = row < out_len;
+    let w_row = if part1 { out0.len() + row } else { row };
+    let mut acc = 0.0f32;
+    if valid && lo < hi {
+        let g = lane / 16;
+        let j = lane % 16;
+        let base = w_row * nb * 34;
+        // SAFETY: x holds at least nb*32 floats (launcher validates).
+        let xv = unsafe { core::slice::from_raw_parts(x.as_ptr() as *const F32x2, nb * 16) };
+        let nfull = (hi - lo) / 2;
+        let mut p = 0;
+        while p < nfull {
+            let b = lo + 2 * p + g;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
+            p += 1;
+        }
+        if ((hi - lo) & 1) != 0 && g == 0 {
+            let b = hi - 1;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
+        }
+    }
+    let sum = warp::reduce_sum_f32(acc);
+    if seg == 1 {
+        if valid && lane == 0 {
+            let val = if !part1 && silu0 != 0 {
+                let v = sum * scale0;
+                v * (1.0 / (1.0 + (-v).exp()))
+            } else {
+                sum
+            };
+            if part1 {
+                out1[row] = val;
+            } else {
+                out0[row] = val;
+            }
+        }
+        return;
+    }
+    static mut SLOT: SharedArray<f32, 8> = SharedArray::UNINIT;
+    if lane == 0 {
+        unsafe { SLOT[wb] = if valid { sum } else { 0.0 } };
+    }
+    thread::sync_threads();
+    if part == 0 && valid && lane == 0 {
+        let mut t = 0.0f32;
+        let mut i = 0;
+        while i < seg {
+            t += unsafe { SLOT[wb + i] };
+            i += 1;
+        }
+        let val = if !part1 && silu0 != 0 {
+            let v = t * scale0;
+            v * (1.0 / (1.0 + (-v).exp()))
+        } else {
+            t
+        };
+        if part1 {
+            out1[row] = val;
+        } else {
+            out0[row] = val;
+        }
+    }
+}
+
+/// Fused HC up projection + `hc_mix_mean`: one warp per embedding element
+/// computes the `hc_count` gate dot products (same 1-warp-per-row Q8_0 order as
+/// `q8_gemv` with seg=1) and immediately reduces them with `xn` into `mixed`.
+/// Avoids writing and re-reading the `hc_dim` gate buffer and removes one launch
+/// per HC mix.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn q8_gemv_up_mix(
+    w: &[u8],
+    lo: &[f32],
+    xn: &[f32],
+    mixed: &mut [f32],
+    n: u32,
+    hc_count: u32,
+    nb: u32,
+    inv_hc: f32,
+) {
+    let gid = thread::index_1d().get();
+    let wid = gid / 32;
+    let lane = (gid % 32) as usize;
+    let e = wid;
+    let n = n as usize;
+    if e >= n {
+        return;
+    }
+    let nb = nb as usize;
+    // SAFETY: lo holds at least nb*32 floats (launcher validates).
+    let xv = unsafe { core::slice::from_raw_parts(lo.as_ptr() as *const F32x2, nb * 16) };
+    let g0 = lane / 16;
+    let j = lane % 16;
+    let nfull = nb / 2;
+    let mut s = 0.0f32;
+    let mut c = 0;
+    while c < hc_count as usize {
+        let row = c * n + e;
+        let base = row * nb * 34;
+        let mut acc = 0.0f32;
+        let mut p = 0;
+        while p < nfull {
+            let b = 2 * p + g0;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
+            p += 1;
+        }
+        if (nb & 1) != 0 && g0 == 0 {
+            let b = nb - 1;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let xq = xv[b * 16 + j].to_array();
+            acc += (q & 0xff) as u8 as i8 as f32 * d * xq[0];
+            acc += (q >> 8) as u8 as i8 as f32 * d * xq[1];
+        }
+        let gate = warp::reduce_sum_f32(acc);
+        s += unsafe { xn[row] } * (1.0 / (1.0 + (-gate).exp()));
+        c += 1;
+    }
+    if lane == 0 {
+        mixed[e] = s * inv_hc;
+    }
+}
+
+/// Fused shared-expert gate/up projections + silu multiply: same row/block
+/// arithmetic as two `q8_gemv` calls with `out = silu(gate) * up`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn q8_gemv_gateup_silu(
+    wg: &[u8],
+    wu: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    nb: u32,
+    seg: u32,
+) {
+    let gid = thread::index_1d().get();
+    let wid = gid / 32;
+    let lane = (gid % 32) as usize;
+    let seg = seg.max(1).min(8) as usize;
+    let wb = wid % 8;
+    let row = wid / seg;
+    let part = wb % seg;
+    let nb = nb as usize;
+    let per = (nb + seg - 1) / seg;
+    let lo = part * per;
+    let hi = (lo + per).min(nb);
+    let valid = row < out.len();
+    let mut accg = 0.0f32;
+    let mut accu = 0.0f32;
+    if valid && lo < hi {
+        let g = lane / 16;
+        let j = lane % 16;
+        let base = row * nb * 34;
+        // SAFETY: x holds at least nb*32 floats (launcher validates).
+        let xv = unsafe { core::slice::from_raw_parts(x.as_ptr() as *const F32x2, nb * 16) };
+        let nfull = (hi - lo) / 2;
+        let mut p = 0;
+        while p < nfull {
+            let b = lo + 2 * p + g;
+            let o = base + b * 34;
+            let xq = xv[b * 16 + j].to_array();
+            let qg = load_u16(wg, o + 2 + 2 * j);
+            let dg = f16_bits_to_f32(load_u16(wg, o));
+            accg += (qg & 0xff) as u8 as i8 as f32 * dg * xq[0];
+            accg += (qg >> 8) as u8 as i8 as f32 * dg * xq[1];
+            let qu = load_u16(wu, o + 2 + 2 * j);
+            let du = f16_bits_to_f32(load_u16(wu, o));
+            accu += (qu & 0xff) as u8 as i8 as f32 * du * xq[0];
+            accu += (qu >> 8) as u8 as i8 as f32 * du * xq[1];
+            p += 1;
+        }
+        if ((hi - lo) & 1) != 0 && g == 0 {
+            let b = hi - 1;
+            let o = base + b * 34;
+            let xq = xv[b * 16 + j].to_array();
+            let qg = load_u16(wg, o + 2 + 2 * j);
+            let dg = f16_bits_to_f32(load_u16(wg, o));
+            accg += (qg & 0xff) as u8 as i8 as f32 * dg * xq[0];
+            accg += (qg >> 8) as u8 as i8 as f32 * dg * xq[1];
+            let qu = load_u16(wu, o + 2 + 2 * j);
+            let du = f16_bits_to_f32(load_u16(wu, o));
+            accu += (qu & 0xff) as u8 as i8 as f32 * du * xq[0];
+            accu += (qu >> 8) as u8 as i8 as f32 * du * xq[1];
+        }
+    }
+    let sumg = warp::reduce_sum_f32(accg);
+    let sumu = warp::reduce_sum_f32(accu);
+    if seg == 1 {
+        if valid && lane == 0 {
+            out[row] = sumg * (1.0 / (1.0 + (-sumg).exp())) * sumu;
+        }
+        return;
+    }
+    static mut SLOTG: SharedArray<f32, 8> = SharedArray::UNINIT;
+    static mut SLOTU: SharedArray<f32, 8> = SharedArray::UNINIT;
+    if lane == 0 {
+        unsafe {
+            SLOTG[wb] = if valid { sumg } else { 0.0 };
+            SLOTU[wb] = if valid { sumu } else { 0.0 };
+        };
+    }
+    thread::sync_threads();
+    if part == 0 && valid && lane == 0 {
+        let mut tg = 0.0f32;
+        let mut tu = 0.0f32;
+        let mut i = 0;
+        while i < seg {
+            tg += unsafe { SLOTG[wb + i] };
+            tu += unsafe { SLOTU[wb + i] };
+            i += 1;
+        }
+        out[row] = tg * (1.0 / (1.0 + (-tg).exp())) * tu;
+    }
+}
+
 // ---- elementwise -------------------------------------------------------------
 
 /// IQ4_XS/IQ4_NL non-linear 4-bit codebook (mirrors dequant.rs).
@@ -1232,23 +1564,38 @@ pub fn indexer_score_state(
     n_heads: u32,
     dim: u32,
 ) {
-    let t = thread::index_1d().get();
-    if ratio == 0 {
+    let gid = thread::index_1d().get();
+    let block = gid / 256;
+    let tid = gid % 256;
+    let d = dim as usize;
+    let nh = n_heads as usize;
+    if ratio == 0 || d == 0 || nh == 0 {
         return;
     }
+    // Fixed grid chosen from the score buffer capacity, independent of the
+    // context position (segment CUDA graphs replay the same grid/args every
+    // token). Column-major thread->block mapping spreads even a short context's
+    // active blocks across ~32-256 SMs instead of concentrating them in the
+    // first few blocks; each thread still walks dims in ascending order so the
+    // arithmetic is bit-identical to the old one-thread-per-block mapping.
+    let max_blocks = scores.len();
+    if max_blocks == 0 {
+        return;
+    }
+    let grid = max_blocks
+        .div_ceil(32)
+        .min(256)
+        .max(max_blocks.div_ceil(256))
+        .max(1);
+    let t = block + tid * grid;
     let n = state[DS_POS] + 1;
-    let nb = ((n + ratio - 1) / ratio) as usize;
-    let d = dim as usize;
-    if t >= nb
-        || t >= scores.len()
-        || (t + 1) * d > blocks.len()
-        || q_idx.len() < n_heads as usize * d
-    {
+    let nb = ((n as usize) + ratio as usize - 1) / ratio as usize;
+    if t >= nb || t >= max_blocks || (t + 1) * d > blocks.len() || q_idx.len() < nh * d {
         return;
     }
     let mut score = 0.0f32;
     let mut h = 0;
-    while h < n_heads as usize {
+    while h < nh {
         let mut dot = 0.0f32;
         let mut i = 0;
         while i < d {
@@ -1777,10 +2124,10 @@ fn beats(v: f32, id: u32, bv: f32, bi: u32) -> bool {
 
 /// Router top-k + renormalisation: `sel` gets the k expert ids in descending
 /// logit order (ties -> lower id, as the CPU comparator), `weights` the
-/// renormalised probabilities clamped at 6.103515625e-5. One block of 256
-/// threads, each holding one logit; k rounds of block-wide argmax under the
-/// (value desc, id asc) order (warp shuffle folds + an 8-way merge). The
-/// order is a strict total order over distinct ids, so the parallel argmax
+/// renormalised probabilities clamped at 6.103515625e-5. One warp of 32
+/// threads, each holding 8 candidates; k rounds of warp-shuffle argmax under
+/// the (value desc, id asc) order with no block barriers. The order is a
+/// strict total order over distinct ids, so the parallel argmax
 /// yields exactly the serial selection sort's sequence. Thread 0
 /// renormalises in selection order so the fp accumulation matches the
 /// serial reference. n <= 256.
@@ -1799,84 +2146,71 @@ pub fn moe_router_topk(
     k: u32,
 ) {
     let head_value = state[DS_HEAD_BASE] + layer + 1;
-    let tid = thread::index_1d().get() % 256;
-    // this layer's slice of the per-layer selection array
-    let sbase = (layer * k) as usize;
-    let lane = warp::lane_id();
-    // each thread holds one candidate; id u32::MAX means "no candidate"
-    let mut bv = f32::NEG_INFINITY;
-    let mut bi: u32 = u32::MAX;
-    if (tid as u32) < n {
-        // SAFETY: tid < n <= logits.len() (the host launcher checks shapes)
-        bv = unsafe { logits[tid] };
-        bi = tid as u32;
+    let gid = thread::index_1d().get();
+    // one warp keeps up to 256 candidates (8 per lane) and selects k winners
+    // with warp-shuffle argmax rounds, no block barriers
+    if gid >= 32 {
+        return;
     }
-
-    static mut WV: SharedArray<f32, 8> = SharedArray::UNINIT;
-    static mut WI: SharedArray<u32, 8> = SharedArray::UNINIT;
-    static mut WIN: SharedArray<u32, 1> = SharedArray::UNINIT;
-
+    let lane = gid;
+    let sbase = (layer * k) as usize;
+    let n_us = n as usize;
     let n_sel = k as usize;
+    let mut vals = [f32::NEG_INFINITY; 8];
+    let mut r = 0;
+    while r < 8 {
+        let id = lane + 32 * r;
+        if id < n_us {
+            // SAFETY: id < n <= logits.len() (launcher validates)
+            vals[r] = unsafe { logits[id] };
+        }
+        r += 1;
+    }
+    let mut dead = 0u32;
     let mut s = 0;
     while s < n_sel {
-        // warp fold into COPIES (rv, ri): folding in place would overwrite
-        // each thread's own candidate with the warp max, destroying the
-        // candidates the next round's elimination check needs. The guard
-        // keeps out-of-range lanes on their own value regardless of shuffle
-        // semantics.
+        let mut bv = f32::NEG_INFINITY;
+        let mut bi = u32::MAX;
+        let mut br = 0usize;
+        let mut r = 0;
+        while r < 8 {
+            if (dead & (1 << r)) == 0 {
+                let id = lane + 32 * r;
+                let v = vals[r];
+                if beats(v, if id < n_us { id as u32 } else { u32::MAX }, bv, bi) {
+                    bv = v;
+                    bi = id as u32;
+                    br = r;
+                }
+            }
+            r += 1;
+        }
         let mut rv = bv;
         let mut ri = bi;
         let mut delta = 16u32;
         while delta >= 1 {
             let ov = f32::from_bits(warp::shuffle_down_sync(u32::MAX, rv.to_bits(), delta));
             let oi = warp::shuffle_down_sync(u32::MAX, ri, delta);
-            if lane + delta < 32 && beats(ov, oi, rv, ri) {
+            if (lane + delta as usize) < 32 && beats(ov, oi, rv, ri) {
                 rv = ov;
                 ri = oi;
             }
             delta /= 2;
         }
-        if lane == 0 {
-            // SAFETY: one writer per slot (lane 0 of each warp)
-            unsafe {
-                WV[tid / 32] = rv;
-                WI[tid / 32] = ri;
-            }
-        }
-        thread::sync_threads();
-        if tid == 0 {
-            let mut wv = f32::NEG_INFINITY;
-            let mut wi = u32::MAX;
-            let mut w = 0;
-            while w < 8 {
-                // SAFETY: the barrier above orders all writes; w < 8 is the array size
-                let cv = unsafe { WV[w] };
-                let ci = unsafe { WI[w] };
-                if beats(cv, ci, wv, wi) {
-                    wv = cv;
-                    wi = ci;
-                }
-                w += 1;
-            }
-            // SAFETY: single writer; s < k and sbase + s < sel.len() (host checks)
-            unsafe {
-                WIN[0] = wi;
-                sel[sbase + s] = wi;
-            }
-        }
-        thread::sync_threads();
-        // SAFETY: the barrier above orders the WIN write
-        let win = unsafe { WIN[0] };
+        let win = warp::shuffle_sync(u32::MAX, ri, 0);
         if bi == win {
-            bi = u32::MAX; // eliminate this round's winner
+            dead |= 1 << br;
         }
-        thread::sync_threads();
+        if lane == 0 {
+            // SAFETY: single writer; s < k and sbase + s < sel.len() (host checks)
+            unsafe { sel[sbase + s] = win };
+        }
         s += 1;
     }
 
     // renormalise in selection order (fp accumulation order matches the
     // serial reference)
-    if tid == 0 {
+    if lane == 0 {
         let mut wsum = 0.0f32;
         let mut q = 0;
         while q < n_sel {

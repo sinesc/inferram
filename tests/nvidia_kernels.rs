@@ -755,6 +755,252 @@ fn attention_dense_matches_cpu() {
 }
 
 #[test]
+fn q8_gemv_fusions_match_separate() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let q8_weights = |rows: usize, nb: usize, seed: u32| -> Vec<u8> {
+        let mut v = Vec::with_capacity(rows * nb * 34);
+        for r in 0..rows {
+            for b in 0..nb {
+                v.extend_from_slice(&0x2400u16.to_le_bytes());
+                for j in 0..32 {
+                    let x = hash((r * nb + b) as u32 * 32 + j as u32, seed);
+                    v.push((x & 0xff) as u8);
+                }
+            }
+        }
+        v
+    };
+    let rand_f32 = |n: usize, seed: u32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((hash(i as u32, seed) % 2000) as f32 / 1000.0) - 1.0)
+            .collect()
+    };
+    let bits_equal =
+        |a: &[f32], b: &[f32]| -> bool { a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()) };
+
+    // GDN-style seg=1 dual: two large row counts, contiguous weights.
+    let nb = 64usize;
+    let rows0 = 1024usize;
+    let rows1 = 1024usize;
+    let w0 = q8_weights(rows0, nb, 31);
+    let w1 = q8_weights(rows1, nb, 41);
+    let mut wcat = w0.clone();
+    wcat.extend_from_slice(&w1);
+    let x = rand_f32(nb * 32, 51);
+    let w0d = DeviceBuffer::from_host(&gpu.stream, &w0).expect("w0");
+    let w1d = DeviceBuffer::from_host(&gpu.stream, &w1).expect("w1");
+    let wcatd = DeviceBuffer::from_host(&gpu.stream, &wcat).expect("wcat");
+    let xd = DeviceBuffer::from_host(&gpu.stream, &x).expect("x");
+    let mut r0 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows0).expect("r0");
+    let mut r1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows1).expect("r1");
+    kernels
+        .q8_gemv(&gpu, &w0d, &xd, &mut r0, nb as u32)
+        .expect("ref0");
+    kernels
+        .q8_gemv(&gpu, &w1d, &xd, &mut r1, nb as u32)
+        .expect("ref1");
+    let mut d0 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows0).expect("d0");
+    let mut d1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows1).expect("d1");
+    kernels
+        .q8_gemv_dual_seg1_ptr(
+            &gpu,
+            wcatd.cu_deviceptr(),
+            wcatd.len(),
+            &xd,
+            &mut d0,
+            &mut d1,
+            nb as u32,
+        )
+        .expect("dual_seg1");
+    assert!(
+        bits_equal(
+            &r0.to_host_vec(&gpu.stream).expect("r0h"),
+            &d0.to_host_vec(&gpu.stream).expect("d0h")
+        ),
+        "dual_seg1 out0 not bit-exact"
+    );
+    assert!(
+        bits_equal(
+            &r1.to_host_vec(&gpu.stream).expect("r1h"),
+            &d1.to_host_vec(&gpu.stream).expect("d1h")
+        ),
+        "dual_seg1 out1 not bit-exact"
+    );
+
+    // HC-style dual: part0 seg=4 + silu*0.25, part1 seg=8, shared x.
+    let nb = 256usize;
+    let rows0 = 256usize;
+    let rows1 = 4usize;
+    let w0 = q8_weights(rows0, nb, 11);
+    let w1 = q8_weights(rows1, nb, 22);
+    let mut wcat = w0.clone();
+    wcat.extend_from_slice(&w1);
+    let x = rand_f32(nb * 32, 33);
+    let w0d = DeviceBuffer::from_host(&gpu.stream, &w0).expect("w0");
+    let w1d = DeviceBuffer::from_host(&gpu.stream, &w1).expect("w1");
+    let wcatd = DeviceBuffer::from_host(&gpu.stream, &wcat).expect("wcat");
+    let xd = DeviceBuffer::from_host(&gpu.stream, &x).expect("x");
+    let mut r0 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows0).expect("r0");
+    let mut r1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows1).expect("r1");
+    kernels
+        .q8_gemv(&gpu, &w0d, &xd, &mut r0, nb as u32)
+        .expect("ref0");
+    kernels.silu_scaled(&gpu, &mut r0, 0.25).expect("silu");
+    kernels
+        .q8_gemv(&gpu, &w1d, &xd, &mut r1, nb as u32)
+        .expect("ref1");
+    let mut d0 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows0).expect("d0");
+    let mut d1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows1).expect("d1");
+    kernels
+        .q8_gemv_dual_ptr(
+            &gpu,
+            wcatd.cu_deviceptr(),
+            wcatd.len(),
+            &xd,
+            &mut d0,
+            &mut d1,
+            nb as u32,
+            true,
+            0.25,
+        )
+        .expect("dual");
+    let r0h = r0.to_host_vec(&gpu.stream).expect("d2h r0");
+    let r1h = r1.to_host_vec(&gpu.stream).expect("d2h r1");
+    let d0h = d0.to_host_vec(&gpu.stream).expect("d2h d0");
+    let d1h = d1.to_host_vec(&gpu.stream).expect("d2h d1");
+    assert!(bits_equal(&r0h, &d0h), "dual part0/silu not bit-exact");
+    assert!(bits_equal(&r1h, &d1h), "dual part1 not bit-exact");
+
+    // GDN-style dual: equal seg=8, two outputs.
+    let nb = 64usize;
+    let rows0 = 32usize;
+    let rows1 = 32usize;
+    let w0 = q8_weights(rows0, nb, 44);
+    let w1 = q8_weights(rows1, nb, 55);
+    let mut wcat = w0.clone();
+    wcat.extend_from_slice(&w1);
+    let x = rand_f32(nb * 32, 66);
+    let w0d = DeviceBuffer::from_host(&gpu.stream, &w0).expect("w0");
+    let w1d = DeviceBuffer::from_host(&gpu.stream, &w1).expect("w1");
+    let wcatd = DeviceBuffer::from_host(&gpu.stream, &wcat).expect("wcat");
+    let xd = DeviceBuffer::from_host(&gpu.stream, &x).expect("x");
+    let mut r0 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows0).expect("r0");
+    let mut r1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows1).expect("r1");
+    kernels
+        .q8_gemv(&gpu, &w0d, &xd, &mut r0, nb as u32)
+        .expect("ref0");
+    kernels
+        .q8_gemv(&gpu, &w1d, &xd, &mut r1, nb as u32)
+        .expect("ref1");
+    let mut d0 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows0).expect("d0");
+    let mut d1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows1).expect("d1");
+    kernels
+        .q8_gemv_dual_ptr(
+            &gpu,
+            wcatd.cu_deviceptr(),
+            wcatd.len(),
+            &xd,
+            &mut d0,
+            &mut d1,
+            nb as u32,
+            false,
+            0.0,
+        )
+        .expect("dual2");
+    assert!(bits_equal(
+        &r0.to_host_vec(&gpu.stream).expect("r0h"),
+        &d0.to_host_vec(&gpu.stream).expect("d0h")
+    ));
+    assert!(bits_equal(
+        &r1.to_host_vec(&gpu.stream).expect("r1h"),
+        &d1.to_host_vec(&gpu.stream).expect("d1h")
+    ));
+
+    // HC up projection + hc_mix_mean.
+    let n = 2048usize;
+    let hc = 4usize;
+    let nb = 8usize;
+    let w = q8_weights(hc * n, nb, 77);
+    let lo = rand_f32(nb * 32, 88);
+    let xn = rand_f32(hc * n, 99);
+    let wd = DeviceBuffer::from_host(&gpu.stream, &w).expect("w");
+    let lod = DeviceBuffer::from_host(&gpu.stream, &lo).expect("lo");
+    let xnd = DeviceBuffer::from_host(&gpu.stream, &xn).expect("xn");
+    let mut gate = DeviceBuffer::<f32>::zeroed(&gpu.stream, hc * n).expect("gate");
+    kernels
+        .q8_gemv(&gpu, &wd, &lod, &mut gate, nb as u32)
+        .expect("up");
+    let mut ref_m = DeviceBuffer::<f32>::zeroed(&gpu.stream, n).expect("refm");
+    kernels
+        .hc_mix_mean(&gpu, &xnd, &gate, &mut ref_m, n as u32, hc as u32, 0.25)
+        .expect("mix");
+    let mut fused_m = DeviceBuffer::<f32>::zeroed(&gpu.stream, n).expect("fusedm");
+    kernels
+        .q8_gemv_up_mix(
+            &gpu,
+            &wd,
+            &lod,
+            &xnd,
+            &mut fused_m,
+            n as u32,
+            hc as u32,
+            nb as u32,
+            0.25,
+        )
+        .expect("upmix");
+    assert!(
+        bits_equal(
+            &ref_m.to_host_vec(&gpu.stream).expect("refmh"),
+            &fused_m.to_host_vec(&gpu.stream).expect("fusedmh")
+        ),
+        "up_mix not bit-exact"
+    );
+
+    // Shared expert gate/up + silu multiply.
+    let rows = 512usize;
+    let nb = 64usize;
+    let wg = q8_weights(rows, nb, 111);
+    let wu = q8_weights(rows, nb, 122);
+    let x = rand_f32(nb * 32, 133);
+    let wgd = DeviceBuffer::from_host(&gpu.stream, &wg).expect("wg");
+    let wud = DeviceBuffer::from_host(&gpu.stream, &wu).expect("wu");
+    let xd = DeviceBuffer::from_host(&gpu.stream, &x).expect("x");
+    let mut g = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows).expect("g");
+    let mut u = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows).expect("u");
+    kernels
+        .q8_gemv(&gpu, &wgd, &xd, &mut g, nb as u32)
+        .expect("gate");
+    kernels
+        .q8_gemv(&gpu, &wud, &xd, &mut u, nb as u32)
+        .expect("up");
+    kernels.silu_mul(&gpu, &mut g, &u).expect("silu_mul");
+    let mut fused = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows).expect("fused");
+    kernels
+        .q8_gemv_gateup_silu(&gpu, &wgd, &wud, &xd, &mut fused, nb as u32)
+        .expect("gateup");
+    assert!(
+        bits_equal(
+            &g.to_host_vec(&gpu.stream).expect("gh"),
+            &fused.to_host_vec(&gpu.stream).expect("fh")
+        ),
+        "gateup_silu not bit-exact"
+    );
+    eprintln!("PASS q8_gemv_fusions_match_separate");
+}
+
+#[test]
 fn attention_select_chunks_match_dense() {
     if skip_msg() {
         return;
