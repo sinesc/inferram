@@ -286,6 +286,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
+    let mut expert_host_arena = inferram::backend::LoadOpts::default().expert_host_arena;
     let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
     let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
 
@@ -341,6 +342,14 @@ fn cmd_forward(args: &[String]) -> ExitCode {
                 Some("off") | Some("0") => expert_prefill = false,
                 _ => {
                     eprintln!("ERROR: --expert-prefill expects on or off");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--expert-host-arena" => match next(&mut i).as_deref() {
+                Some("auto") | Some("on") | Some("1") => expert_host_arena = true,
+                Some("off") | Some("0") => expert_host_arena = false,
+                _ => {
+                    eprintln!("ERROR: --expert-host-arena expects auto or off");
                     return ExitCode::FAILURE;
                 }
             },
@@ -409,6 +418,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
             vram_reserve_mib,
             expert_profile: expert_profile.clone(),
             expert_prefill,
+            expert_host_arena,
             kv_cache: kv_cache_opt,
             kv_resident,
             spec: 0,
@@ -537,6 +547,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
+    let mut expert_host_arena = inferram::backend::LoadOpts::default().expert_host_arena;
     let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
     let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
     let mut spec: usize = inferram::backend::LoadOpts::default().spec;
@@ -656,6 +667,14 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--expert-host-arena" => match next(&mut i).as_deref() {
+                Some("auto") | Some("on") | Some("1") => expert_host_arena = true,
+                Some("off") | Some("0") => expert_host_arena = false,
+                _ => {
+                    eprintln!("ERROR: --expert-host-arena expects auto or off");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--kv-cache" => {
                 match next(&mut i).and_then(|s| inferram::backend::nvidia::kv::KvCache::parse(&s)) {
                     Some(v) => kv_cache_opt = v,
@@ -733,6 +752,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             vram_reserve_mib,
             expert_profile: expert_profile.clone(),
             expert_prefill,
+            expert_host_arena,
             kv_cache: kv_cache_opt,
             kv_resident,
             spec,
@@ -1046,6 +1066,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut vram_reserve_mib = inferram::backend::LoadOpts::default().vram_reserve_mib;
     let mut expert_profile = inferram::backend::LoadOpts::default().expert_profile;
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
+    let mut expert_host_arena = inferram::backend::LoadOpts::default().expert_host_arena;
     let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
     let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
     let mut spec: usize = inferram::backend::LoadOpts::default().spec;
@@ -1124,6 +1145,14 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 Some("off") | Some("0") => expert_prefill = false,
                 _ => {
                     eprintln!("ERROR: --expert-prefill expects on or off");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--expert-host-arena" => match next(&mut i).as_deref() {
+                Some("auto") | Some("on") | Some("1") => expert_host_arena = true,
+                Some("off") | Some("0") => expert_host_arena = false,
+                _ => {
+                    eprintln!("ERROR: --expert-host-arena expects auto or off");
                     return ExitCode::FAILURE;
                 }
             },
@@ -1254,6 +1283,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             vram_reserve_mib,
             expert_profile: expert_profile.clone(),
             expert_prefill,
+            expert_host_arena,
             kv_cache: kv_cache_opt,
             kv_resident,
             spec,

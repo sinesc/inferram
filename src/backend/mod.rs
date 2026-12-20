@@ -138,6 +138,10 @@ pub struct LoadOpts {
     pub expert_profile: Option<String>,
     /// Stream profile-ranked experts into VRAM during decode (nvidia only).
     pub expert_prefill: bool,
+    /// Load every expert part into one stable pinned host allocation at model
+    /// open (nvidia only). `auto` semantics: enabled when it fits host RAM,
+    /// file-backed uploads otherwise.
+    pub expert_host_arena: bool,
     /// KV cache format selection (nvidia only); auto = fp16 device-only, int8 host-backed.
     pub kv_cache: crate::backend::nvidia::kv::KvCache,
     /// KV cells kept in the VRAM ring per full-attention layer (nvidia only).
@@ -153,6 +157,7 @@ impl Default for LoadOpts {
             vram_reserve_mib: 512,
             expert_profile: None,
             expert_prefill: true,
+            expert_host_arena: true,
             kv_cache: crate::backend::nvidia::kv::KvCache::Auto,
             kv_resident: crate::backend::nvidia::kv::DEFAULT_KV_RESIDENT,
             spec: 0,

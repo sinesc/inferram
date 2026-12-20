@@ -28,6 +28,8 @@ which GPU the `nvidia` backend uses, e.g. `CUDA_VISIBLE_DEVICES=1`.
 | `INFERRAM_CUBLAS=0` | Disable the dynamically loaded cuBLAS prompt GEMMs (BF16 dense projections and F32 router) and use the custom kernels (A/B and fallback aid). |
 | `INFERRAM_SEED=<N>` | Default RNG seed for `serve` (reproducibility hook; default `0`). A per-request `seed` field still overrides it. There is deliberately no `--seed` CLI flag. |
 | `INFERRAM_NVIDIA_NOWAIT=1` | Skip the MoE wait budget in the expert cache (debug). |
+| `INFERRAM_ARENA_HEADROOM_MIB=<N>` | Host-RAM headroom kept free by the expert host arena preflight (default 4096). Lower it to force the arena onto a roomy machine for A/B measurements; the user-facing knob is `--expert-host-arena`. |
+| `INFERRAM_UPLOAD_WORKERS=<N>` | Expert upload worker threads (default 4, clamp 1..16). With the host arena the workers only issue pinned copies, so the ideal count depends on the PCIe link; A/B it here. |
 
 ## Performance tuning (advanced, nvidia backend)
 

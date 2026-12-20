@@ -30,6 +30,12 @@ pub struct LruCache<K: Ord + Clone + std::hash::Hash, V> {
     order: BTreeSet<(u64, u64, K)>,
     size_of: fn(&V) -> usize,
     stats: CacheStats,
+    /// keys that eviction must never pick (profile-protected prefix; see the
+    /// strata-parity plan P11 phase 1.2). Protection says *eviction* skips
+    /// them; it does not restrict what can be inserted.
+    protected: std::collections::HashSet<K>,
+    /// resident entries whose key is protected (maintained incrementally)
+    prot_len: usize,
 }
 
 impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
@@ -42,6 +48,8 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
             order: BTreeSet::new(),
             size_of,
             stats: CacheStats::default(),
+            protected: std::collections::HashSet::new(),
+            prot_len: 0,
         }
     }
 
@@ -97,6 +105,9 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         }
         let sz = (self.size_of)(&v);
         self.tick += 1;
+        if self.protected.contains(&k) {
+            self.prot_len += 1;
+        }
         self.entries.insert(k.clone(), (v, sz, self.tick, prio));
         self.order.insert((prio, self.tick, k.clone()));
         self.used_bytes += sz;
@@ -113,6 +124,9 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         if let Some((v, sz, tick, prio)) = self.entries.remove(k) {
             self.used_bytes -= sz;
             self.order.remove(&(prio, tick, k.clone()));
+            if self.protected.contains(k) {
+                self.prot_len -= 1;
+            }
             return Some(v);
         }
         None
@@ -125,9 +139,48 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
         let (v, sz, _, _) = self.entries.remove(&key)?;
         self.used_bytes -= sz;
         self.order.remove(&(prio, t, key.clone()));
+        if self.protected.contains(&key) {
+            self.prot_len -= 1;
+        }
         self.stats.evictions += 1;
         self.stats.evicted_bytes += sz as u64;
         Some((key, v))
+    }
+
+    /// Evict the coldest entries from one pool: protected entries when
+    /// `want_protected`, otherwise unprotected, skipping `excluded`/`extra`.
+    fn evict_pool(
+        &mut self,
+        n: usize,
+        want_protected: bool,
+        excluded: &[K],
+        extra: &[K],
+    ) -> Vec<(K, V)> {
+        let mut out = Vec::with_capacity(n.min(self.entries.len()));
+        while out.len() < n {
+            let victim = self
+                .order
+                .iter()
+                .find(|(_, _, k)| {
+                    self.protected.contains(k) == want_protected
+                        && !excluded.contains(k)
+                        && !extra.contains(k)
+                })
+                .cloned();
+            let Some((prio, t, key)) = victim else { break };
+            let Some((v, sz, _, _)) = self.entries.remove(&key) else {
+                break;
+            };
+            self.used_bytes -= sz;
+            self.order.remove(&(prio, t, key.clone()));
+            if self.protected.contains(&key) {
+                self.prot_len -= 1;
+            }
+            self.stats.evictions += 1;
+            self.stats.evicted_bytes += sz as u64;
+            out.push((key, v));
+        }
+        out
     }
 
     /// Evict the lowest-priority entry, oldest first within a priority class.
@@ -191,6 +244,70 @@ impl<K: Ord + Clone + std::hash::Hash, V> LruCache<K, V> {
     /// decide whether a candidate is worth uploading at all).
     pub fn coldest(&self) -> Option<u64> {
         self.order.iter().next().map(|(p, _, _)| *p)
+    }
+
+    /// Install the protected key set (recomputing the resident-protected
+    /// count). Entries already resident under a protected key count toward
+    /// `prot_len` immediately.
+    pub fn set_protected(&mut self, ids: impl IntoIterator<Item = K>) {
+        self.protected = ids.into_iter().collect();
+        self.prot_len = self
+            .entries
+            .keys()
+            .filter(|k| self.protected.contains(k))
+            .count();
+    }
+
+    /// Drop all protection (explicit cache resize; see `set_slot_capacity`).
+    pub fn clear_protection(&mut self) {
+        self.protected.clear();
+        self.prot_len = 0;
+    }
+
+    pub fn is_protected(&self, k: &K) -> bool {
+        self.protected.contains(k)
+    }
+
+    /// Resident entries whose key is protected.
+    pub fn prot_len(&self) -> usize {
+        self.prot_len
+    }
+
+    /// Priority of the coldest *unprotected* resident entry not in
+    /// `excluded`/`extra` - the scratch-pool victim probe.
+    pub fn coldest_unprotected_except(&self, excluded: &[K], extra: &[K]) -> Option<u64> {
+        self.order
+            .iter()
+            .find(|(_, _, k)| {
+                !self.protected.contains(k) && !excluded.contains(k) && !extra.contains(k)
+            })
+            .map(|(p, _, _)| *p)
+    }
+
+    /// Evict up to `n` coldest unprotected entries, skipping `excluded` and
+    /// `extra`.
+    pub fn evict_coldest_unprotected(
+        &mut self,
+        n: usize,
+        excluded: &[K],
+        extra: &[K],
+    ) -> Vec<(K, V)> {
+        self.evict_pool(n, false, excluded, extra)
+    }
+
+    /// Priority of the coldest *protected* resident entry not in `excluded`.
+    pub fn coldest_protected_except(&self, excluded: &[K]) -> Option<u64> {
+        self.order
+            .iter()
+            .find(|(_, _, k)| self.protected.contains(k) && !excluded.contains(k))
+            .map(|(p, _, _)| *p)
+    }
+
+    /// Evict up to `n` coldest protected entries, skipping `excluded`. Used
+    /// when a newly protected expert needs a slot that another (colder)
+    /// protected resident holds.
+    pub fn evict_coldest_protected(&mut self, n: usize, excluded: &[K]) -> Vec<(K, V)> {
+        self.evict_pool(n, true, excluded, &[])
     }
 
     /// Keys currently resident, for the prefill diff (what must be loaded).
@@ -512,5 +629,79 @@ mod tests {
         assert_eq!(c.evict_coldest(8).len(), 1);
         assert!(c.evict_coldest(4).is_empty());
         assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn protected_entries_survive_a_scratch_flood() {
+        // partition: keys 1..3 protected, the cache keeps getting hammered by
+        // cold newcomers that may only evict unprotected entries
+        let mut c = LruCache::<u32, Vec<u8>>::new(30, |v| v.len());
+        c.insert(1, vec![0; 10], 90);
+        c.insert(2, vec![0; 10], 80);
+        c.insert(3, vec![0; 10], 70);
+        c.set_protected([1, 2, 3]);
+        assert_eq!(c.prot_len(), 3);
+        // unprotected pool is empty: a cold flood evicts nothing
+        let ev = c.evict_coldest_unprotected(2, &[0; 0], &[0; 0]);
+        assert!(ev.is_empty(), "protected entries must never be victims");
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.coldest_unprotected_except(&[], &[]), None);
+        // a new unprotected insert is its own victim (all residents protected)
+        let ev = c.insert(4, vec![9; 10], 5);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, 4);
+        assert!(c.peek(&1).is_some() && c.peek(&2).is_some() && c.peek(&3).is_some());
+        // once one scratch entry lives, *it* is the eviction target
+        c.insert(5, vec![0; 10], 60); // evicts itself? cap 30: 3 protected + 1 = 40 > 30
+                                      // the cap forces an eviction; protected are skipped, so either 5 goes
+                                      // or ... with equal recency the only unprotected candidate is 5 itself
+        assert!(c.peek(&5).is_none());
+        let ev = c.insert(6, vec![0; 10], 65);
+        // 6 outranks nothing unprotected; cache is 3 protected + possibly 6
+        // self-evicted. The invariant that matters: 1..3 stay.
+        assert_eq!(ev.iter().filter(|(k, _)| *k <= 3).count(), 0);
+        assert!(c.peek(&1).is_some() && c.peek(&2).is_some() && c.peek(&3).is_some());
+    }
+
+    #[test]
+    fn protected_pool_evicts_within_the_pool_only() {
+        let mut c = LruCache::<u32, Vec<u8>>::new(40, |v| v.len());
+        c.insert(1, vec![0; 10], 10);
+        c.insert(2, vec![0; 10], 20);
+        c.set_protected([1, 2]);
+        c.insert(3, vec![0; 10], 5); // unprotected
+        c.insert(4, vec![0; 10], 6); // unprotected, fits (4 slots x 10 = 40)
+        assert_eq!(c.prot_len(), 2);
+        // a hotter protected newcomer displaces the coldest protected only
+        let ev = c.evict_coldest_protected(1, &[0; 0]);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, 1, "key 1 is the coldest protected");
+        assert_eq!(c.prot_len(), 1);
+        assert!(c.peek(&3).is_some() && c.peek(&4).is_some());
+        // unprotected eviction never touches the remaining protected entry
+        let ev = c.evict_coldest_unprotected(3, &[0; 0], &[0; 0]);
+        assert_eq!(ev.iter().map(|(k, _)| *k).collect::<Vec<_>>(), vec![3, 4]);
+        assert!(c.peek(&2).is_some());
+        // clear_protection restores plain LRU behaviour
+        c.clear_protection();
+        assert_eq!(c.prot_len(), 0);
+        let ev = c.evict_coldest(1);
+        assert_eq!(ev[0].0, 2);
+    }
+
+    #[test]
+    fn prot_len_tracks_residency_across_insert_and_remove() {
+        let mut c = LruCache::<u32, Vec<u8>>::new(100, |v| v.len());
+        c.set_protected([1, 2, 3]);
+        assert_eq!(c.prot_len(), 0);
+        c.insert(1, vec![0; 10], 5);
+        assert_eq!(c.prot_len(), 1);
+        c.insert(4, vec![0; 10], 5); // unprotected
+        assert_eq!(c.prot_len(), 1);
+        // replacing a protected key keeps the count at 1
+        c.insert(1, vec![1; 10], 7);
+        assert_eq!(c.prot_len(), 1);
+        c.evict_coldest(2); // evicts by priority: 4(5) then 1(7)
+        assert_eq!(c.prot_len(), 0);
     }
 }

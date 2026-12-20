@@ -55,8 +55,13 @@ use crate::backend::R;
 /// One expert upload: where its bytes come from and where they go.
 pub struct Job {
     pub key: (u32, u32),
-    /// `(file offset, length)` in `EXPERT_TENSORS` order: gate, up, down
-    pub parts: [(u64, usize); 3],
+    /// Source pointer per part in `EXPERT_TENSORS` order: a stable pinned
+    /// address inside the host expert arena (0 when there is no arena).
+    pub src: [usize; 3],
+    /// byte length per part
+    pub len: [usize; 3],
+    /// fallback file offset per part, used when `src[i] == 0`
+    pub off: [u64; 3],
     /// device addresses of the three slab slots this expert was given
     pub dst: [u64; 3],
     /// device address of this expert's 24-byte slot-table entry
@@ -79,6 +84,11 @@ pub struct Ctx {
     pub file: Arc<File>,
     /// bytes read from the file into pinned staging (diagnostics)
     pub staged: AtomicU64,
+    /// bytes copied straight from the host arena, bypassing file reads
+    pub arena_bytes: AtomicU64,
+    /// jobs served from the arena vs from the file (diagnostics)
+    pub arena_jobs: AtomicU64,
+    pub file_jobs: AtomicU64,
     /// worker host time, ns: how long the workers are busy, which is time the
     /// decode thread is no longer spending
     pub busy_ns: AtomicU64,
@@ -94,6 +104,9 @@ impl Ctx {
             gpu,
             file: Arc::new(file),
             staged: AtomicU64::new(0),
+            arena_bytes: AtomicU64::new(0),
+            arena_jobs: AtomicU64::new(0),
+            file_jobs: AtomicU64::new(0),
             busy_ns: AtomicU64::new(0),
             done: AtomicU64::new(0),
             fails: AtomicU64::new(0),
@@ -164,8 +177,16 @@ pub struct Uploader {
 /// Worker count. The reads and the copy issues are cheap and mostly wait on the
 /// link, so a few workers overlap them; the machine has 16 cores and decode needs
 /// one. More workers also shorten a layer's demand wait, since its misses are
-/// fetched in parallel (see `NvWeights::post_expert`).
-const WORKERS: usize = 4;
+/// fetched in parallel (see `NvWeights::post_expert`). With the host arena the
+/// workers only issue pinned copies, so the right count is a link property -
+/// `INFERRAM_UPLOAD_WORKERS` lets benchmarks A/B it (dev/doc/env-vars.md).
+fn workers() -> usize {
+    std::env::var("INFERRAM_UPLOAD_WORKERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
 /// Pinned ring slots per worker: 8 x ~896 KiB in flight per worker, which the x16
 /// link drains in a few hundred microseconds, so a worker rarely waits to recycle.
 const SLOTS: usize = 8;
@@ -189,7 +210,7 @@ impl Uploader {
             ctx,
             threads: Mutex::new(Vec::new()),
         };
-        for i in 0..WORKERS {
+        for i in 0..workers() {
             let (ctx, st, work, made) = (
                 me.ctx.clone(),
                 me.st.clone(),
@@ -361,13 +382,17 @@ impl Uploader {
         }
     }
 
-    /// (MiB staged, worker busy ms, jobs done, jobs failed)
-    pub fn stats(&self) -> (u64, f64, u64, u64) {
+    /// (MiB staged from file, MiB copied from arena, worker busy ms, jobs
+    /// done, jobs failed, arena jobs, file jobs)
+    pub fn stats(&self) -> (u64, u64, f64, u64, u64, u64, u64) {
         (
             self.ctx.staged.load(Ordering::Relaxed) / (1024 * 1024),
+            self.ctx.arena_bytes.load(Ordering::Relaxed) / (1024 * 1024),
             self.ctx.busy_ns.load(Ordering::Relaxed) as f64 / 1e6,
             self.ctx.done.load(Ordering::Relaxed),
             self.ctx.fails.load(Ordering::Relaxed),
+            self.ctx.arena_jobs.load(Ordering::Relaxed),
+            self.ctx.file_jobs.load(Ordering::Relaxed),
         )
     }
 }
@@ -399,8 +424,9 @@ fn worker(
         }
     }
     if ring.is_empty() {
-        eprintln!("nvidia: expert upload staging unavailable, prefill disabled");
-        return;
+        // Not fatal: arena-sourced jobs copy straight from the host arena
+        // and need no staging slot. Only the file fallback is unusable.
+        eprintln!("nvidia: expert upload staging unavailable, file-backed uploads disabled");
     }
     let mut rr = 0usize;
     loop {
@@ -424,10 +450,19 @@ fn worker(
         match &res {
             Ok(_) => {
                 ctx.done.fetch_add(1, Ordering::Relaxed);
-                ctx.staged.fetch_add(
-                    job.parts.iter().map(|p| p.1 as u64).sum::<u64>(),
-                    Ordering::Relaxed,
-                );
+                if job.src[0] != 0 {
+                    ctx.arena_jobs.fetch_add(1, Ordering::Relaxed);
+                    ctx.arena_bytes.fetch_add(
+                        job.len.iter().map(|&l| l as u64).sum::<u64>(),
+                        Ordering::Relaxed,
+                    );
+                } else {
+                    ctx.file_jobs.fetch_add(1, Ordering::Relaxed);
+                    ctx.staged.fetch_add(
+                        job.len.iter().map(|&l| l as u64).sum::<u64>(),
+                        Ordering::Relaxed,
+                    );
+                }
             }
             Err(_) => {
                 ctx.fails.fetch_add(1, Ordering::Relaxed);
@@ -441,10 +476,42 @@ fn worker(
     }
 }
 
-/// read -> pinned -> slab slot, then publish the slot-table entry.
+/// arena copy, or read -> pinned -> slab slot, then publish the slot-table entry.
 fn upload_one(ctx: &Ctx, ring: &mut [Slot], rr: &mut usize, job: &Job) -> R<CudaEvent> {
     let cs = &ctx.gpu.copy_stream;
-    for (i, (off, len)) in job.parts.iter().enumerate() {
+    if job.src[0] != 0 {
+        // Arena job: the source bytes live in one stable (pinned when the
+        // driver accepted the registration) allocation, so no staging slot,
+        // no read, and no slot-recency wait - just the three copies.
+        for i in 0..3 {
+            if job.len[i] == 0 {
+                return Err(ModelError(format!("upload: empty arena part {i}")));
+            }
+            // SAFETY: the arena outlives the uploader (field order in
+            // NvWeights), the bytes are never written after load, and
+            // `job.dst[i]` is the slab slot reserved for this job.
+            unsafe {
+                cuda_core::memory::memcpy_htod_async(
+                    job.dst[i],
+                    job.src[i] as *const u8,
+                    job.len[i],
+                    cs.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("arena h2d: {e:?}")))?;
+        }
+        write_entry(cs, job.entry, Some(job.dst))?;
+        write_u32(cs, job.doorbell, 1)?;
+        return cs
+            .record_event(None)
+            .map_err(|e| ModelError(format!("record_event: {e:?}")));
+    }
+    for (i, (len, off)) in job.len.iter().zip(job.off.iter()).enumerate() {
+        if ring.is_empty() {
+            return Err(ModelError(
+                "upload: no pinned staging slot available".into(),
+            ));
+        }
         if *len == 0 || *len > ring[0].buf.len() {
             return Err(ModelError(format!(
                 "upload: bad expert slice length {len} (slot {})",

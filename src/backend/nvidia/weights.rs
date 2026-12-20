@@ -25,7 +25,7 @@
 //! the copy stream after the bytes and the slot-table entry. Evictions respect the
 //! `Pins` of the token in flight (see `pins_for`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,7 @@ use std::time::Instant;
 
 use cuda_core::{DeviceBuffer, PinnedHostBuffer};
 
+use crate::backend::nvidia::arena::{ArenaSpec, HostArena, TensorSpan};
 use crate::backend::nvidia::uploader;
 
 use crate::arch::Arch;
@@ -80,25 +81,65 @@ impl LayerSlab {
 /// Per-layer cache bookkeeping. Keys are expert ids and values are slab slot
 /// indices: a layer's slab makes every entry the same size, so the capacity is a
 /// count of slots rather than a byte budget.
+///
+/// The slab is partitioned (strata-parity plan P11 phase 1.2): slots
+/// `1..=prot_n` are the *protected* prefix held for the top-ranked profile
+/// experts and are never evicted by prompt or decode activity; slots
+/// `prot_n+1..=slots` are the *scratch* tail that prompt waves and demand
+/// misses stream through. `prot_n == 0` (no profile, or an explicit resize)
+/// degrades to the old single pool.
 struct Layer {
     slab: LayerSlab,
     lru: LruCache<u32, u32>,
-    /// slab slots not assigned to a resident entry or an in-flight upload
-    free: Vec<u32>,
+    /// free slots in the protected region (slots 1..=prot_n)
+    free_prot: Vec<u32>,
+    /// free slots in the scratch region (slots prot_n+1..=slots)
+    free_scratch: Vec<u32>,
+    /// number of protected slots (slots 1..=prot_n belong to the profile)
+    prot_n: usize,
     /// expert -> slot reserved by an upload whose outcome has not been published
     inflight: HashMap<u32, u32>,
 }
 
+/// Return a slab slot to the free list of the pool its index belongs to.
+fn put_free(l: &mut Layer, slot: u32) {
+    if (slot as usize) <= l.prot_n {
+        l.free_prot.push(slot);
+    } else {
+        l.free_scratch.push(slot);
+    }
+}
+
 impl Layer {
-    /// Logical capacity left to reserve: the slab may be bigger than the
+    /// Logical capacity left in one pool: the pool's slot count minus resident
+    /// and in-flight entries of that pool. The slab may be bigger than the
     /// logical cap (`set_slot_capacity` shrinks the cap without moving the
-    /// allocation), so the free list alone cannot decide when to evict. Counting
-    /// `inflight` here is what guarantees `publish` never has to evict - and thus
-    /// never evicts an expert the token in flight pinned.
-    fn room(&self) -> usize {
-        self.lru
-            .cap_bytes()
-            .saturating_sub(self.lru.len() + self.inflight.len())
+    /// allocation), so the free list alone cannot decide when to evict.
+    /// Counting `inflight` here is what guarantees `publish` never has to
+    /// evict - and thus never evicts an expert the token in flight pinned.
+    fn pool_room(&self, prot: bool) -> usize {
+        let resident = if prot {
+            self.lru.prot_len()
+        } else {
+            self.lru.len() - self.lru.prot_len()
+        };
+        let infl_prot = self
+            .inflight
+            .keys()
+            .filter(|e| self.lru.is_protected(e))
+            .count();
+        let (cap, infl) = if prot {
+            (self.prot_n, infl_prot)
+        } else {
+            // the logical cap covers both pools; scratch gets whatever the
+            // protected prefix does not (`set_slot_capacity` can shrink it
+            // below the physical slab)
+            (
+                self.lru.cap_bytes().saturating_sub(self.prot_n),
+                self.inflight.len() - infl_prot,
+            )
+        };
+        cap.saturating_sub(resident + infl)
     }
 }
 
@@ -412,8 +453,19 @@ pub struct NvWeights {
     pub tokens: AtomicU64,
     /// prefetch targets in ranked order, most wanted first
     targets: Mutex<VecDeque<(u32, u32)>>,
-    /// moves expert bytes: file -> pinned staging -> device, off the decode thread
+    /// moves expert bytes: arena or file -> device, off the decode thread
     up: uploader::Uploader,
+    /// persistent host expert arena (P11 phase 1.1). Declared AFTER `up` so
+    /// the uploader's workers are stopped and joined before the arena buffer
+    /// they read from is dropped.
+    arena: Option<HostArena>,
+    /// arena load time in ms (diagnostics)
+    arena_load_ms: f64,
+    /// protected/scratch pool hit counters (INFERRAM_STATS)
+    hit_prot: AtomicU64,
+    miss_prot: AtomicU64,
+    hit_scratch: AtomicU64,
+    miss_scratch: AtomicU64,
     /// MTP drafter weights when `--spec` requested them
     pub mtp: Option<mtp::MtpWeights>,
 }
@@ -424,6 +476,7 @@ impl NvWeights {
         engram_path: Option<&Path>,
         reserve_mib: usize,
         load_mtp: bool,
+        expert_host_arena: bool,
     ) -> R<Self> {
         let gpu = Arc::new(Gpu::new(0, reserve_mib)?);
         let trunk = GgufFile::open(trunk_path).map_err(|e| ModelError(e.to_string()))?;
@@ -699,6 +752,71 @@ impl NvWeights {
         // The pinned ring slot has to hold the largest single expert tensor of any
         // layer, so size it from the geometry rather than a constant: Unsloth
         // Dynamic varies the expert format per layer (Q4_K/Q5_K/Q6_K/IQ4_XS).
+        // P11 phase 1.1: persistent host expert arena. One stable allocation
+        // holding every expert part, so an upload is a single copy from a
+        // fixed source address instead of a per-miss pread through the page
+        // cache. Enabled when it fits host RAM; the file-backed uploader
+        // stays the fallback.
+        let mut arena: Option<HostArena> = None;
+        let mut arena_load_ms = 0.0f64;
+        if expert_host_arena {
+            // Debug knob (dev/doc/env-vars.md): shrink the 4 GiB preflight
+            // headroom for A/B measurements on roomy machines.
+            let headroom_mib: usize = std::env::var("INFERRAM_ARENA_HEADROOM_MIB")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4096);
+            let spec = ArenaSpec {
+                n_expert: arch.n_expert,
+                layers: expert_geom
+                    .iter()
+                    .map(|g| match g {
+                        Some(g) => [
+                            TensorSpan {
+                                file_off: g.off[0],
+                                per_expert: g.gate.1,
+                            },
+                            TensorSpan {
+                                file_off: g.off[1],
+                                per_expert: g.up.1,
+                            },
+                            TensorSpan {
+                                file_off: g.off[2],
+                                per_expert: g.down.1,
+                            },
+                        ],
+                        None => [TensorSpan::default(); 3],
+                    })
+                    .collect(),
+            };
+            if spec.fits_host_ram(headroom_mib * 1024 * 1024) {
+                match HostArena::load(trunk_path, &spec) {
+                    Ok((a, ms)) => {
+                        arena_load_ms = ms;
+                        eprintln!(
+                            "nvidia: expert host arena {:.1} GiB {} in {:.0} ms",
+                            a.bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                            if a.registered() {
+                                "pinned"
+                            } else {
+                                "pageable (register failed)"
+                            },
+                            ms
+                        );
+                        arena = Some(a);
+                    }
+                    Err(e) => eprintln!(
+                        "nvidia: expert host arena unavailable ({e}); using file-backed uploads"
+                    ),
+                }
+            } else {
+                eprintln!(
+                    "nvidia: expert host arena skipped: {:.1} GiB does not fit host RAM minus {} MiB headroom (file-backed uploads; --expert-host-arena off silences this)",
+                    spec.total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                    headroom_mib
+                );
+            }
+        }
         let slot = expert_geom
             .iter()
             .flatten()
@@ -767,6 +885,12 @@ impl NvWeights {
             tokens: AtomicU64::new(0),
             targets: Mutex::new(VecDeque::new()),
             up,
+            arena,
+            arena_load_ms,
+            hit_prot: AtomicU64::new(0),
+            miss_prot: AtomicU64::new(0),
+            hit_scratch: AtomicU64::new(0),
+            miss_scratch: AtomicU64::new(0),
             mtp: mtp_weights,
         };
         ACTIVE_STOP_WORD.store(
@@ -877,7 +1001,7 @@ impl NvWeights {
         let mut st = self.cache.lock().unwrap();
         if let Some(l) = st.layers.get_mut(layer as usize).and_then(|l| l.as_mut()) {
             if let Some(slot) = l.inflight.remove(&expert) {
-                l.free.push(slot);
+                put_free(l, slot);
             }
         }
     }
@@ -924,19 +1048,37 @@ impl NvWeights {
         if expert as usize >= self.arch.n_expert {
             return Err(ModelError(format!("expert {expert} out of range")));
         }
-        // File ranges for the worker; computed before the lock so the cache
-        // critical section stays tiny.
+        // Source ranges for the worker; computed before the lock so the cache
+        // critical section stays tiny. With the host arena the parts are
+        // stable pinned pointers; without it they are file offsets.
         let per = [geom.gate.1, geom.up.1, geom.down.1];
-        let mut parts: [(u64, usize); 3] = [(0, 0); 3];
-        for i in 0..3 {
-            if per[i] == 0 || geom.off[i] == 0 {
+        for (&plen, &poff) in per.iter().zip(geom.off.iter()) {
+            if plen == 0 || poff == 0 {
                 return Err(ModelError(format!(
                     "layer {layer}: incomplete expert geometry"
                 )));
             }
+        }
+        let idx = li * self.arch.n_expert + expert as usize;
+        let mut src = [0usize; 3];
+        let mut off = [0u64; 3];
+        if let Some(a) = self.arena.as_ref() {
+            if per.iter().enumerate().all(|(i, &p)| a.src(idx, i).1 == p) {
+                for (i, s) in src.iter_mut().enumerate() {
+                    *s = a.src(idx, i).0 as usize;
+                }
+            } else {
+                // arena geometry mismatch (should not happen): fall back
+                for (i, o) in off.iter_mut().enumerate() {
+                    *o = geom.off[i] + expert as u64 * per[i] as u64;
+                }
+            }
+        } else {
             // the tensors are stacked along the expert axis, so a blob's slice is a
             // fixed stride from a precomputed base (bounds were checked at load)
-            parts[i] = (geom.off[i] + expert as u64 * per[i] as u64, per[i]);
+            for (i, o) in off.iter_mut().enumerate() {
+                *o = geom.off[i] + expert as u64 * per[i] as u64;
+            }
         }
         let prio = self.profile_prio(li, expert as usize);
         let (pins, wave) = {
@@ -961,32 +1103,52 @@ impl NvWeights {
             }
             return Ok(Post::Posted);
         }
-        // Background prefill must leave the next routing room to land in: keep
-        // `n_used` slots of logical room, and once the headroom is at that floor
-        // replace the coldest resident instead - but never one the token in flight
-        // selected. `room()` (not the free list) is the budget, because the slab
-        // allocation and the logical capacity can differ.
-        let room = l.room();
+        // Pool choice: profile-protected experts live in the protected slot
+        // prefix, everything else streams through the scratch tail. Demand
+        // misses evict only within their own pool; protected entries are
+        // never handed to a scratch expert and prompt waves never evict a
+        // protected resident.
+        let is_prot = l.lru.is_protected(&expert);
+        let room = l.pool_room(is_prot);
+        let free_empty = if is_prot {
+            l.free_prot.is_empty()
+        } else {
+            l.free_scratch.is_empty()
+        };
+        // Background prefill must leave the next routing room to land in:
+        // keep `n_used` slots of scratch room, and once the headroom is at
+        // that floor replace the coldest scratch resident instead - but never
+        // one the token in flight selected. The protected pool fills by
+        // design, so its floor is 0.
+        let floor = if is_prot { 0 } else { n_used };
         let evict = if urgent {
-            room == 0 || l.free.is_empty()
-        } else if room <= n_used {
+            room == 0 || free_empty
+        } else if room <= floor {
             if !pins.may_evict {
                 return Ok(Post::PinBlocked);
             }
-            match l.lru.coldest_except_extra(&pins.ids[..pins.n], &wave) {
-                Some(cold) if prio > cold => true,
+            let cold = if is_prot {
+                l.lru.coldest_protected_except(&pins.ids[..pins.n])
+            } else {
+                l.lru.coldest_unprotected_except(&pins.ids[..pins.n], &wave)
+            };
+            match cold {
+                Some(c) if prio > c => true,
                 _ => return Ok(Post::NotAdmitted),
             }
         } else {
-            l.free.is_empty()
+            free_empty
         };
         let slot = if evict {
             if !pins.may_evict {
                 return Ok(Post::PinBlocked);
             }
-            let evicted = l
-                .lru
-                .evict_coldest_except_extra(1, &pins.ids[..pins.n], &wave);
+            let evicted = if is_prot {
+                l.lru.evict_coldest_protected(1, &pins.ids[..pins.n])
+            } else {
+                l.lru
+                    .evict_coldest_unprotected(1, &pins.ids[..pins.n], &wave)
+            };
             match evicted.into_iter().next() {
                 Some((old_expert, old_slot)) => {
                     self.invalidate(layer, old_expert)?;
@@ -995,7 +1157,8 @@ impl NvWeights {
                 None => {
                     return if urgent {
                         Err(ModelError(format!(
-                            "layer {layer}: no evictable expert slot ({} of {} resident, all pinned by the token in flight)",
+                            "layer {layer}: no evictable {} expert slot ({} of {} resident, all pinned by the token in flight)",
+                            if is_prot { "protected" } else { "scratch" },
                             l.lru.len(),
                             l.slab.slots
                         )))
@@ -1004,15 +1167,19 @@ impl NvWeights {
                     };
                 }
             }
+        } else if is_prot {
+            l.free_prot.pop().expect("free protected slot")
         } else {
-            l.free.pop().expect("free slot")
+            l.free_scratch.pop().expect("free scratch slot")
         };
         let dst = l.slab.addr(slot as usize);
         l.inflight.insert(expert, slot);
         drop(st);
         self.up.submit(uploader::Job {
             key: (layer, expert),
-            parts,
+            src,
+            len: per,
+            off,
             dst,
             entry: self.table_entry(layer, expert),
             doorbell: self.doorbell_word(layer, expert),
@@ -1048,7 +1215,7 @@ impl NvWeights {
                     "layer {layer}: publish evicted pinned expert {old_expert}"
                 )));
             }
-            l.free.push(old_slot);
+            put_free(l, old_slot);
             self.invalidate(layer, old_expert)?;
         }
         Ok(())
@@ -1058,6 +1225,7 @@ impl NvWeights {
     /// prefetch has not already brought it in.
     fn wait_expert(&self, layer: u32, expert: u32) -> R<()> {
         let prio = self.profile_prio(layer as usize, expert as usize);
+        let mut hit = false;
         {
             let mut st = self.cache.lock().unwrap();
             let li = layer as usize;
@@ -1068,12 +1236,15 @@ impl NvWeights {
             };
             // one lookup per selection: hit refreshes recency, miss counts once
             if l.lru.get(&expert, prio).is_some() {
-                return Ok(());
-            }
-            if !l.inflight.contains_key(&expert) {
+                hit = true;
+            } else if !l.inflight.contains_key(&expert) {
                 drop(st);
                 self.post_expert(layer, expert, true)?;
             }
+        }
+        self.pool_hit(layer as usize, expert, hit);
+        if hit {
+            return Ok(());
         }
         let got = self.up.wait_for((layer, expert));
         let ev = match got {
@@ -1149,12 +1320,19 @@ impl NvWeights {
     }
 
     /// How many distinct experts a prefill wave can make resident in this
-    /// layer's slab at once (logical capacity minus slots reserved by uploads
-    /// already in flight).
+    /// layer at once: the *scratch* partition minus scratch uploads already
+    /// in flight. Protected slots are never wave room (P11 phase 1.2), so a
+    /// prompt streams its experts through the scratch tail only.
     pub fn layer_batch_slots(&self, layer: u32) -> usize {
         let st = self.cache.lock().unwrap();
         match st.layers.get(layer as usize).and_then(|l| l.as_ref()) {
-            Some(l) => l.lru.cap_bytes().saturating_sub(l.inflight.len()),
+            Some(l) => {
+                let infl_prot = l.inflight.keys().filter(|e| l.lru.is_protected(e)).count();
+                l.lru
+                    .cap_bytes()
+                    .saturating_sub(l.prot_n)
+                    .saturating_sub(l.inflight.len() - infl_prot)
+            }
             None => 0,
         }
     }
@@ -1237,12 +1415,39 @@ impl NvWeights {
                 self.expert_geom.iter().flatten().count()
             )));
         }
+        // Protected/scratch partition (P11 phase 1.2). The scratch tail is a
+        // quarter of the slab clamped to 16..40 (Strata's prompt-streaming
+        // window), never below one routing's worth, and capped so at least
+        // `n_used + 8` slots stay protected whenever the slab can spare them.
+        let n_used = self.arch.n_expert_used;
+        let scratch_target = if want <= n_used + 8 {
+            want
+        } else {
+            (want / 4)
+                .clamp(16, 40)
+                .max(n_used)
+                .min(want - (n_used + 8))
+        };
+        let prot_target = want - scratch_target;
+        // Protected ids: the top-ranked profile experts of each layer. A
+        // layer with no recorded usage protects nothing, and the protected
+        // slot count shrinks to the ids it actually has - an empty profile
+        // must not strand slots that nothing can fill.
+        let profile = self.profile.lock().unwrap();
         let mut layers: Vec<Option<Layer>> = Vec::with_capacity(self.expert_geom.len());
         for (li, g) in self.expert_geom.iter().enumerate() {
             let Some(g) = g else {
                 layers.push(None);
                 continue;
             };
+            let prot_ids: Vec<u32> = profile
+                .ranked(li)
+                .iter()
+                .take(prot_target)
+                .filter(|&&e| profile.score(li, e) > 0.0)
+                .map(|&e| e as u32)
+                .collect();
+            let prot_n = prot_ids.len();
             let strides = [g.gate.1, g.up.1, g.down.1];
             let n = want + 1; // slot 0 is reserved
             let alloc = |bytes: usize| -> R<DeviceBuffer<u8>> {
@@ -1261,13 +1466,18 @@ impl NvWeights {
                 strides,
                 slots: want,
             };
+            let mut lru = LruCache::new(want, slot_unit);
+            lru.set_protected(prot_ids);
             layers.push(Some(Layer {
                 slab,
-                lru: LruCache::new(want, slot_unit),
-                free: (1..=want as u32).rev().collect(),
+                lru,
+                free_prot: (1..=prot_n as u32).rev().collect(),
+                free_scratch: ((prot_n + 1) as u32..=want as u32).rev().collect(),
+                prot_n,
                 inflight: HashMap::new(),
             }));
         }
+        drop(profile);
         let mut st = self.cache.lock().unwrap();
         st.layers = layers;
         st.slots = want;
@@ -1278,6 +1488,10 @@ impl NvWeights {
     /// itself is fixed), floored at one routing's worth of experts. Evicted
     /// experts lose their doorbell and slot-table entry, cleared on the copy
     /// stream; call this outside a token (no kernel may be reading the victims).
+    ///
+    /// This is the *explicit cache resize* of the partition policy: protection
+    /// is cleared and the whole capacity becomes scratch, because the slot
+    /// layout (slots 1..=prot_n) no longer holds after the shrink.
     pub fn set_slot_capacity(&self, want: usize) -> R<()> {
         // a layer must be able to hold every expert one routing selects at once:
         // below that the token would have nowhere to put the ids it pins
@@ -1292,10 +1506,25 @@ impl NvWeights {
             let cap = want.min(st.slots);
             for (li, l) in st.layers.iter_mut().enumerate() {
                 let Some(l) = l.as_mut() else { continue };
-                for (e, slot) in l.lru.set_capacity(cap) {
-                    l.free.push(slot);
+                l.lru.clear_protection();
+                l.prot_n = 0;
+                for (e, _slot) in l.lru.set_capacity(cap) {
                     evicted.push((li as u32, e));
                 }
+                // rebuild the scratch free list from the slots no resident or
+                // in-flight entry holds
+                let held: HashSet<u32> = l
+                    .lru
+                    .keys()
+                    .iter()
+                    .filter_map(|k| l.lru.peek(k).copied())
+                    .chain(l.inflight.values().copied())
+                    .collect();
+                l.free_scratch = (1..=cap as u32)
+                    .filter(|s| !held.contains(s))
+                    .rev()
+                    .collect();
+                l.free_prot.clear();
             }
         }
         for (li, e) in evicted {
@@ -1685,10 +1914,35 @@ impl NvWeights {
     /// the synchronous path).
     fn touch(&self, layer: usize, expert: u32) {
         let prio = self.profile_prio(layer, expert as usize);
-        let mut st = self.cache.lock().unwrap();
-        if let Some(l) = st.layers.get_mut(layer).and_then(|l| l.as_mut()) {
-            l.lru.get(&expert, prio);
+        let mut got = false;
+        {
+            let mut st = self.cache.lock().unwrap();
+            if let Some(l) = st.layers.get_mut(layer).and_then(|l| l.as_mut()) {
+                got = l.lru.get(&expert, prio).is_some();
+            }
         }
+        self.pool_hit(layer, expert, got);
+    }
+
+    /// Count a lookup against the protected or scratch pool it belongs to
+    /// (INFERRAM_STATS: the exit gates read protected residency separately
+    /// from prompt-streamed scratch traffic).
+    fn pool_hit(&self, layer: usize, expert: u32, got: bool) {
+        let prot = self
+            .cache
+            .lock()
+            .unwrap()
+            .layers
+            .get(layer)
+            .and_then(|l| l.as_ref())
+            .is_some_and(|l| l.lru.is_protected(&expert));
+        let c = match (prot, got) {
+            (true, true) => &self.hit_prot,
+            (true, false) => &self.miss_prot,
+            (false, true) => &self.hit_scratch,
+            (false, false) => &self.miss_scratch,
+        };
+        c.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Service the cache until the device publishes this token's done marker.
@@ -1770,14 +2024,16 @@ impl NvWeights {
         let _t = Instant::now();
         let r = self
             .publish_ready()
-            .and_then(|_| self.prefetch_pass(budget, PREFETCH_INFLIGHT_MAX));
+            .and_then(|_| self.prefetch_pass(budget, PREFETCH_INFLIGHT_MAX))
+            .map(|_| ());
         self.t_prefetch
             .fetch_add(_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         r
     }
 
     /// Queue the profile's ranked experts, most wanted first, within `budget`.
-    fn prefetch_pass(&self, budget: usize, max_inflight: usize) -> R<()> {
+    /// Returns how many blobs were actually queued this call.
+    fn prefetch_pass(&self, budget: usize, max_inflight: usize) -> R<usize> {
         // 1. refresh the target list when it drains. Rebuilding it ranks every
         // layer's experts, so it is throttled: the profile decays per token but its
         // *order* barely moves.
@@ -1826,7 +2082,7 @@ impl NvWeights {
                 t.push_front(key);
             }
         }
-        Ok(())
+        Ok(issued)
     }
 
     /// Drop every queued prefetch (used when the pool/cache is about to be
@@ -1842,7 +2098,7 @@ impl NvWeights {
             for (l, e) in dropped {
                 if let Some(layer) = st.layers.get_mut(l as usize).and_then(|x| x.as_mut()) {
                     if let Some(slot) = layer.inflight.remove(&e) {
-                        layer.free.push(slot);
+                        put_free(layer, slot);
                     }
                 }
             }
@@ -1859,6 +2115,55 @@ impl NvWeights {
             return;
         }
         let _ = self.service_prefetch(PREFILL_QUEUE_MAX_BUDGET);
+    }
+
+    /// Fill the cache synchronously before serving (P11 phase 1.2): queue the
+    /// profile-ranked experts (protected prefix first, then scratch), publish
+    /// finished uploads, and repeat until nothing is outstanding or `timeout`
+    /// expires. With the host arena this is ~0.2-0.5 s (pure pinned copies);
+    /// the file-backed fallback is slower but still removes the first-token
+    /// demand-miss cliff. Returns the elapsed ms.
+    pub fn warm_up_blocking(&self, timeout: std::time::Duration) -> f64 {
+        // Warm-up runs with no token in flight; allow a deeper queue than the
+        // steady-state pacing bound.
+        const WARM_INFLIGHT_MAX: usize = 64;
+        let t0 = Instant::now();
+        if self.prefill_enabled() {
+            while t0.elapsed() < timeout {
+                if let Err(e) = self.publish_ready() {
+                    eprintln!("nvidia: warm-up publish failed: {e}");
+                    break;
+                }
+                let issued = match self.prefetch_pass(PREFILL_QUEUE_MAX_BUDGET, WARM_INFLIGHT_MAX) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("nvidia: warm-up queue failed: {e}");
+                        break;
+                    }
+                };
+                if issued == 0 && self.up.queued() == 0 && self.up.prefetch_outstanding() == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // Adopt anything still in flight so the caller sees it resident.
+            while (self.up.queued() > 0 || self.up.prefetch_outstanding() > 0)
+                && t0.elapsed() < timeout
+            {
+                if self.publish_ready().is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let (resident, inflight) = self.cache_entries();
+        let (pr, pt, _sr, _st) = self.policy_stats();
+        eprintln!(
+            "nvidia: expert warm-up: {resident} entries resident ({pr}/{pt} protected slots) in {ms:.0} ms"
+        );
+        let _ = inflight;
+        ms
     }
 
     pub fn prefill_enabled(&self) -> bool {
@@ -1913,13 +2218,53 @@ impl NvWeights {
         Ok(())
     }
 
-    /// (worker busy ms, jobs completed, MiB staged, tokens). The first three
-    /// belong to the upload threads: time spent there is time the decode thread is
-    /// free to launch kernels.
-    pub fn host_timing(&self) -> (f64, u64, u64, u64) {
-        let (mib, busy, done, fails) = self.up.stats();
+    /// (worker busy ms, jobs completed, MiB staged from file, MiB copied from
+    /// the arena, arena jobs, file jobs, tokens). The worker-side numbers
+    /// belong to the upload threads: time spent there is time the decode
+    /// thread is free to launch kernels.
+    pub fn host_timing(&self) -> (f64, u64, u64, u64, u64, u64, u64) {
+        let (file_mib, arena_mib, busy, done, fails, ajobs, fjobs) = self.up.stats();
         self.up_fails.store(fails, Ordering::Relaxed);
-        (busy, done, mib, self.tokens.load(Ordering::Relaxed))
+        (
+            busy,
+            done,
+            file_mib,
+            arena_mib,
+            ajobs,
+            fjobs,
+            self.tokens.load(Ordering::Relaxed),
+        )
+    }
+
+    /// (bytes, pinned?, load ms) of the host expert arena, None when off.
+    pub fn arena_info(&self) -> Option<(usize, bool, f64)> {
+        self.arena
+            .as_ref()
+            .map(|a| (a.bytes(), a.registered(), self.arena_load_ms))
+    }
+
+    /// (protected resident, protected slots, scratch resident, scratch slots)
+    /// summed over the layers.
+    pub fn policy_stats(&self) -> (usize, usize, usize, usize) {
+        let st = self.cache.lock().unwrap();
+        let (mut pr, mut pt, mut sr, mut sc) = (0usize, 0usize, 0usize, 0usize);
+        for l in st.layers.iter().flatten() {
+            pr += l.lru.prot_len();
+            pt += l.prot_n;
+            sr += l.lru.len() - l.lru.prot_len();
+            sc += l.lru.cap_bytes().saturating_sub(l.prot_n);
+        }
+        (pr, pt, sr, sc)
+    }
+
+    /// (protected hits, protected misses, scratch hits, scratch misses).
+    pub fn pool_hit_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.hit_prot.load(Ordering::Relaxed),
+            self.miss_prot.load(Ordering::Relaxed),
+            self.hit_scratch.load(Ordering::Relaxed),
+            self.miss_scratch.load(Ordering::Relaxed),
+        )
     }
 
     pub fn rank_rebuilds(&self) -> u64 {

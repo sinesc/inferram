@@ -42,6 +42,8 @@ pub fn cublas_enabled() -> bool {
 }
 
 #[cfg(feature = "nvidia")]
+pub mod arena;
+#[cfg(feature = "nvidia")]
 pub mod cublas;
 #[cfg(feature = "nvidia")]
 pub mod device;
@@ -128,7 +130,13 @@ pub fn open_backend(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<N
             mtp::MAX_SPEC_DRAFTS
         );
     }
-    let weights = weights::NvWeights::load(trunk, engram, opts.vram_reserve_mib, spec > 0)?;
+    let weights = weights::NvWeights::load(
+        trunk,
+        engram,
+        opts.vram_reserve_mib,
+        spec > 0,
+        opts.expert_host_arena,
+    )?;
     weights.set_prefill_enabled(opts.expert_prefill);
     if let Some(p) = opts.expert_profile.as_deref() {
         // A missing file is the normal first run; a mismatched or corrupt one
@@ -197,12 +205,14 @@ impl Backend for NvidiaBackend {
         // the first upload that could not be served ended the request (and every
         // one after it) with CUDA_ERROR_OUT_OF_MEMORY.
         self.weights.resize_cache(0)?;
-        // Warm the expert cache from the routing profile right here, on the upload
-        // threads: without it the first tokens of a run each pay for ~85 cold demand
-        // misses and the GPU sits idle while the decode thread copies bytes (the P9
-        // measurement was 60.7 of 65.9 ms/token on a 32-token run). This returns
-        // immediately; the workers stream at link speed meanwhile.
-        self.weights.warm_up();
+        // Fill the expert cache synchronously before serving (P11 phase 1.2):
+        // the protected profile prefix first, then the scratch tail. Without
+        // it the first tokens of a run each pay for ~85 cold demand misses
+        // (the P9 measurement was 60.7 of 65.9 ms/token on a 32-token run).
+        // With the host arena this is a few hundred ms of pinned copies; a
+        // later session finds the slabs already full and returns quickly.
+        self.weights
+            .warm_up_blocking(std::time::Duration::from_secs(30));
         let mib = 1024.0 * 1024.0;
         let host_backed = kv::is_host_backed(cap, self.kv_resident);
         let kv_format = self.kv_cache.resolve(host_backed);
@@ -906,7 +916,8 @@ impl Backend for NvidiaBackend {
     fn stats_lines(&self) -> Option<Vec<String>> {
         let c = self.weights.cache_stats();
         let (resident_n, inflight_n) = self.weights.cache_entries();
-        let (up_ms, up_n, up_b, toks) = self.weights.host_timing();
+        let (up_ms, up_n, up_file_mib, up_arena_mib, up_ajobs, up_fjobs, toks) =
+            self.weights.host_timing();
         let toks = toks.max(1);
         let mib = 1024 * 1024;
         let lookups = c.hits + c.misses;
@@ -918,11 +929,26 @@ impl Backend for NvidiaBackend {
         let (ph_tok, ph_issue, ph_service, ph_wait, ph_qsa) = self.weights.phase_timing();
         let (pub_ms, fill_ms) = self.weights.prefill_split(toks);
         Some(vec![
+            match self.weights.arena_info() {
+                Some((bytes, reg, ms)) => format!(
+                    "expert arena: {:.1} GiB {} loaded in {:.0} ms | jobs arena {} / file {} | copied {:.1} GiB from arena, {} MiB via file staging",
+                    bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    if reg { "pinned" } else { "pageable" },
+                    ms,
+                    up_ajobs,
+                    up_fjobs,
+                    up_arena_mib as f64 / 1024.0,
+                    up_file_mib
+                ),
+                None => format!(
+                    "expert arena: off (file-backed uploads: {} jobs / {} MiB staged)",
+                    up_fjobs, up_file_mib
+                ),
+            },
             format!(
-                "expert io: upload threads {:.0} ms total for {} jobs / {} MiB staged / {} fails ({:.2} ms/token of worker time) | decode thread: log service {:.2} ms/token (publish {:.2} + queue-fill {:.2}), queue {} in {} ranks | {} tokens",
+                "expert io: upload threads {:.0} ms total for {} jobs / {} fails ({:.2} ms/token of worker time) | decode thread: log service {:.2} ms/token (publish {:.2} + queue-fill {:.2}), queue {} in {} ranks | {} tokens",
                 up_ms,
                 up_n,
-                up_b,
                 self.weights.up_fails_report(),
                 up_ms / toks as f64,
                 ph_service / toks as f64,
@@ -980,6 +1006,21 @@ impl Backend for NvidiaBackend {
                 inflight_n,
                 self.weights.prefetch_failures()
             ),
+            {
+                let (pr, pt, _sr, st) = self.weights.policy_stats();
+                let (hp, mp, hs, msc) = self.weights.pool_hit_stats();
+                format!(
+                    "expert policy: {} protected + {} scratch slots/layer | protected resident {}/{} | protected hits {} (miss {}) | scratch hits {} (miss {})",
+                    pt,
+                    st,
+                    pr,
+                    pt,
+                    hp,
+                    mp,
+                    hs,
+                    msc
+                )
+            },
             {
                 let (miss, blocks, bytes, fallback) = kv::staging_stats();
                 format!(

@@ -26,6 +26,7 @@ These are accepted by `forward`, `generate` and `serve`.
 | `--vram-reserve-mib <N>` | `512` | *(nvidia)* MiB of VRAM left unallocated for the driver/other processes. |
 | `--expert-profile <file>` | none | *(nvidia)* Routing-frequency profile that drives background expert prefill. A missing file on first run is normal, not an error. |
 | `--expert-prefill on\|off` | `on` | *(nvidia)* Stream profile-ranked experts into VRAM on the copy stream during decode. |
+| `--expert-host-arena auto\|off` | `auto` | *(nvidia)* Load every expert part into one stable pinned host allocation at model open (~19 GiB for this artifact family), so VRAM uploads are direct pinned copies that never touch the disk. `auto` enables it only when the arena fits host RAM (`MemAvailable` minus 4 GiB) and falls back to file-backed uploads otherwise. At session creation the expert cache is filled synchronously from the routing profile: top-ranked experts sit in protected slots that prompt/decode activity never evicts; prompts stream through a scratch tail. |
 | `--kv-cache auto\|fp16\|int8` | `auto` | *(nvidia)* KV cache format. `auto` uses fp16 for device-only sessions (`--ctx <= --kv-resident`) and int8 for host-backed sessions (`--ctx > --kv-resident`). |
 | `--kv-resident <N>` | `32768` | *(nvidia)* Number of most-recent KV cells kept in a VRAM ring per full-attention layer when the session is host-backed. Must be a power of two. Larger = fewer host KV reads, more VRAM. |
 
