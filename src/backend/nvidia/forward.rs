@@ -286,6 +286,9 @@ pub struct Scratch {
     cells: DeviceBuffer<u32>,
     /// zero-length buffer: the dense path's "no cell list" marker
     cells_empty: DeviceBuffer<u32>,
+    /// decode selection attention: per-head scores/probs and V chunk partials
+    attn_scores: DeviceBuffer<f32>,
+    attn_partial: DeviceBuffer<f32>,
     scores_pinned: PinnedHostBuffer<f32>,
     cells_pinned: PinnedHostBuffer<u32>,
     /// biased block scores, reused per step (no allocation in the hot path)
@@ -382,6 +385,11 @@ impl Scratch {
             scores: alloc_f(gpu, score_slots)?,
             cells: alloc_u32(gpu, MAX_DENSE_CELLS)?,
             cells_empty: alloc_u32(gpu, 0)?,
+            attn_scores: alloc_f(gpu, a.n_head.max(1) * MAX_DENSE_CELLS)?,
+            attn_partial: alloc_f(
+                gpu,
+                a.n_head.max(1) * MAX_DENSE_CELLS.div_ceil(256) * a.head_dim,
+            )?,
             scores_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, score_slots)
                 .map_err(|e| ModelError(format!("scratch alloc: {e:?}")))?,
             cells_pinned: PinnedHostBuffer::zeroed(&gpu.ctx, MAX_DENSE_CELLS)
@@ -1823,40 +1831,129 @@ fn attn_post(
     let width = a.indexer_top_k + ratio.saturating_sub(1);
     let n_attend = if select { width as u32 } else { 0u32 };
     let cell_buf = if select { &s.cells } else { &s.cells_empty };
-    match &sess.kv[kv_slot].storage {
-        KvStorage::Device { k: kbuf, v: vbuf } => {
-            k.attend_dense(
-                gpu,
-                &s.qg,
-                kbuf,
-                vbuf,
-                cell_buf,
-                &mut s.attn_gated,
-                &s.state,
-                n_attend,
-                a.n_head as u32,
-                a.n_head_kv as u32,
-                a.gqa_group as u32,
-            )?;
+    if select {
+        let score_chunks = width.div_ceil(128) as u32;
+        let v_chunks = width.div_ceil(256) as u32;
+        match &sess.kv[kv_slot].storage {
+            KvStorage::Device { k: kbuf, v: vbuf } => {
+                k.attend_select_score_dev(
+                    gpu,
+                    &s.qg,
+                    kbuf,
+                    cell_buf,
+                    &mut s.attn_scores,
+                    n_attend,
+                    a.n_head as u32,
+                    a.n_head_kv as u32,
+                    a.gqa_group as u32,
+                    score_chunks,
+                )?;
+                k.attend_select_softmax(gpu, &mut s.attn_scores, n_attend, a.n_head as u32)?;
+                k.attend_select_v_dev(
+                    gpu,
+                    vbuf,
+                    cell_buf,
+                    &s.attn_scores,
+                    &mut s.attn_partial,
+                    n_attend,
+                    a.n_head as u32,
+                    a.n_head_kv as u32,
+                    a.gqa_group as u32,
+                    v_chunks,
+                )?;
+                k.attend_select_finalize(
+                    gpu,
+                    &s.attn_partial,
+                    &s.qg,
+                    &mut s.attn_gated,
+                    v_chunks,
+                    a.n_head as u32,
+                )?;
+            }
+            KvStorage::Host { host, ring, stage } => {
+                k.attend_select_score_host(
+                    gpu,
+                    &s.qg,
+                    host,
+                    ring,
+                    &stage.blocks,
+                    &stage.table,
+                    cell_buf,
+                    &mut s.attn_scores,
+                    &s.state,
+                    n_attend,
+                    a.n_head as u32,
+                    a.n_head_kv as u32,
+                    a.gqa_group as u32,
+                    sess.kv_ring_mask,
+                    sess.kv_format.as_u32(),
+                    score_chunks,
+                )?;
+                k.attend_select_softmax(gpu, &mut s.attn_scores, n_attend, a.n_head as u32)?;
+                k.attend_select_v_host(
+                    gpu,
+                    host,
+                    ring,
+                    &stage.blocks,
+                    &stage.table,
+                    cell_buf,
+                    &s.attn_scores,
+                    &mut s.attn_partial,
+                    &s.state,
+                    n_attend,
+                    a.n_head as u32,
+                    a.n_head_kv as u32,
+                    a.gqa_group as u32,
+                    sess.kv_ring_mask,
+                    sess.kv_format.as_u32(),
+                    v_chunks,
+                )?;
+                k.attend_select_finalize(
+                    gpu,
+                    &s.attn_partial,
+                    &s.qg,
+                    &mut s.attn_gated,
+                    v_chunks,
+                    a.n_head as u32,
+                )?;
+            }
         }
-        KvStorage::Host { host, ring, stage } => {
-            k.attend_dense_host(
-                gpu,
-                &s.qg,
-                host,
-                ring,
-                &stage.blocks,
-                &stage.table,
-                cell_buf,
-                &mut s.attn_gated,
-                &s.state,
-                n_attend,
-                a.n_head as u32,
-                a.n_head_kv as u32,
-                a.gqa_group as u32,
-                sess.kv_ring_mask,
-                sess.kv_format.as_u32(),
-            )?;
+    } else {
+        match &sess.kv[kv_slot].storage {
+            KvStorage::Device { k: kbuf, v: vbuf } => {
+                k.attend_dense(
+                    gpu,
+                    &s.qg,
+                    kbuf,
+                    vbuf,
+                    cell_buf,
+                    &mut s.attn_gated,
+                    &s.state,
+                    n_attend,
+                    a.n_head as u32,
+                    a.n_head_kv as u32,
+                    a.gqa_group as u32,
+                )?;
+            }
+            KvStorage::Host { host, ring, stage } => {
+                k.attend_dense_host(
+                    gpu,
+                    &s.qg,
+                    host,
+                    ring,
+                    &stage.blocks,
+                    &stage.table,
+                    cell_buf,
+                    &mut s.attn_gated,
+                    &s.state,
+                    n_attend,
+                    a.n_head as u32,
+                    a.n_head_kv as u32,
+                    a.gqa_group as u32,
+                    sess.kv_ring_mask,
+                    sess.kv_format.as_u32(),
+                )?;
+            }
         }
     }
 

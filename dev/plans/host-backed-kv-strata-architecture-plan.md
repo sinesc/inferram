@@ -638,6 +638,60 @@ attn=134.2 hccomb=9.2 hcmix_f=34.5 moe=516.8 hccomb2=9.2 sum=887.3 ms`
 nvidia_kernels 24/24; nvidia_prefill short + long (bt64 rms 6.807e-2, long rms
 1.504e-1); nvidia_forward 8/8; parity goldens token-exact.
 
+### Phase 6 follow-up 1 (decode selection attention)
+
+Nsight Systems decode profiling (`cuda-graph-trace=node`) showed the select
+decode kernel budget dominated by one attendance block per head: device FP16
+`attend_dense` took 3.77 ms/token (377 us/layer) and host-backed INT8
+`attend_dense_host` took 10.62 ms/token (1.06 ms/layer) at 4k context. Both
+had only 16 blocks (one per head, underusing the GPU) and the INT8 path
+recomputed the row pointer and scale per element in scalar loops.
+
+- **Four-kernel decode selection attention** (used when `select == true`; the
+  dense pos <= 2051 path keeps the original bit-exact kernel):
+  - `attend_select_score_dev|host`: chunk-major grid of
+    `n_head * ceil(width / 128)` blocks (272 at width 2051), one block per
+    (128-cell chunk, head), 8 warps scoring 16 cells each. Chunk-major order
+    keeps the query heads sharing a KV head on the same cache rows in L2.
+    Device FP16 loads each lane's 8 contiguous dims as one 16-byte `U32x4`;
+    host INT8 loads the lane's 8 codes as two `u32` words and hoists the
+    shared-per-64 scale once per cell; host rows are resolved once per block
+    into shared memory instead of once per lane.
+  - `attend_select_softmax`: one 256-thread block per head over the global
+    score array, preserving the original max/exp/sum loop and reduction order
+    and therefore the exact probability values.
+  - `attend_select_v_dev|host`: `n_head * ceil(width / 256)` blocks (144 at
+    width 2051), 256 threads = one per head dim, each accumulating its chunk's
+    cells in ascending order into a chunk partial. Host INT8 preloads the 4
+    scale groups per cell into shared memory together with the row pointers.
+  - `attend_select_finalize`: sums the chunk partials in ascending chunk
+    order and applies the sigmoid output gate. Only this chunk-sum regrouping
+    differs in arithmetic from the sequential cell loop; the kernel test
+    compares it against old `attend_dense` over 700 cells (3 chunks) and
+    measures max rel err 2.6e-5.
+- **Measured decode** (GPU0, real 4096-token prompt + `prof_real2.bin`,
+  greedy, generated after prefill):
+  - ctx 8192, device FP16 KV: 63.3 -> 82.5 tok/s (100 tokens; ~12.1 ms/token).
+  - ctx 262144, host INT8 KV: 40.5 -> 77.2 tok/s (60 tokens; ~13.0 ms/token).
+  - ctx 524288, host INT8 KV: old ~44-46 -> 76.2 tok/s (60 tokens), meeting
+    the Phase 6 non-MTP decode >=70 tok/s gate at 512k config.
+  - Kernel sum after split at 262k (Nsight): selection attention ~1.17 ms/token
+    total (`score 0.11 + softmax 0.02 + V 1.02 + finalize 0.01`) versus
+    10.62 ms/token before; V shared row/scale preload further reduced it.
+- **Validation:** clippy default+nvidia; lib 142 passed/1 ignored;
+  `nvidia_kernels` 25/25 including new
+  `attention_select_chunks_match_dense`; `nvidia_forward` 8/8 including
+  host staging select test (bit-exact staging vs fallback); `nvidia_prefill`
+  short+long; parity goldens token-exact. PTX artifact rebuilt (sm_89).
+
+Remaining Phase 6 non-MTP decode budget after this change: `q8_gemv` ~4.5
+ms/token over 553 launches (HC/GDN/shared-expert/attention projections, plus
+~0.65 ms output head near bandwidth peak), `moe_wait` ~2.5-4 ms/token waiting
+for demand uploads (expert cache misses/PCIe latency), `indexer_score_state`
+~0.5 ms, router/top-k and MoE experts ~2 ms. Next non-MTP targets are fusing
+the small Q8 projection launches and reducing MoE upload wait latency; the MTP
+follow-up remains the path to the 200-235 tok/s headline target.
+
 Still outstanding from Phase 5: the 4K >=5.5k and 16K/32K >=6k prefill gates
 and the 477k gate are not met yet. Main remaining gaps are attention without
 cross-token KV reuse for arbitrary QSA selections, MoE upload/cache locality

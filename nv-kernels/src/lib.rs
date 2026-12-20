@@ -6561,6 +6561,409 @@ pub fn attend_dense_host(
     unsafe { out[h * HD + tid] = acc * (1.0 / (1.0 + (-gate).exp())) };
 }
 
+/// Decode selection attention, score phase (device FP16 KV): one block per
+/// (128-cell chunk, query head), chunk-major so the heads sharing a KV head
+/// read the same cache rows while they are hot in L2. Each warp scores cells
+/// with the same per-cell lane*8+j dot order as `attend_dense`; each lane
+/// reads its 8 contiguous FP16 dims with one 16-byte vector load.
+#[kernel]
+pub fn attend_select_score_dev(
+    qg: &[f32],
+    kv_k: &[u16],
+    cells: &[u32],
+    scores: &mut [f32],
+    n_cells: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    chunks: u32,
+) {
+    const HD: usize = 256;
+    const CHUNK: usize = 128;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let h = (blk % n_head as usize) as usize;
+    let chunk = blk / n_head as usize;
+    if chunk >= chunks as usize {
+        return;
+    }
+    let n_cells = n_cells as usize;
+    let c0 = chunk * CHUNK;
+    let c1 = (c0 + CHUNK).min(n_cells);
+    if c0 >= c1 {
+        return;
+    }
+    let kvh = h / gqa_group as usize;
+    let kv_off = kvh * HD;
+    let kq_scale = 1.0 / (HD as f32).sqrt();
+    let nkv = n_kv as usize;
+    static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
+    unsafe { SQ[tid] = qg[h * 2 * HD + tid] };
+    thread::sync_threads();
+    let warp = tid / 32;
+    let lane = tid % 32;
+    let mut c = c0 + warp;
+    while c < c1 {
+        let cc = unsafe { cells[c] } as usize;
+        let row = cc * nkv * HD + kv_off + lane * 8;
+        // 16 contiguous FP16 values per 8 dims: one aligned U32x4 load.
+        let raw = unsafe { *(kv_k.as_ptr().add(row) as *const U32x4) }.to_array();
+        let mut partial = 0.0f32;
+        let mut j = 0;
+        while j < 8 {
+            let bits = ((raw[j / 2] >> (16 * (j % 2))) & 0xffff) as u32;
+            let kf = cuda_device::convert::cvt_f32_f16x2_lo(bits);
+            let d = lane * 8 + j;
+            partial += unsafe { SQ[d] } * kf;
+            j += 1;
+        }
+        let dot = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            unsafe { scores[h * n_cells + c] = dot * kq_scale };
+        }
+        c += 8;
+    }
+}
+
+/// Decode selection attention, score phase (host-backed/ring/staged FP16 or
+/// INT8 KV): same chunk-major grid and dot order as the device variant, with
+/// the per-row pointer resolved through `kv_row_ptr`. INT8 rows load their
+/// lane's scale once per cell (all 8 codes share one 64-value scale group)
+/// and read the 8 codes as two aligned u32 words.
+#[kernel]
+pub fn attend_select_score_host(
+    qg: &[f32],
+    host_kv: &[u8],
+    ring_kv: &[u8],
+    stage_kv: &[u8],
+    stage_table: &[u32],
+    cells: &[u32],
+    scores: &mut [f32],
+    state: &[u32],
+    n_cells: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    ring_mask: u32,
+    format: u32,
+    chunks: u32,
+) {
+    const HD: usize = 256;
+    const CHUNK: usize = 128;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let h = (blk % n_head as usize) as usize;
+    let chunk = blk / n_head as usize;
+    if chunk >= chunks as usize {
+        return;
+    }
+    let n_cells = n_cells as usize;
+    let c0 = chunk * CHUNK;
+    let c1 = (c0 + CHUNK).min(n_cells);
+    if c0 >= c1 {
+        return;
+    }
+    let elems = n_kv as usize * HD;
+    let row_bytes = if format == 1 {
+        elems * 2 + (elems / 64) * 4
+    } else {
+        elems * 4
+    };
+    if host_kv.len() / row_bytes < 1 { return; }
+    let ring_start = state[DS_KV_RING_START];
+    let ring_end = state[DS_KV_RING_END];
+    let kvh = h / gqa_group as usize;
+    let kv_off = kvh * HD;
+    let kq_scale = 1.0 / (HD as f32).sqrt();
+    static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
+    static mut ROWP: SharedArray<u64, CHUNK> = SharedArray::UNINIT;
+    unsafe { SQ[tid] = qg[h * 2 * HD + tid] };
+    if tid < CHUNK {
+        let c = c0 + tid;
+        let rp = if c < c1 {
+            let cc = unsafe { cells[c] };
+            kv_row_ptr(
+                host_kv, ring_kv, stage_kv, stage_table, row_bytes,
+                ring_mask as usize, ring_start, ring_end, cc,
+            ) as usize as u64
+        } else {
+            0
+        };
+        unsafe { ROWP[tid] = rp };
+    }
+    thread::sync_threads();
+    let warp = tid / 32;
+    let lane = tid % 32;
+    let mut c = c0 + warp;
+    while c < c1 {
+        let row = unsafe { ROWP[c - c0] } as usize as *const u8;
+        let mut partial = 0.0f32;
+        if format == 1 {
+            let off = kv_off + lane * 8;
+            let sc = cuda_device::convert::cvt_f32_f16x2_lo(
+                kv_read_u16(row, 2 * elems + (off / 64) * 2) as u32,
+            );
+            let lo = unsafe { *(row.add(off) as *const u32) };
+            let hi = unsafe { *(row.add(off + 4) as *const u32) };
+            let mut j = 0;
+            while j < 8 {
+                let w = if j < 4 { lo } else { hi };
+                let byte = ((w >> (8 * (j & 3))) & 0xff) as u8;
+                let q = byte as i8 as f32;
+                let d = lane * 8 + j;
+                partial += unsafe { SQ[d] } * (q * sc);
+                j += 1;
+            }
+        } else {
+            let off = kv_off * 2 + lane * 16;
+            let a = unsafe { *(row.add(off) as *const u32) };
+            let b = unsafe { *(row.add(off + 4) as *const u32) };
+            let cc2 = unsafe { *(row.add(off + 8) as *const u32) };
+            let dd = unsafe { *(row.add(off + 12) as *const u32) };
+            let mut j = 0;
+            while j < 8 {
+                let w = if j < 2 {
+                    a
+                } else if j < 4 {
+                    b
+                } else if j < 6 {
+                    cc2
+                } else {
+                    dd
+                };
+                let bits = ((w >> (16 * (j & 1))) & 0xffff) as u32;
+                let kf = cuda_device::convert::cvt_f32_f16x2_lo(bits);
+                let d = lane * 8 + j;
+                partial += unsafe { SQ[d] } * kf;
+                j += 1;
+            }
+        }
+        let dot = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            unsafe { scores[h * n_cells + c] = dot * kq_scale };
+        }
+        c += 8;
+    }
+}
+
+/// Decode selection attention, softmax phase: one 256-thread block per head
+/// over the global score array. Same loop/reduction order as `attend_dense`.
+#[kernel]
+pub fn attend_select_softmax(scores: &mut [f32], n_cells: u32, n_head: u32) {
+    let gid = thread::index_1d().get();
+    let h = (gid / 256) as usize;
+    let tid = gid % 256;
+    if h >= n_head as usize {
+        return;
+    }
+    let n = n_cells as usize;
+    let base = h * n;
+    let mut m = f32::MIN;
+    let mut i = tid;
+    while i < n {
+        m = m.max(unsafe { scores[base + i] });
+        i += 256;
+    }
+    let m = block_max_256(m);
+    i = tid;
+    while i < n {
+        unsafe { scores[base + i] = (scores[base + i] - m).exp() };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut sum = 0.0f32;
+    i = tid;
+    while i < n {
+        sum += unsafe { scores[base + i] };
+        i += 256;
+    }
+    let sum = block_sum_256(sum);
+    i = tid;
+    while i < n {
+        unsafe { scores[base + i] = scores[base + i] / sum };
+        i += 256;
+    }
+}
+
+/// Decode selection attention, V accumulation phase (device FP16 KV): one
+/// block per (256-cell chunk, head), 256 threads = one per head dim. Each
+/// thread accumulates its chunk's cells in ascending order and writes a
+/// chunk partial; `attend_select_finalize` sums the partials in chunk order.
+#[kernel]
+pub fn attend_select_v_dev(
+    kv_v: &[u16],
+    cells: &[u32],
+    probs: &[f32],
+    partial: &mut [f32],
+    n_cells: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    chunks: u32,
+) {
+    const HD: usize = 256;
+    const CHUNK: usize = 256;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let h = (blk % n_head as usize) as usize;
+    let chunk = blk / n_head as usize;
+    if chunk >= chunks as usize {
+        return;
+    }
+    let n_cells = n_cells as usize;
+    let c0 = chunk * CHUNK;
+    let c1 = (c0 + CHUNK).min(n_cells);
+    if c0 >= c1 {
+        return;
+    }
+    let kvh = h / gqa_group as usize;
+    let kv_off = kvh * HD;
+    let nkv = n_kv as usize;
+    let pbase = h * n_cells;
+    let mut acc = 0.0f32;
+    let mut c = c0;
+    while c < c1 {
+        let cc = unsafe { cells[c] } as usize;
+        let p = unsafe { probs[pbase + c] };
+        let bits = unsafe { kv_v[cc * nkv * HD + kv_off + tid] } as u32;
+        let vf = cuda_device::convert::cvt_f32_f16x2_lo(bits);
+        acc += p * vf;
+        c += 1;
+    }
+    unsafe { partial[(chunk * n_head as usize + h) * HD + tid] = acc };
+}
+
+/// Decode selection attention, V accumulation phase (host-backed FP16/INT8).
+#[kernel]
+pub fn attend_select_v_host(
+    host_kv: &[u8],
+    ring_kv: &[u8],
+    stage_kv: &[u8],
+    stage_table: &[u32],
+    cells: &[u32],
+    probs: &[f32],
+    partial: &mut [f32],
+    state: &[u32],
+    n_cells: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    ring_mask: u32,
+    format: u32,
+    chunks: u32,
+) {
+    const HD: usize = 256;
+    const CHUNK: usize = 256;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let h = (blk % n_head as usize) as usize;
+    let chunk = blk / n_head as usize;
+    if chunk >= chunks as usize {
+        return;
+    }
+    let n_cells = n_cells as usize;
+    let c0 = chunk * CHUNK;
+    let c1 = (c0 + CHUNK).min(n_cells);
+    if c0 >= c1 {
+        return;
+    }
+    let elems = n_kv as usize * HD;
+    let row_bytes = if format == 1 {
+        elems * 2 + (elems / 64) * 4
+    } else {
+        elems * 4
+    };
+    if host_kv.len() / row_bytes < 1 { return; }
+    let ring_start = state[DS_KV_RING_START];
+    let ring_end = state[DS_KV_RING_END];
+    let kvh = h / gqa_group as usize;
+    let kv_off = kvh * HD;
+    let elem = kv_off + tid;
+    let q_off = elems + elem;
+    let f16_off = elems * 2 + elem * 2;
+    let pbase = h * n_cells;
+    static mut ROWP: SharedArray<u64, CHUNK> = SharedArray::UNINIT;
+    static mut SCL: SharedArray<f32, 1024> = SharedArray::UNINIT;
+    if tid < CHUNK {
+        let c = c0 + tid;
+        if c < c1 {
+            let cc = unsafe { cells[c] };
+            let row = kv_row_ptr(
+                host_kv, ring_kv, stage_kv, stage_table, row_bytes,
+                ring_mask as usize, ring_start, ring_end, cc,
+            );
+            unsafe { ROWP[tid] = row as usize as u64 };
+            if format == 1 {
+                let sc_base = 2 * elems + (elems / 64) * 2;
+                let g0 = kv_off / 64;
+                let mut g = 0;
+                while g < HD / 64 {
+                    let bits = kv_read_u16(row, sc_base + (g0 + g) * 2) as u32;
+                    unsafe {
+                        SCL[tid * (HD / 64) + g] =
+                            cuda_device::convert::cvt_f32_f16x2_lo(bits);
+                    }
+                    g += 1;
+                }
+            }
+        } else {
+            unsafe { ROWP[tid] = 0 };
+        }
+    }
+    thread::sync_threads();
+    let sc_group = tid / 64;
+    let mut acc = 0.0f32;
+    let mut c = c0;
+    while c < c1 {
+        let ci = c - c0;
+        let row = unsafe { ROWP[ci] } as usize as *const u8;
+        let p = unsafe { probs[pbase + c] };
+        let vf = if format == 1 {
+            let q = unsafe { *row.add(q_off) } as i8 as f32;
+            let sc = unsafe { SCL[ci * (HD / 64) + sc_group] };
+            q * sc
+        } else {
+            let bits = kv_read_u16(row, f16_off) as u32;
+            cuda_device::convert::cvt_f32_f16x2_lo(bits)
+        };
+        acc += p * vf;
+        c += 1;
+    }
+    unsafe { partial[(chunk * n_head as usize + h) * HD + tid] = acc };
+}
+
+/// Decode selection attention, finalize: sum V chunk partials in ascending
+/// chunk order, apply the per-dim sigmoid output gate.
+#[kernel]
+pub fn attend_select_finalize(
+    partial: &[f32],
+    qg: &[f32],
+    out: &mut [f32],
+    n_chunks: u32,
+    n_head: u32,
+) {
+    const HD: usize = 256;
+    let gid = thread::index_1d().get();
+    let h = (gid / 256) as usize;
+    let tid = gid % 256;
+    if h >= n_head as usize {
+        return;
+    }
+    let nh = n_head as usize;
+    let mut acc = 0.0f32;
+    let mut ch = 0;
+    while ch < n_chunks as usize {
+        acc += unsafe { partial[(ch * nh + h) * HD + tid] };
+        ch += 1;
+    }
+    let gate = unsafe { qg[h * 2 * HD + HD + tid] };
+    unsafe { out[h * HD + tid] = acc * (1.0 / (1.0 + (-gate).exp())) };
+}
+
 /// Batched host-backed attention (prefill chunks or multi-token verify).
 #[kernel]
 pub fn attend_batch_host(

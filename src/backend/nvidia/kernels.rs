@@ -49,6 +49,12 @@ pub struct NvKernels {
     kv_append_host_q8_state: Function,
     kv_append_host_q8_batch: Function,
     attend_dense_host: Function,
+    attend_select_score_dev: Function,
+    attend_select_score_host: Function,
+    attend_select_softmax: Function,
+    attend_select_v_dev: Function,
+    attend_select_v_host: Function,
+    attend_select_finalize: Function,
     attend_batch_host: Function,
     attend_batch_tc: Function,
     indexer_pool: Function,
@@ -211,6 +217,12 @@ impl NvKernels {
             kv_append_host_q8_state: resolve("kv_append_host_q8_state")?,
             kv_append_host_q8_batch: resolve("kv_append_host_q8_batch")?,
             attend_dense_host: resolve("attend_dense_host")?,
+            attend_select_score_dev: resolve("attend_select_score_dev")?,
+            attend_select_score_host: resolve("attend_select_score_host")?,
+            attend_select_softmax: resolve("attend_select_softmax")?,
+            attend_select_v_dev: resolve("attend_select_v_dev")?,
+            attend_select_v_host: resolve("attend_select_v_host")?,
+            attend_select_finalize: resolve("attend_select_finalize")?,
             attend_batch_host: resolve("attend_batch_host")?,
             attend_batch_tc: resolve("attend_batch_tc")?,
             indexer_pool: resolve("indexer_pool")?,
@@ -1335,6 +1347,350 @@ impl NvKernels {
             (&mut p_bt as *mut u32).cast(),
         ];
         self.launch(gpu, &self.kv_append_host_q8_batch, blocks, &mut params)
+    }
+
+    /// Decode selection attention score phase over device FP16 KV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_select_score_dev(
+        &self,
+        gpu: &Gpu,
+        qg: &DeviceBuffer<f32>,
+        kv_k: &DeviceBuffer<u16>,
+        cells: &DeviceBuffer<u32>,
+        scores: &mut DeviceBuffer<f32>,
+        n_cells: u32,
+        n_head: u32,
+        n_kv: u32,
+        gqa_group: u32,
+        chunks: u32,
+    ) -> R<()> {
+        const HD: usize = 256;
+        if cells.len() < n_cells as usize
+            || qg.len() < n_head as usize * 2 * HD
+            || scores.len() < n_head as usize * n_cells as usize
+            || kv_k.len() < n_kv as usize * HD
+        {
+            return Err(ModelError("attend_select_score_dev: bad shapes".into()));
+        }
+        let blocks = n_head * chunks;
+        let mut p_qg = qg.cu_deviceptr();
+        let mut p_qgl = qg.len();
+        let mut p_k = kv_k.cu_deviceptr();
+        let mut p_kl = kv_k.len();
+        let mut p_c = cells.cu_deviceptr();
+        let mut p_cl = cells.len();
+        let mut p_s = scores.cu_deviceptr();
+        let mut p_sl = scores.len();
+        let mut p_nc = n_cells;
+        let mut p_nh = n_head;
+        let mut p_nkv = n_kv;
+        let mut p_grp = gqa_group;
+        let mut p_ch = chunks;
+        let mut params: [*mut c_void; 13] = [
+            (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qgl as *mut usize).cast(),
+            (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kl as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_nc as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+            (&mut p_grp as *mut u32).cast(),
+            (&mut p_ch as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_select_score_dev, blocks, &mut params)
+    }
+
+    /// Decode selection attention score phase over host-backed/staged/ring KV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_select_score_host(
+        &self,
+        gpu: &Gpu,
+        qg: &DeviceBuffer<f32>,
+        host_kv: &MappedBytes,
+        ring_kv: &DeviceBuffer<u8>,
+        stage_kv: &DeviceBuffer<u8>,
+        stage_table: &DeviceBuffer<u32>,
+        cells: &DeviceBuffer<u32>,
+        scores: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        n_cells: u32,
+        n_head: u32,
+        n_kv: u32,
+        gqa_group: u32,
+        ring_mask: u32,
+        format: u32,
+        chunks: u32,
+    ) -> R<()> {
+        const HD: usize = 256;
+        let elems = n_kv as usize * HD;
+        let row_bytes = if format == 1 {
+            elems * 2 + (elems / 64) * 4
+        } else {
+            elems * 4
+        };
+        if cells.len() < n_cells as usize
+            || qg.len() < n_head as usize * 2 * HD
+            || scores.len() < n_head as usize * n_cells as usize
+            || host_kv.len() / row_bytes < 1
+            || state.len() < 4
+        {
+            return Err(ModelError("attend_select_score_host: bad shapes".into()));
+        }
+        let blocks = n_head * chunks;
+        let mut p_qg = qg.cu_deviceptr();
+        let mut p_qgl = qg.len();
+        let mut p_h = host_kv.dev_ptr();
+        let mut p_hl = host_kv.len();
+        let mut p_r = ring_kv.cu_deviceptr();
+        let mut p_rl = ring_kv.len();
+        let mut p_stk = stage_kv.cu_deviceptr();
+        let mut p_stkl = stage_kv.len();
+        let mut p_tab = stage_table.cu_deviceptr();
+        let mut p_tabl = stage_table.len();
+        let mut p_c = cells.cu_deviceptr();
+        let mut p_cl = cells.len();
+        let mut p_s = scores.cu_deviceptr();
+        let mut p_sl = scores.len();
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
+        let mut p_nc = n_cells;
+        let mut p_nh = n_head;
+        let mut p_nkv = n_kv;
+        let mut p_grp = gqa_group;
+        let mut p_mask = ring_mask;
+        let mut p_fmt = format;
+        let mut p_ch = chunks;
+        let mut params: [*mut c_void; 23] = [
+            (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qgl as *mut usize).cast(),
+            (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_hl as *mut usize).cast(),
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_stk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stkl as *mut usize).cast(),
+            (&mut p_tab as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tabl as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
+            (&mut p_nc as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+            (&mut p_grp as *mut u32).cast(),
+            (&mut p_mask as *mut u32).cast(),
+            (&mut p_fmt as *mut u32).cast(),
+            (&mut p_ch as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_select_score_host, blocks, &mut params)
+    }
+
+    pub fn attend_select_softmax(
+        &self,
+        gpu: &Gpu,
+        scores: &mut DeviceBuffer<f32>,
+        n_cells: u32,
+        n_head: u32,
+    ) -> R<()> {
+        if scores.len() < n_head as usize * n_cells as usize {
+            return Err(ModelError("attend_select_softmax: bad shapes".into()));
+        }
+        let mut p_s = scores.cu_deviceptr();
+        let mut p_sl = scores.len();
+        let mut p_nc = n_cells;
+        let mut p_nh = n_head;
+        let mut params: [*mut c_void; 4] = [
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_nc as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_select_softmax, n_head, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_select_v_dev(
+        &self,
+        gpu: &Gpu,
+        kv_v: &DeviceBuffer<u16>,
+        cells: &DeviceBuffer<u32>,
+        probs: &DeviceBuffer<f32>,
+        partial: &mut DeviceBuffer<f32>,
+        n_cells: u32,
+        n_head: u32,
+        n_kv: u32,
+        gqa_group: u32,
+        chunks: u32,
+    ) -> R<()> {
+        const HD: usize = 256;
+        if cells.len() < n_cells as usize
+            || probs.len() < n_head as usize * n_cells as usize
+            || partial.len() < n_head as usize * chunks as usize * HD
+            || kv_v.len() < n_kv as usize * HD
+        {
+            return Err(ModelError("attend_select_v_dev: bad shapes".into()));
+        }
+        let blocks = n_head * chunks;
+        let mut p_v = kv_v.cu_deviceptr();
+        let mut p_vl = kv_v.len();
+        let mut p_c = cells.cu_deviceptr();
+        let mut p_cl = cells.len();
+        let mut p_p = probs.cu_deviceptr();
+        let mut p_pl = probs.len();
+        let mut p_o = partial.cu_deviceptr();
+        let mut p_ol = partial.len();
+        let mut p_nc = n_cells;
+        let mut p_nh = n_head;
+        let mut p_nkv = n_kv;
+        let mut p_grp = gqa_group;
+        let mut p_ch = chunks;
+        let mut params: [*mut c_void; 13] = [
+            (&mut p_v as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vl as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cl as *mut usize).cast(),
+            (&mut p_p as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_pl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nc as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+            (&mut p_grp as *mut u32).cast(),
+            (&mut p_ch as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_select_v_dev, blocks, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_select_v_host(
+        &self,
+        gpu: &Gpu,
+        host_kv: &MappedBytes,
+        ring_kv: &DeviceBuffer<u8>,
+        stage_kv: &DeviceBuffer<u8>,
+        stage_table: &DeviceBuffer<u32>,
+        cells: &DeviceBuffer<u32>,
+        probs: &DeviceBuffer<f32>,
+        partial: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        n_cells: u32,
+        n_head: u32,
+        n_kv: u32,
+        gqa_group: u32,
+        ring_mask: u32,
+        format: u32,
+        chunks: u32,
+    ) -> R<()> {
+        const HD: usize = 256;
+        let elems = n_kv as usize * HD;
+        let row_bytes = if format == 1 {
+            elems * 2 + (elems / 64) * 4
+        } else {
+            elems * 4
+        };
+        if cells.len() < n_cells as usize
+            || probs.len() < n_head as usize * n_cells as usize
+            || partial.len() < n_head as usize * chunks as usize * HD
+            || host_kv.len() / row_bytes < 1
+            || state.len() < 4
+        {
+            return Err(ModelError("attend_select_v_host: bad shapes".into()));
+        }
+        let blocks = n_head * chunks;
+        let mut p_h = host_kv.dev_ptr();
+        let mut p_hl = host_kv.len();
+        let mut p_r = ring_kv.cu_deviceptr();
+        let mut p_rl = ring_kv.len();
+        let mut p_stk = stage_kv.cu_deviceptr();
+        let mut p_stkl = stage_kv.len();
+        let mut p_tab = stage_table.cu_deviceptr();
+        let mut p_tabl = stage_table.len();
+        let mut p_c = cells.cu_deviceptr();
+        let mut p_cl = cells.len();
+        let mut p_p = probs.cu_deviceptr();
+        let mut p_pl = probs.len();
+        let mut p_o = partial.cu_deviceptr();
+        let mut p_ol = partial.len();
+        let mut p_st = state.cu_deviceptr();
+        let mut p_stl = state.len();
+        let mut p_nc = n_cells;
+        let mut p_nh = n_head;
+        let mut p_nkv = n_kv;
+        let mut p_grp = gqa_group;
+        let mut p_mask = ring_mask;
+        let mut p_fmt = format;
+        let mut p_ch = chunks;
+        let mut params: [*mut c_void; 23] = [
+            (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_hl as *mut usize).cast(),
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_stk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stkl as *mut usize).cast(),
+            (&mut p_tab as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tabl as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cl as *mut usize).cast(),
+            (&mut p_p as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_pl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_st as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stl as *mut usize).cast(),
+            (&mut p_nc as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+            (&mut p_grp as *mut u32).cast(),
+            (&mut p_mask as *mut u32).cast(),
+            (&mut p_fmt as *mut u32).cast(),
+            (&mut p_ch as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_select_v_host, blocks, &mut params)
+    }
+
+    pub fn attend_select_finalize(
+        &self,
+        gpu: &Gpu,
+        partial: &DeviceBuffer<f32>,
+        qg: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        n_chunks: u32,
+        n_head: u32,
+    ) -> R<()> {
+        const HD: usize = 256;
+        if partial.len() < n_head as usize * n_chunks as usize * HD
+            || qg.len() < n_head as usize * 2 * HD
+            || out.len() < n_head as usize * HD
+        {
+            return Err(ModelError("attend_select_finalize: bad shapes".into()));
+        }
+        let mut p_p = partial.cu_deviceptr();
+        let mut p_pl = partial.len();
+        let mut p_q = qg.cu_deviceptr();
+        let mut p_ql = qg.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_nc = n_chunks;
+        let mut p_nh = n_head;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_p as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_pl as *mut usize).cast(),
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nc as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.attend_select_finalize, n_head, &mut params)
     }
 
     #[allow(clippy::too_many_arguments)]

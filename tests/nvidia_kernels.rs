@@ -755,6 +755,109 @@ fn attention_dense_matches_cpu() {
 }
 
 #[test]
+fn attention_select_chunks_match_dense() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+    use inferram::dequant::fp32_to_fp16;
+
+    const HD: usize = 256;
+    const NH: usize = 16;
+    const NKV: usize = 2;
+    const GROUP: usize = NH / NKV;
+    const CAP: usize = 2051;
+    const N_CELLS: usize = 700;
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let hash = |i: u32, seed: u32| -> u32 {
+        (i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)).wrapping_add(0x9e3779b9)
+    };
+    let qg: Vec<f32> = (0..NH * 2 * HD)
+        .map(|i| ((hash(i as u32, 77) % 2000) as f32 / 1000.0) - 1.0)
+        .collect();
+    let kv_k: Vec<u16> = (0..CAP * NKV * HD)
+        .map(|i| fp32_to_fp16(((hash(i as u32, 31) % 2000) as f32 / 1000.0) - 1.0))
+        .collect();
+    let kv_v: Vec<u16> = (0..CAP * NKV * HD)
+        .map(|i| fp32_to_fp16(((hash(i as u32, 47) % 2000) as f32 / 1000.0) - 1.0))
+        .collect();
+    let cells: Vec<u32> = (0..CAP as u32)
+        .filter(|c| c % 2 == 0)
+        .take(N_CELLS)
+        .collect();
+    let qg_dev = DeviceBuffer::from_host(&gpu.stream, &qg).expect("qg");
+    let kk_dev = DeviceBuffer::from_host(&gpu.stream, &kv_k).expect("kvk");
+    let vv_dev = DeviceBuffer::from_host(&gpu.stream, &kv_v).expect("kvv");
+    let cells_dev = DeviceBuffer::from_host(&gpu.stream, &cells).expect("cells");
+    let state = state_dev(&gpu, 0, 0, 0);
+    let mut old_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * HD).expect("old out");
+    kernels
+        .attend_dense(
+            &gpu,
+            &qg_dev,
+            &kk_dev,
+            &vv_dev,
+            &cells_dev,
+            &mut old_out,
+            &state,
+            N_CELLS as u32,
+            NH as u32,
+            NKV as u32,
+            GROUP as u32,
+        )
+        .expect("attend_dense");
+    let mut scores = DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * N_CELLS).expect("scores");
+    let v_chunks = N_CELLS.div_ceil(256) as u32;
+    let mut partial =
+        DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * v_chunks as usize * HD).expect("partial");
+    let mut new_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, NH * HD).expect("new out");
+    kernels
+        .attend_select_score_dev(
+            &gpu,
+            &qg_dev,
+            &kk_dev,
+            &cells_dev,
+            &mut scores,
+            N_CELLS as u32,
+            NH as u32,
+            NKV as u32,
+            GROUP as u32,
+            N_CELLS.div_ceil(128) as u32,
+        )
+        .expect("score");
+    kernels
+        .attend_select_softmax(&gpu, &mut scores, N_CELLS as u32, NH as u32)
+        .expect("softmax");
+    kernels
+        .attend_select_v_dev(
+            &gpu,
+            &vv_dev,
+            &cells_dev,
+            &scores,
+            &mut partial,
+            N_CELLS as u32,
+            NH as u32,
+            NKV as u32,
+            GROUP as u32,
+            v_chunks,
+        )
+        .expect("v");
+    kernels
+        .attend_select_finalize(&gpu, &partial, &qg_dev, &mut new_out, v_chunks, NH as u32)
+        .expect("finalize");
+    let old = old_out.to_host_vec(&gpu.stream).expect("d2h old");
+    let new = new_out.to_host_vec(&gpu.stream).expect("d2h new");
+    let err = max_rel_err(&old, &new);
+    eprintln!("attend_select chunks vs attend_dense max rel err: {err:.3e}");
+    assert!(err < 1e-4, "select attention diverges: {err}");
+    eprintln!("PASS attention_select_chunks_match_dense");
+}
+
+#[test]
 fn gdn_step_matches_cpu() {
     if skip_msg() {
         return;
