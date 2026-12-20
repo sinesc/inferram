@@ -2541,8 +2541,8 @@ fn mapped_host_memory_carries_publications_both_ways() {
 /// P10d: `moe_wait`'s four exits. The fast path (router says nothing missing)
 /// returns without touching the doorbell; the slow path spins until every missing
 /// doorbell is rung by a *copy-stream* write (the publication path), and escapes
-/// both when the budget runs out and when the host raises the stop flag in mapped
-/// memory.
+/// both when the wall-clock timeout runs out and when the host raises the stop
+/// flag in mapped memory.
 #[test]
 fn moe_wait_exits() {
     if skip_msg() {
@@ -2636,8 +2636,9 @@ fn moe_wait_exits() {
     }
     gpu.copy_stream.synchronize().expect("sync");
 
-    // 3. budget escape: nothing publishes
+    // 3. timeout escape: nothing publishes (200 ms wall clock via globaltimer)
     sh.store(0, 0);
+    let tt = Instant::now();
     kernels
         .moe_wait(
             &gpu,
@@ -2649,10 +2650,15 @@ fn moe_wait_exits() {
             0,
             NEXP as u32,
             K as u32,
-            400,
+            200_000,
         )
         .expect("launch moe_wait");
     assert_eq!(status.to_host_vec(&gpu.stream).expect("d2h")[0], 0);
+    let dt = tt.elapsed().as_secs_f64();
+    assert!(
+        dt >= 0.05 && dt < 1.0,
+        "moe_wait timeout was not wall-clock bounded: {dt:.3}s"
+    );
 
     // 4. cooperative stop: host writes the mapped stop word while the kernel spins
     sh.store(0, 0);

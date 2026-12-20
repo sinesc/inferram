@@ -1053,7 +1053,7 @@ fn finish_decode_token(weights: &NvWeights, tt0: std::time::Instant) -> R<Vec<f3
         return Err(ModelError(format!(
             "expert wait failed in layer {l} (status {st}): {}",
             match st {
-                0 => "spin budget expired without the upload landing",
+                0 => "expert wait timed out without the upload landing",
                 2 => "token was cancelled",
                 _ => "unknown wait status",
             }
@@ -2038,7 +2038,7 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
             il as u32,
             n_expert,
             n_used,
-            w.wait_budget(),
+            w.wait_timeout_us(),
         )?;
     }
 

@@ -134,6 +134,16 @@ impl MappedHost {
         unsafe { &*(self.host.add(i) as *const AtomicU32) }
     }
 
+    /// Host address of word `i` (async-signal-safe stop-word access).
+    pub fn host_word_addr(&self, i: usize) -> usize {
+        assert!(
+            i < self.len,
+            "mapped host word {i} out of range {}",
+            self.len
+        );
+        unsafe { self.host.add(i) as usize }
+    }
+
     /// Host load, acquire-ordered against a device release store.
     pub fn load(&self, i: usize) -> u32 {
         self.at(i).load(Ordering::Acquire)

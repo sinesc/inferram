@@ -63,6 +63,31 @@ pub mod uploader;
 #[cfg(feature = "nvidia")]
 pub mod weights;
 
+/// Install SIGINT/SIGTERM cleanup for processes using the NVIDIA backend:
+/// cancel any active device wait (sets the mapped stop word polled by
+/// `moe_wait`/`moe_wait_batch`) and exit immediately. Without this, a signal
+/// arriving while the GPU spins in a wait kernel leaves context teardown
+/// waiting for that kernel's timeout, showing 100% GPU utilization after the
+/// server is gone.
+#[cfg(all(feature = "nvidia", unix))]
+pub fn install_signal_cleanup() {
+    use std::os::raw::c_int;
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn _exit(code: c_int) -> !;
+    }
+    extern "C" fn on_signal(sig: c_int) {
+        weights::cancel_active_token();
+        // _exit is async-signal-safe; the driver's fd cleanup waits only for
+        // the kernel to observe the stop word (a few polling iterations).
+        unsafe { _exit(128 + sig) }
+    }
+    unsafe {
+        signal(2, on_signal); // SIGINT
+        signal(15, on_signal); // SIGTERM
+    }
+}
+
 /// Default prefill chunk size (tokens per batched forward chunk). 512 keeps
 /// small-context sessions/scratch compact; long prompts benefit from
 /// `--prefill-batch 1024` (fewer MoE expert uploads per token), and

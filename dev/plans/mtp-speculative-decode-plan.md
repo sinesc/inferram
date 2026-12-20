@@ -455,3 +455,15 @@ reduce async MoE wait (~5 ms/round of cold draft-expert uploads) via
 draft-aware warm/residency or overlapping `moe_wait_batch` with next-layer
 compute; optional dynamic `n_tiles` grid sizing / further persistent-kernel
 tuning.
+
+### Shutdown safety follow-up
+
+- `moe_wait` / `moe_wait_batch` timeout budget changed from spin count
+  (`100M` spins; arch/JIT dependent) to wall-clock microseconds via
+  `%globaltimer`, default `MOE_WAIT_TIMEOUT_US = 2_000_000` (2 s).
+- Added Unix SIGINT/SIGTERM handler in `main` (`nvidia::install_signal_cleanup`)
+  that sets the active model's mapped stop word and exits with 128+signal, so
+  context teardown does not wait minutes on a spinning wait kernel.
+- Streaming server disconnects now stop generation (`client_gone`) and reset
+  the session instead of burning the remaining token budget.
+

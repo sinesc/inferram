@@ -396,6 +396,7 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
         .max()
         .unwrap_or(0);
     let mut sent = 0usize;
+    let mut client_gone = false;
 
     macro_rules! handle_token {
         ($next:expr) => {{
@@ -422,12 +423,21 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
                     String::new()
                 };
                 sent = sent.max(cut);
-                let _ = out.send(Out::Delta {
-                    reasoning: r_piece,
-                    content: piece,
-                });
+                if out
+                    .send(Out::Delta {
+                        reasoning: r_piece,
+                        content: piece,
+                    })
+                    .is_err()
+                {
+                    // the client disconnected: stop generating instead of
+                    // draining the whole max_tokens budget in the background
+                    client_gone = true;
+                }
             }
-            if let Some(pos) = hit {
+            if client_gone {
+                false
+            } else if let Some(pos) = hit {
                 // the stop string itself is not part of the answer
                 text = full[..pos].to_string();
                 sent = pos;
@@ -549,6 +559,13 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
                 }
             };
         }
+    }
+
+    if client_gone {
+        // aborted mid-stream: discard the partial turn state so the next
+        // request starts from a clean session (and no queued work spins)
+        sess.reset();
+        return;
     }
 
     if !clipped {

@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -128,7 +128,26 @@ const SH_LOG: usize = 4;
 /// first token reads its 8 experts per layer from disk, which measured 560 ms on
 /// the slowest layer here, so the bound has to sit far above a slow *normal*
 /// upload - a lost job is a bug or an I/O error, never normal operation.
-const MOE_WAIT_BUDGET: u32 = 100_000_000;
+/// Wall-clock timeout for a decode token's expert wait, in microseconds.
+/// `moe_wait` reads `%globaltimer`, so this bounds how long the GPU can sit in
+/// the spin kernel even if the host disappears (a killed process then waits at
+/// most this long for context teardown instead of minutes).
+const MOE_WAIT_TIMEOUT_US: u32 = 2_000_000;
+
+/// Host address of the live `NvWeights` shared stop word, for the signal
+/// handler in `nvidia::install_signal_cleanup`.
+static ACTIVE_STOP_WORD: AtomicUsize = AtomicUsize::new(0);
+
+/// Async-signal-safe cooperative cancel for the active model: sets the mapped
+/// stop flag every `moe_wait`/`moe_wait_batch` polls, so a running device wait
+/// exits promptly instead of blocking context teardown.
+pub fn cancel_active_token() {
+    let p = ACTIVE_STOP_WORD.load(Ordering::Relaxed);
+    if p != 0 {
+        let w = unsafe { &*(p as *const AtomicU32) };
+        w.store(1, Ordering::Release);
+    }
+}
 
 /// Upper bound on the experts one layer selects (the router log entry size and
 /// the fused kernels' geometry both depend on it; this artifact family uses 8).
@@ -350,8 +369,8 @@ pub struct NvWeights {
     batch_t: AtomicU32,
     /// `INFERRAM_NVIDIA_NOWAIT` debug bypass for `moe_wait`
     nowait: u32,
-    /// expert wait budget in spins (see `moe_wait`)
-    wait_budget: u32,
+    /// expert wait timeout in microseconds (see `moe_wait`)
+    wait_timeout_us: u32,
     /// pinned staging the token's logits and wait status are copied into before
     /// the done marker; the decode thread reads them straight after it
     logits_pinned: PinnedHostBuffer<f32>,
@@ -700,7 +719,7 @@ impl NvWeights {
             .map_err(|e| ModelError(format!("logits staging: {e:?}")))?;
         let status_pinned_buf = PinnedHostBuffer::zeroed(&gpu.ctx, prof_dims.0)
             .map_err(|e| ModelError(format!("status staging: {e:?}")))?;
-        Ok(NvWeights {
+        let weights = NvWeights {
             arch,
             gpu,
             theta_scale,
@@ -722,7 +741,7 @@ impl NvWeights {
             head_next: AtomicU32::new(0),
             batch_t: AtomicU32::new(1),
             nowait: u32::from(std::env::var("INFERRAM_NVIDIA_NOWAIT").ok().as_deref() == Some("1")),
-            wait_budget: MOE_WAIT_BUDGET,
+            wait_timeout_us: MOE_WAIT_TIMEOUT_US,
             logits_pinned: logits_pinned_buf,
             status_pinned: status_pinned_buf,
             profile: Mutex::new(ExpertProfile::new(prof_dims.0, prof_dims.1)),
@@ -749,7 +768,14 @@ impl NvWeights {
             targets: Mutex::new(VecDeque::new()),
             up,
             mtp: mtp_weights,
-        })
+        };
+        ACTIVE_STOP_WORD.store(
+            weights
+                .shared
+                .host_word_addr(crate::backend::nvidia::weights::SH_STOP),
+            Ordering::Relaxed,
+        );
+        Ok(weights)
     }
 
     /// Address of the 24-byte slot-table entry for one (layer, expert).
@@ -813,9 +839,9 @@ impl NvWeights {
         &self.status_pinned
     }
 
-    /// Spin budget for `moe_wait`.
-    pub fn wait_budget(&self) -> u32 {
-        self.wait_budget
+    /// Wall-clock timeout for `moe_wait`/`moe_wait_batch`, in microseconds.
+    pub fn wait_timeout_us(&self) -> u32 {
+        self.wait_timeout_us
     }
 
     /// Non-zero when `INFERRAM_NVIDIA_NOWAIT` is set: the decode path then skips

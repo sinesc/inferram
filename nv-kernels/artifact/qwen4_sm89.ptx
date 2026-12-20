@@ -28489,22 +28489,22 @@ $L__BB87_32:                            // %bb72
 {
 	.reg .pred 	%p<22>;
 	.reg .b32 	%r<25>;
-	.reg .b64 	%rd<17>;
+	.reg .b64 	%rd<21>;
 
 // %bb.0:                               // %entry
-	ld.param.b64 	%rd5, [moe_wait_param_0];
-	ld.param.b64 	%rd6, [moe_wait_param_2];
-	cvta.to.global.u64 	%rd1, %rd6;
-	ld.param.b64 	%rd7, [moe_wait_param_4];
-	cvta.to.global.u64 	%rd2, %rd7;
-	cvta.to.global.u64 	%rd3, %rd5;
-	ld.param.b64 	%rd8, [moe_wait_param_8];
-	cvta.to.global.u64 	%rd4, %rd8;
+	ld.param.b64 	%rd7, [moe_wait_param_0];
+	ld.param.b64 	%rd8, [moe_wait_param_2];
+	cvta.to.global.u64 	%rd1, %rd8;
+	ld.param.b64 	%rd9, [moe_wait_param_4];
+	cvta.to.global.u64 	%rd2, %rd9;
+	cvta.to.global.u64 	%rd3, %rd7;
+	ld.param.b64 	%rd10, [moe_wait_param_8];
+	cvta.to.global.u64 	%rd4, %rd10;
 	mov.u32 	%r4, %ctaid.x;
 	mov.u32 	%r5, %ntid.x;
 	mov.u32 	%r6, %tid.x;
-	mul.wide.u32 	%rd9, %r4, %r5;
-	cvt.u64.u32 	%rd10, %r6;
+	mul.wide.u32 	%rd11, %r4, %r5;
+	cvt.u64.u32 	%rd12, %r6;
 	mov.u32 	%r7, %ntid.y;
 	mov.u32 	%r8, %nctaid.y;
 	setp.eq.b32 	%p1, %r7, 1;
@@ -28517,8 +28517,8 @@ $L__BB87_32:                            // %bb72
 	and.pred 	%p6, %p4, %p5;
 	and.pred 	%p7, %p3, %p6;
 	not.pred 	%p8, %p7;
-	or.b64 	%rd11, %rd9, %rd10;
-	setp.ne.b64 	%p9, %rd11, 0;
+	or.b64 	%rd13, %rd11, %rd12;
+	setp.ne.b64 	%p9, %rd13, 0;
 	or.pred 	%p10, %p8, %p9;
 	@%p10 bra 	$L__BB88_15;
 	bra.uni 	$L__BB88_1;
@@ -28529,39 +28529,41 @@ $L__BB88_1:                             // %bb3
 	mov.b32 	%r24, %r11;
 	@%p11 bra 	$L__BB88_14;
 	bra.uni 	$L__BB88_2;
-$L__BB88_2:                             // %bb8.preheader
+$L__BB88_2:                             // %bb7
 	ld.param.b32 	%r3, [moe_wait_param_11];
 	ld.param.b32 	%r2, [moe_wait_param_10];
-	ld.param.b64 	%rd12, [moe_wait_param_6];
+	ld.param.b64 	%rd14, [moe_wait_param_6];
+	mov.u64 	%rd5, %globaltimer;
+	mul.wide.u32 	%rd6, %r3, 1000;
 	mov.b32 	%r21, 0;
 	setp.eq.b32 	%p13, %r2, 0;
-$L__BB88_3:                             // %bb8
+$L__BB88_3:                             // %bb9
                                         // =>This Loop Header: Depth=1
                                         //     Child Loop BB88_7 Depth 2
 	and.b32 	%r12, %r21, 63;
 	setp.ne.b32 	%p12, %r12, 0;
 	@%p12 bra 	$L__BB88_5;
 	bra.uni 	$L__BB88_4;
-$L__BB88_4:                             // %bb9
+$L__BB88_4:                             // %bb10
                                         //   in Loop: Header=BB88_3 Depth=1
 	// begin inline asm
-	ld.acquire.sys.b32 %r13, [%rd12];
+	ld.acquire.sys.b32 %r13, [%rd14];
 	// end inline asm
 	setp.ne.b32 	%p14, %r13, 0;
 	or.pred 	%p15, %p14, %p13;
 	@%p15 bra 	$L__BB88_13;
 	bra.uni 	$L__BB88_6;
-$L__BB88_5:                             // %bb19
+$L__BB88_5:                             // %bb20
                                         //   in Loop: Header=BB88_3 Depth=1
 	mov.b32 	%r24, %r11;
 	@%p13 bra 	$L__BB88_14;
 	bra.uni 	$L__BB88_6;
-$L__BB88_6:                             // %bb21.preheader
+$L__BB88_6:                             // %bb22.preheader
                                         //   in Loop: Header=BB88_3 Depth=1
 	mov.b32 	%r22, 0;
-	mov.b64 	%rd16, %rd2;
+	mov.b64 	%rd20, %rd2;
 	mov.b32 	%r23, %r22;
-$L__BB88_7:                             // %bb21
+$L__BB88_7:                             // %bb22
                                         //   Parent Loop BB88_3 Depth=1
                                         // =>  This Inner Loop Header: Depth=2
 	and.b32 	%r14, %r22, 31;
@@ -28571,50 +28573,52 @@ $L__BB88_7:                             // %bb21
 	not.pred 	%p17, %p16;
 	@%p17 bra 	$L__BB88_9;
 	bra.uni 	$L__BB88_8;
-$L__BB88_8:                             // %bb22
+$L__BB88_8:                             // %bb23
                                         //   in Loop: Header=BB88_7 Depth=2
-	ld.global.nc.b32 	%r18, [%rd16];
-	mul.wide.u32 	%rd14, %r18, 4;
-	add.s64 	%rd15, %rd3, %rd14;
-	cvta.global.u64 	%rd13, %rd15;
+	ld.global.nc.b32 	%r18, [%rd20];
+	mul.wide.u32 	%rd16, %r18, 4;
+	add.s64 	%rd17, %rd3, %rd16;
+	cvta.global.u64 	%rd15, %rd17;
 	// begin inline asm
-	ld.acquire.gpu.b32 %r17, [%rd13];
+	ld.acquire.gpu.b32 %r17, [%rd15];
 	// end inline asm
 	setp.eq.b32 	%p18, %r17, 0;
 	selp.b32 	%r19, 1, 0, %p18;
 	add.s32 	%r23, %r23, %r19;
-$L__BB88_9:                             // %bb33
+$L__BB88_9:                             // %bb34
                                         //   in Loop: Header=BB88_7 Depth=2
 	add.s32 	%r22, %r22, 1;
-	add.s64 	%rd16, %rd16, 4;
+	add.s64 	%rd20, %rd20, 4;
 	setp.ne.b32 	%p19, %r2, %r22;
 	@%p19 bra 	$L__BB88_7;
 	bra.uni 	$L__BB88_10;
-$L__BB88_10:                            // %bb34.loopexit
+$L__BB88_10:                            // %bb35.loopexit
                                         //   in Loop: Header=BB88_3 Depth=1
 	setp.eq.b32 	%p20, %r23, 0;
 	mov.b32 	%r24, %r11;
 	@%p20 bra 	$L__BB88_14;
 	bra.uni 	$L__BB88_11;
-$L__BB88_11:                            // %bb36
+$L__BB88_11:                            // %bb37
                                         //   in Loop: Header=BB88_3 Depth=1
-	add.s32 	%r21, %r21, 1;
-	setp.gt.u32 	%p21, %r21, %r3;
+	mov.u64 	%rd18, %globaltimer;
+	sub.s64 	%rd19, %rd18, %rd5;
+	setp.ge.u64 	%p21, %rd19, %rd6;
 	mov.b32 	%r24, 0;
 	@%p21 bra 	$L__BB88_14;
 	bra.uni 	$L__BB88_12;
-$L__BB88_12:                            // %bb39
+$L__BB88_12:                            // %bb42
                                         //   in Loop: Header=BB88_3 Depth=1
+	add.s32 	%r21, %r21, 1;
 	mov.b32 	%r20, 200;
 	// begin inline asm
 	nanosleep.u32 %r20;
 	// end inline asm
 	bra.uni 	$L__BB88_3;
-$L__BB88_13:                            // %bb45.sink.split.loopexit.split.loop.exit11
+$L__BB88_13:                            // %bb47.sink.split.loopexit.split.loop.exit11
 	selp.b32 	%r24, 2, 1, %p14;
-$L__BB88_14:                            // %bb45.sink.split
+$L__BB88_14:                            // %bb47.sink.split
 	st.global.b32 	[%rd4], %r24;
-$L__BB88_15:                            // %bb45
+$L__BB88_15:                            // %bb47
 	ret;
                                         // -- End function
 }
@@ -28639,22 +28643,22 @@ $L__BB88_15:                            // %bb45
 {
 	.reg .pred 	%p<27>;
 	.reg .b32 	%r<36>;
-	.reg .b64 	%rd<35>;
+	.reg .b64 	%rd<39>;
 
 // %bb.0:                               // %entry
-	ld.param.b64 	%rd9, [moe_wait_batch_param_0];
-	ld.param.b64 	%rd10, [moe_wait_batch_param_2];
-	cvta.to.global.u64 	%rd1, %rd10;
-	cvta.to.global.u64 	%rd2, %rd9;
-	ld.param.b64 	%rd11, [moe_wait_batch_param_4];
-	cvta.to.global.u64 	%rd3, %rd11;
-	ld.param.b64 	%rd12, [moe_wait_batch_param_8];
-	cvta.to.global.u64 	%rd4, %rd12;
+	ld.param.b64 	%rd11, [moe_wait_batch_param_0];
+	ld.param.b64 	%rd12, [moe_wait_batch_param_2];
+	cvta.to.global.u64 	%rd1, %rd12;
+	cvta.to.global.u64 	%rd2, %rd11;
+	ld.param.b64 	%rd13, [moe_wait_batch_param_4];
+	cvta.to.global.u64 	%rd3, %rd13;
+	ld.param.b64 	%rd14, [moe_wait_batch_param_8];
+	cvta.to.global.u64 	%rd4, %rd14;
 	mov.u32 	%r7, %ctaid.x;
 	mov.u32 	%r8, %ntid.x;
 	mov.u32 	%r9, %tid.x;
-	mul.wide.u32 	%rd13, %r7, %r8;
-	cvt.u64.u32 	%rd14, %r9;
+	mul.wide.u32 	%rd15, %r7, %r8;
+	cvt.u64.u32 	%rd16, %r9;
 	mov.u32 	%r10, %ntid.y;
 	mov.u32 	%r11, %nctaid.y;
 	setp.eq.b32 	%p1, %r10, 1;
@@ -28667,8 +28671,8 @@ $L__BB88_15:                            // %bb45
 	and.pred 	%p6, %p4, %p5;
 	and.pred 	%p7, %p3, %p6;
 	not.pred 	%p8, %p7;
-	or.b64 	%rd15, %rd13, %rd14;
-	setp.ne.b64 	%p9, %rd15, 0;
+	or.b64 	%rd17, %rd15, %rd16;
+	setp.ne.b64 	%p9, %rd17, 0;
 	or.pred 	%p10, %p8, %p9;
 	@%p10 bra 	$L__BB89_24;
 	bra.uni 	$L__BB89_1;
@@ -28676,75 +28680,76 @@ $L__BB89_1:                             // %bb4.preheader
 	ld.param.b32 	%r4, [moe_wait_batch_param_12];
 	ld.param.b32 	%r2, [moe_wait_batch_param_10];
 	setp.eq.b32 	%p11, %r4, 0;
-	@%p11 bra 	$L__BB89_10;
+	@%p11 bra 	$L__BB89_9;
 	bra.uni 	$L__BB89_2;
 $L__BB89_2:                             // %bb5.preheader
 	cvt.u64.u32 	%rd5, %r4;
-	and.b64 	%rd29, %rd5, 3;
+	and.b64 	%rd33, %rd5, 3;
 	setp.lt.u32 	%p12, %r4, 4;
 	mov.b32 	%r31, 0;
-	mov.b64 	%rd28, 0;
+	mov.b64 	%rd32, 0;
 	@%p12 bra 	$L__BB89_6;
 	bra.uni 	$L__BB89_3;
 $L__BB89_3:                             // %bb5.preheader.new
 	and.b64 	%rd6, %rd5, 4294967292;
-	add.s64 	%rd27, %rd1, 8;
+	add.s64 	%rd31, %rd1, 8;
 	mov.b32 	%r31, 0;
-	mov.b64 	%rd28, 0;
+	mov.b64 	%rd32, 0;
 $L__BB89_4:                             // %bb5
                                         // =>This Inner Loop Header: Depth=1
-	ld.global.nc.b32 	%r14, [%rd27+-8];
+	ld.global.nc.b32 	%r14, [%rd31+-8];
 	or.b32 	%r15, %r14, %r31;
-	ld.global.nc.b32 	%r16, [%rd27+-4];
+	ld.global.nc.b32 	%r16, [%rd31+-4];
 	or.b32 	%r17, %r16, %r15;
-	ld.global.nc.b32 	%r18, [%rd27];
+	ld.global.nc.b32 	%r18, [%rd31];
 	or.b32 	%r19, %r18, %r17;
-	ld.global.nc.b32 	%r20, [%rd27+4];
+	ld.global.nc.b32 	%r20, [%rd31+4];
 	or.b32 	%r31, %r20, %r19;
-	add.s64 	%rd28, %rd28, 4;
-	add.s64 	%rd27, %rd27, 16;
-	setp.ne.b64 	%p13, %rd6, %rd28;
+	add.s64 	%rd32, %rd32, 4;
+	add.s64 	%rd31, %rd31, 16;
+	setp.ne.b64 	%p13, %rd6, %rd32;
 	@%p13 bra 	$L__BB89_4;
 	bra.uni 	$L__BB89_5;
 $L__BB89_5:                             // %bb7.loopexit.unr-lcssa
-	setp.eq.b64 	%p14, %rd29, 0;
+	setp.eq.b64 	%p14, %rd33, 0;
 	@%p14 bra 	$L__BB89_8;
 	bra.uni 	$L__BB89_6;
 $L__BB89_6:                             // %bb5.epil.preheader
-	shl.b64 	%rd16, %rd28, 2;
-	add.s64 	%rd30, %rd1, %rd16;
+	shl.b64 	%rd18, %rd32, 2;
+	add.s64 	%rd34, %rd1, %rd18;
 $L__BB89_7:                             // %bb5.epil
                                         // =>This Inner Loop Header: Depth=1
 	.pragma "nounroll";
-	ld.global.nc.b32 	%r21, [%rd30];
+	ld.global.nc.b32 	%r21, [%rd34];
 	or.b32 	%r31, %r21, %r31;
-	add.s64 	%rd30, %rd30, 4;
-	add.s64 	%rd29, %rd29, -1;
-	setp.ne.b64 	%p15, %rd29, 0;
+	add.s64 	%rd34, %rd34, 4;
+	add.s64 	%rd33, %rd33, -1;
+	setp.ne.b64 	%p15, %rd33, 0;
 	@%p15 bra 	$L__BB89_7;
 	bra.uni 	$L__BB89_8;
 $L__BB89_8:                             // %bb7.loopexit
-	setp.eq.b32 	%p16, %r31, 0;
+	setp.ne.b32 	%p16, %r31, 0;
 	@%p16 bra 	$L__BB89_10;
 	bra.uni 	$L__BB89_9;
-$L__BB89_9:                             // %bb11.preheader
+$L__BB89_9:                             // %bb8
+	cvt.u64.u32 	%rd38, %r2;
+	mov.b32 	%r35, 1;
+	bra.uni 	$L__BB89_23;
+$L__BB89_10:                            // %bb9
 	ld.param.b32 	%r6, [moe_wait_batch_param_14];
 	ld.param.b32 	%r5, [moe_wait_batch_param_13];
 	ld.param.b32 	%r3, [moe_wait_batch_param_11];
-	ld.param.b64 	%rd19, [moe_wait_batch_param_6];
-	cvt.u64.u32 	%rd34, %r2;
-	mul.wide.u32 	%rd17, %r3, %r2;
-	shl.b64 	%rd18, %rd17, 2;
-	add.s64 	%rd7, %rd2, %rd18;
-	mul.wide.u32 	%rd8, %r5, 4;
+	ld.param.b64 	%rd21, [moe_wait_batch_param_6];
+	mov.u64 	%rd7, %globaltimer;
+	mul.wide.u32 	%rd8, %r6, 1000;
+	cvt.u64.u32 	%rd38, %r2;
+	mul.wide.u32 	%rd19, %r3, %r2;
+	shl.b64 	%rd20, %rd19, 2;
+	add.s64 	%rd9, %rd2, %rd20;
+	mul.wide.u32 	%rd10, %r5, 4;
 	mov.b32 	%r32, 0;
 	setp.eq.b32 	%p19, %r5, 0;
-	bra.uni 	$L__BB89_11;
-$L__BB89_10:                            // %bb8
-	cvt.u64.u32 	%rd34, %r2;
-	mov.b32 	%r35, 1;
-	bra.uni 	$L__BB89_23;
-$L__BB89_11:                            // %bb11
+$L__BB89_11:                            // %bb12
                                         // =>This Loop Header: Depth=1
                                         //     Child Loop BB89_14 Depth 2
                                         //       Child Loop BB89_16 Depth 3
@@ -28752,34 +28757,34 @@ $L__BB89_11:                            // %bb11
 	setp.ne.b32 	%p17, %r22, 0;
 	@%p17 bra 	$L__BB89_13;
 	bra.uni 	$L__BB89_12;
-$L__BB89_12:                            // %bb12
+$L__BB89_12:                            // %bb13
                                         //   in Loop: Header=BB89_11 Depth=1
 	// begin inline asm
-	ld.acquire.sys.b32 %r23, [%rd19];
+	ld.acquire.sys.b32 %r23, [%rd21];
 	// end inline asm
 	setp.ne.b32 	%p18, %r23, 0;
 	mov.b32 	%r35, 2;
 	@%p18 bra 	$L__BB89_23;
 	bra.uni 	$L__BB89_13;
-$L__BB89_13:                            // %bb24.preheader
+$L__BB89_13:                            // %bb25.preheader
                                         //   in Loop: Header=BB89_11 Depth=1
-	mov.b64 	%rd32, 0;
+	mov.b64 	%rd36, 0;
 	mov.b32 	%r34, 0;
-	mov.b64 	%rd31, %rd3;
-$L__BB89_14:                            // %bb24
+	mov.b64 	%rd35, %rd3;
+$L__BB89_14:                            // %bb25
                                         //   Parent Loop BB89_11 Depth=1
                                         // =>  This Loop Header: Depth=2
                                         //       Child Loop BB89_16 Depth 3
-	shl.b64 	%rd20, %rd32, 2;
-	add.s64 	%rd21, %rd1, %rd20;
-	ld.global.nc.b32 	%r1, [%rd21];
+	shl.b64 	%rd22, %rd36, 2;
+	add.s64 	%rd23, %rd1, %rd22;
+	ld.global.nc.b32 	%r1, [%rd23];
 	@%p19 bra 	$L__BB89_19;
 	bra.uni 	$L__BB89_15;
-$L__BB89_15:                            // %bb27.lr.ph
+$L__BB89_15:                            // %bb28.lr.ph
                                         //   in Loop: Header=BB89_14 Depth=2
 	mov.b32 	%r33, 0;
-	mov.b64 	%rd33, %rd31;
-$L__BB89_16:                            // %bb27
+	mov.b64 	%rd37, %rd35;
+$L__BB89_16:                            // %bb28
                                         //   Parent Loop BB89_11 Depth=1
                                         //     Parent Loop BB89_14 Depth=2
                                         // =>    This Inner Loop Header: Depth=3
@@ -28790,57 +28795,59 @@ $L__BB89_16:                            // %bb27
 	not.pred 	%p21, %p20;
 	@%p21 bra 	$L__BB89_18;
 	bra.uni 	$L__BB89_17;
-$L__BB89_17:                            // %bb28
+$L__BB89_17:                            // %bb29
                                         //   in Loop: Header=BB89_16 Depth=3
-	ld.global.nc.b32 	%r28, [%rd33];
-	mul.wide.u32 	%rd23, %r28, 4;
-	add.s64 	%rd24, %rd7, %rd23;
-	cvta.global.u64 	%rd22, %rd24;
+	ld.global.nc.b32 	%r28, [%rd37];
+	mul.wide.u32 	%rd25, %r28, 4;
+	add.s64 	%rd26, %rd9, %rd25;
+	cvta.global.u64 	%rd24, %rd26;
 	// begin inline asm
-	ld.acquire.gpu.b32 %r27, [%rd22];
+	ld.acquire.gpu.b32 %r27, [%rd24];
 	// end inline asm
 	setp.eq.b32 	%p22, %r27, 0;
 	selp.b32 	%r29, 1, 0, %p22;
 	add.s32 	%r34, %r34, %r29;
-$L__BB89_18:                            // %bb39
+$L__BB89_18:                            // %bb40
                                         //   in Loop: Header=BB89_16 Depth=3
 	add.s32 	%r33, %r33, 1;
-	add.s64 	%rd33, %rd33, 4;
+	add.s64 	%rd37, %rd37, 4;
 	setp.ne.b32 	%p23, %r5, %r33;
 	@%p23 bra 	$L__BB89_16;
 	bra.uni 	$L__BB89_19;
-$L__BB89_19:                            // %bb40
+$L__BB89_19:                            // %bb41
                                         //   in Loop: Header=BB89_14 Depth=2
-	add.s64 	%rd32, %rd32, 1;
-	add.s64 	%rd31, %rd31, %rd8;
-	setp.ne.b64 	%p24, %rd32, %rd5;
+	add.s64 	%rd36, %rd36, 1;
+	add.s64 	%rd35, %rd35, %rd10;
+	setp.ne.b64 	%p24, %rd36, %rd5;
 	@%p24 bra 	$L__BB89_14;
 	bra.uni 	$L__BB89_20;
-$L__BB89_20:                            // %bb41.loopexit
+$L__BB89_20:                            // %bb42.loopexit
                                         //   in Loop: Header=BB89_11 Depth=1
 	setp.eq.b32 	%p25, %r34, 0;
 	mov.b32 	%r35, 1;
 	@%p25 bra 	$L__BB89_23;
 	bra.uni 	$L__BB89_21;
-$L__BB89_21:                            // %bb43
+$L__BB89_21:                            // %bb44
                                         //   in Loop: Header=BB89_11 Depth=1
-	add.s32 	%r32, %r32, 1;
-	setp.gt.u32 	%p26, %r32, %r6;
+	mov.u64 	%rd27, %globaltimer;
+	sub.s64 	%rd28, %rd27, %rd7;
+	setp.ge.u64 	%p26, %rd28, %rd8;
 	mov.b32 	%r35, 0;
 	@%p26 bra 	$L__BB89_23;
 	bra.uni 	$L__BB89_22;
-$L__BB89_22:                            // %bb46
+$L__BB89_22:                            // %bb49
                                         //   in Loop: Header=BB89_11 Depth=1
+	add.s32 	%r32, %r32, 1;
 	mov.b32 	%r30, 200;
 	// begin inline asm
 	nanosleep.u32 %r30;
 	// end inline asm
 	bra.uni 	$L__BB89_11;
-$L__BB89_23:                            // %bb52.sink.split
-	shl.b64 	%rd25, %rd34, 2;
-	add.s64 	%rd26, %rd4, %rd25;
-	st.global.b32 	[%rd26], %r35;
-$L__BB89_24:                            // %bb52
+$L__BB89_23:                            // %bb54.sink.split
+	shl.b64 	%rd29, %rd38, 2;
+	add.s64 	%rd30, %rd4, %rd29;
+	st.global.b32 	[%rd30], %r35;
+$L__BB89_24:                            // %bb54
 	ret;
                                         // -- End function
 }

@@ -17,6 +17,8 @@ fn parse_backend(value: Option<String>) -> Result<BackendKind, String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(feature = "nvidia", unix))]
+    inferram::backend::nvidia::install_signal_cleanup();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("gguf-info") => cmd_gguf_info(&args[1..]),

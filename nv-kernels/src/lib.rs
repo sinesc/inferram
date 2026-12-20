@@ -20,6 +20,7 @@
 
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32, SystemAtomicU32};
 use cuda_device::barrier::nanosleep;
+use cuda_device::debug::globaltimer;
 use cuda_device::convert::cvt_bf16x2_f32;
 use cuda_device::fence::threadfence_system;
 use cuda_device::vector::{F32x2, U32x4};
@@ -2989,8 +2990,9 @@ pub fn moe_router_topk(
 /// the overwhelmingly common case (93.9% hit rate), so the fast path is the one
 /// that must be cheap.
 ///
-/// Exits: 1 = all published (proceed), 0 = spin budget expired (a lost job - the
-/// host reports the failure), 2 = cooperative stop (host cancelled the token).
+/// Exits: 1 = all published (proceed), 0 = wall-clock timeout expired (a lost
+/// job - the host reports the failure), 2 = cooperative stop (host cancelled
+/// the token). `timeout_us` is microseconds via `%globaltimer`.
 #[kernel]
 pub fn moe_wait(
     doorbell: &[DeviceAtomicU32],
@@ -2999,7 +3001,7 @@ pub fn moe_wait(
     stop: &[SystemAtomicU32],
     status: &mut [u32],
     k: u32,
-    budget: u32,
+    timeout_us: u32,
 ) {
     if thread::index_1d().get() != 0 {
         return;
@@ -3009,6 +3011,8 @@ pub fn moe_wait(
         status[0] = 1;
         return;
     }
+    let start_ns = globaltimer();
+    let timeout_ns = timeout_us as u64 * 1000;
     let mut spins = 0u32;
     loop {
         // poll the stop flag sparingly: it lives in host memory, so every read
@@ -3032,8 +3036,8 @@ pub fn moe_wait(
             status[0] = 1;
             return;
         }
-        spins += 1;
-        if spins > budget {
+        spins = spins.wrapping_add(1);
+        if globaltimer().wrapping_sub(start_ns) >= timeout_ns {
             status[0] = 0;
             return;
         }
@@ -8426,7 +8430,7 @@ pub fn moe_wait_batch(
     n_expert: u32,
     bt: u32,
     k: u32,
-    budget: u32,
+    timeout_us: u32,
 ) {
     if thread::index_1d().get() != 0 {
         return;
@@ -8441,6 +8445,8 @@ pub fn moe_wait_batch(
         status[layer as usize] = 1;
         return;
     }
+    let start_ns = globaltimer();
+    let timeout_ns = timeout_us as u64 * 1000;
     let mut spins = 0u32;
     loop {
         if (spins & 63) == 0 && stop[0].load(AtomicOrdering::Acquire) != 0 {
@@ -8468,8 +8474,8 @@ pub fn moe_wait_batch(
             status[layer as usize] = 1;
             return;
         }
-        spins += 1;
-        if spins > budget {
+        spins = spins.wrapping_add(1);
+        if globaltimer().wrapping_sub(start_ns) >= timeout_ns {
             status[layer as usize] = 0;
             return;
         }

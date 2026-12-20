@@ -2637,7 +2637,7 @@ fn moe_step_batch_async(
             n_expert,
             bt_u,
             n_used,
-            w.wait_budget(),
+            w.wait_timeout_us(),
         )?;
     }
 

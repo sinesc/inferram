@@ -2994,8 +2994,9 @@ impl NvKernels {
     /// Wait for one layer's selected experts to be published: a dedicated
     /// one-block kernel that spins on the device doorbells until every id the
     /// router marked missing has landed (or the host stops the token). `status` is
-    /// the per-layer outcome array (`n_layer` words): 1 proceed, 0 budget expired,
+    /// the per-layer outcome array (`n_layer` words): 1 proceed, 0 timed out,
     /// 2 stopped. `stop` is the shared stop counter in mapped host memory.
+    /// `timeout_us` is in microseconds (wall clock via `%globaltimer`).
     #[allow(clippy::too_many_arguments)] // mirrors the kernel ABI
     pub fn moe_wait(
         &self,
@@ -3008,7 +3009,7 @@ impl NvKernels {
         layer: u32,
         n_expert: u32,
         k: u32,
-        budget: u32,
+        timeout_us: u32,
     ) -> R<()> {
         let li = layer as usize;
         let ni = n_expert as usize;
@@ -3032,7 +3033,7 @@ impl NvKernels {
         let mut p_out = status.cu_deviceptr() + (li * 4) as u64;
         let mut p_outl = 1usize;
         let mut p_k = k;
-        let mut p_b = budget;
+        let mut p_b = timeout_us;
         let mut params: [*mut c_void; 12] = [
             (&mut p_d as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_dl as *mut usize).cast(),
@@ -5617,7 +5618,7 @@ impl NvKernels {
         n_expert: u32,
         bt: u32,
         k: u32,
-        budget: u32,
+        timeout_us: u32,
     ) -> R<()> {
         if bt == 0 || k == 0 || status.len() < layer as usize + 1 {
             return Err(ModelError("moe_wait_batch: bad shape".into()));
@@ -5639,7 +5640,7 @@ impl NvKernels {
         let mut p_ne = n_expert;
         let mut p_bt = bt;
         let mut p_k = k;
-        let mut p_budget = budget;
+        let mut p_timeout = timeout_us;
         let mut params: [*mut c_void; 15] = [
             (&mut p_d as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_dl as *mut usize).cast(),
@@ -5655,7 +5656,7 @@ impl NvKernels {
             (&mut p_ne as *mut u32).cast(),
             (&mut p_bt as *mut u32).cast(),
             (&mut p_k as *mut u32).cast(),
-            (&mut p_budget as *mut u32).cast(),
+            (&mut p_timeout as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_wait_batch, 1, &mut params)
     }
