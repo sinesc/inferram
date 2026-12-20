@@ -26,6 +26,8 @@ use crate::backend::{BackendKind, BackendSession};
 #[cfg(feature = "nvidia")]
 pub use cuda_core as cuda;
 
+#[cfg(feature = "nvidia")]
+use crate::backend::nvidia::graph::TokenGraph;
 pub mod expert_cache;
 pub mod profile;
 
@@ -479,6 +481,7 @@ impl Backend for NvidiaBackend {
                 kv_ring_start: old_ring.0,
                 kv_ring_end: old_ring.1,
                 ple_toks: old_toks,
+                device_ple: true,
             });
             let cap = prefill::VerifyCapture {
                 gdn_qkv: ms.gdn_qkv_ckpt.cu_deviceptr(),
@@ -490,16 +493,88 @@ impl Backend for NvidiaBackend {
                 ba_width: 2 * a.ssm_v_heads,
                 idx_dim: a.indexer_dim,
             };
-            prefill::forward_chunk(
-                &self.weights.gpu,
-                &self.kernels,
-                &self.weights,
-                s,
-                ps,
-                tokens,
-                start,
-                Some(cap),
-            )?;
+            let max_dense = forward::dense_limit(a);
+            let use_graph = forward::graph_enabled()
+                && !s.graph_disabled
+                && tlen <= crate::backend::nvidia::mtp::MAX_SPEC_T
+                && start + tlen <= max_dense;
+            if use_graph {
+                if !s.verify_graphs.contains_key(&tlen) {
+                    self.weights.gpu.stream.synchronize().map_err(|e| {
+                        crate::backend::cpu::model::ModelError(format!(
+                            "verify capture pre-sync: {e:?}"
+                        ))
+                    })?;
+                    match TokenGraph::capture(&self.weights.gpu, || {
+                        prefill::enqueue_verify_body(
+                            &self.weights.gpu,
+                            &self.kernels,
+                            &self.weights,
+                            s,
+                            ps,
+                            tlen,
+                            start,
+                            Some(cap),
+                            false,
+                        )
+                    }) {
+                        Ok(g) => {
+                            s.verify_graphs.insert(tlen, g);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "nvidia: verify graph capture failed ({e}); falling back to eager verify"
+                            );
+                            s.graph_disabled = true;
+                        }
+                    }
+                }
+                if !s.graph_disabled && s.verify_graphs.contains_key(&tlen) {
+                    let seq = prefill::prepare_verify_chunk(
+                        &self.weights.gpu,
+                        &self.weights,
+                        s,
+                        ps,
+                        tokens,
+                        start,
+                    )?;
+                    s.verify_graphs
+                        .get(&tlen)
+                        .expect("verify graph captured")
+                        .launch(&self.weights.gpu)?;
+                    prefill::finish_verify_chunk(
+                        &self.weights.gpu,
+                        &self.kernels,
+                        &self.weights,
+                        s,
+                        ps,
+                        seq,
+                        tlen,
+                    )?;
+                } else {
+                    prefill::forward_chunk(
+                        &self.weights.gpu,
+                        &self.kernels,
+                        &self.weights,
+                        s,
+                        ps,
+                        tokens,
+                        start,
+                        Some(cap),
+                    )?;
+                }
+            } else {
+                prefill::forward_chunk(
+                    &self.weights.gpu,
+                    &self.kernels,
+                    &self.weights,
+                    s,
+                    ps,
+                    tokens,
+                    start,
+                    Some(cap),
+                )?;
+            }
             // capture the verify window's final target residuals
             unsafe {
                 cuda_core::memory::memcpy_dtod_async(

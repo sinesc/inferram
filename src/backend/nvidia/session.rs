@@ -180,6 +180,8 @@ pub struct NvSession {
     pub dense_graph: Option<TokenGraph>,
     /// captured QSA-segment decode graphs (select regime, one per layer range)
     pub segment_graphs: Vec<TokenGraph>,
+    /// captured dense verify-window graphs keyed by window length
+    pub verify_graphs: std::collections::HashMap<usize, TokenGraph>,
     /// set when capture failed; this session stays on the eager path
     pub graph_disabled: bool,
     stream: Arc<Stream>,
@@ -373,6 +375,7 @@ impl NvSession {
             pbatch,
             dense_graph: None,
             segment_graphs: Vec::new(),
+            verify_graphs: std::collections::HashMap::new(),
             graph_disabled: false,
             stream: Arc::clone(&gpu.stream),
             ctx: Arc::clone(&gpu.ctx),
@@ -798,6 +801,7 @@ impl Drop for NvSession {
         // destroy graphs while the session's device buffers are still alive
         self.dense_graph = None;
         self.segment_graphs.clear();
+        self.verify_graphs.clear();
     }
 }
 

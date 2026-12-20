@@ -20,10 +20,13 @@ use cuda_core::{CudaEvent, DeviceBuffer, PinnedHostBuffer};
 use crate::arch::Arch;
 use crate::backend::cpu::model::ModelError;
 use crate::backend::nvidia::device::Gpu;
-use crate::backend::nvidia::forward::{self, Scratch, MAX_DENSE_CELLS};
+use crate::backend::nvidia::forward::{
+    self, Scratch, DS_HEAD_BASE, DS_POS, DS_SEQ, DS_TOK, DS_WORDS, MAX_DENSE_CELLS,
+};
 use crate::backend::nvidia::kernels::NvKernels;
 use crate::backend::nvidia::kv::{self, KvFormat};
 use crate::backend::nvidia::session::{n_blocks, KvStorage, NvSession};
+use crate::backend::nvidia::uploader;
 use crate::backend::nvidia::weights::NvWeights;
 use crate::backend::qsa_select;
 use crate::backend::R;
@@ -470,6 +473,12 @@ pub struct PrefillScratch {
     // token ids
     tok_ids: DeviceBuffer<u32>,
     tok_ids_pinned: PinnedHostBuffer<u32>,
+    // async batched MoE routing (verify windows)
+    route_state: DeviceBuffer<u32>,
+    route_state_pinned: PinnedHostBuffer<u32>,
+    masks_async: DeviceBuffer<u32>,
+    wait_status_async: DeviceBuffer<u32>,
+    status_async_pinned: PinnedHostBuffer<u32>,
     // prefill CPU expert share (pinned host scratch)
     cpu: Option<CpuShareScratch>,
 }
@@ -579,6 +588,11 @@ impl PrefillScratch {
             ple_emb_host_single: vec![0.0f32; a.ple_embd],
             tok_ids: alloc_u32(gpu, bt)?,
             tok_ids_pinned: alloc_pinned_u32(ctx, bt)?,
+            route_state: alloc_u32(gpu, DS_WORDS)?,
+            route_state_pinned: alloc_pinned_u32(ctx, DS_WORDS)?,
+            masks_async: alloc_u32(gpu, bt)?,
+            wait_status_async: alloc_u32(gpu, a.n_layer)?,
+            status_async_pinned: alloc_pinned_u32(ctx, a.n_layer)?,
             cpu: Some(CpuShareScratch {
                 mixed: alloc_pinned_f(ctx, bt * a.n_embd)?,
                 contrib: alloc_pinned_f(ctx, bt * a.n_expert_used * a.n_embd)?,
@@ -613,6 +627,428 @@ struct ChunkStats {
     waves: u64,
 }
 
+/// Gather the PLE embedding rows for a verify window on the host (using the
+/// current PLE token ring), advance the host token ring, and stage the rows in
+/// `ps.ple_emb_b` for the device-only PLE layer.
+fn prepare_ple_embeddings(
+    gpu: &Gpu,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    sess: &mut NvSession,
+    chunk: &[u32],
+) -> R<()> {
+    let a = &w.arch;
+    if a.ple_layers.is_empty() || chunk.is_empty() {
+        return Ok(());
+    }
+    let n = chunk.len();
+    if n > PLE_TILE {
+        return Err(ModelError("ple verify window exceeds tile".into()));
+    }
+    if ps.ple_emb_pending[0] {
+        wait_event(&ps.ple_emb_events[0])?;
+        ps.ple_emb_pending[0] = false;
+    }
+    let mut row_list: Vec<[u32; 16]> = Vec::with_capacity(n);
+    for &tok in chunk {
+        row_list.push(forward::ple_rows_hash(a, &sess.ple_toks, tok));
+        sess.ple_toks.push_back(tok);
+        while sess.ple_toks.len() > a.ple_ngram - 1 {
+            sess.ple_toks.pop_front();
+        }
+    }
+    let emb_stride = a.ple_embd;
+    {
+        let host = &mut ps.ple_emb_host[0].as_mut_slice()[..n * emb_stride];
+        let threads = std::thread::available_parallelism()
+            .map(|v| v.get().clamp(1, 16))
+            .unwrap_or(4)
+            .min(n.max(1));
+        if threads <= 1 || n < 4 {
+            for i in 0..n {
+                w.ple_rows(
+                    &row_list[i],
+                    &mut host[i * emb_stride..(i + 1) * emb_stride],
+                )?;
+            }
+        } else {
+            let per = n.div_ceil(threads);
+            let result: R<()> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut rest = host;
+                let mut rows_rest = &row_list[..];
+                let mut i0 = 0usize;
+                while i0 < n {
+                    let i1 = (i0 + per).min(n);
+                    let take = i1 - i0;
+                    let (buf, tail) = rest.split_at_mut(take * emb_stride);
+                    rest = tail;
+                    let (rows_chunk, rows_tail) = rows_rest.split_at(take);
+                    rows_rest = rows_tail;
+                    handles.push(scope.spawn(move || -> R<()> {
+                        for k in 0..take {
+                            w.ple_rows(
+                                &rows_chunk[k],
+                                &mut buf[k * emb_stride..(k + 1) * emb_stride],
+                            )?;
+                        }
+                        Ok(())
+                    }));
+                    i0 = i1;
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(r) => r?,
+                        Err(_) => return Err(ModelError("PLE gather worker panicked".into())),
+                    }
+                }
+                Ok(())
+            });
+            result?;
+        }
+    }
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            ps.ple_emb_b.cu_deviceptr(),
+            ps.ple_emb_host[0].as_ptr(),
+            n * emb_stride * std::mem::size_of::<f32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("ple emb verify h2d: {e:?}")))?;
+    Ok(())
+}
+
+/// Device-only PLE layer for a prepared verify window of `n` tokens staged in
+/// `ps.ple_emb_b`. No host calls, so it can be captured in a CUDA graph.
+fn enqueue_ple_device(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    sess: &mut NvSession,
+    n: usize,
+) -> R<()> {
+    let a = &w.arch;
+    if a.ple_layers.is_empty() || n == 0 {
+        return Ok(());
+    }
+    let il = a.ple_layers[0];
+    let b = format!("blk.{il}.");
+    let eps = a.rms_eps;
+    let hc_dim_bytes = a.hc_dim * std::mem::size_of::<f32>();
+    let hist_rows = ((a.ple_conv_kernel - 1) * a.ple_ngram) as u32;
+    let inv_sqrt = 1.0 / (a.n_embd as f32).sqrt();
+    let n_u = n as u32;
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            ps.ple_res_b.cu_deviceptr(),
+            ps.res.cu_deviceptr(),
+            n * hc_dim_bytes,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("ple verify res copy in: {e:?}")))?;
+    k.bf16_gemm(
+        gpu,
+        w.resident(&format!("{b}ple_key.weight"))?,
+        &ps.ple_emb_b,
+        &mut ps.ple_key_b,
+        a.ple_embd as u32,
+        a.hc_dim as u32,
+        n_u,
+    )?;
+    k.bf16_gemm(
+        gpu,
+        w.resident(&format!("{b}ple_value.weight"))?,
+        &ps.ple_emb_b,
+        &mut ps.ple_val_b,
+        a.ple_embd as u32,
+        a.n_embd as u32,
+        n_u,
+    )?;
+    k.hc_grouped_norm_batch(
+        gpu,
+        &ps.ple_res_b,
+        w.resident_f32(&format!("{b}ple_norm_query.weight"))?,
+        &mut ps.ple_query_b,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+        n_u,
+    )?;
+    k.hc_grouped_norm_batch(
+        gpu,
+        &ps.ple_key_b,
+        w.resident_f32(&format!("{b}ple_norm_key.weight"))?,
+        &mut ps.ple_key_n_b,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+        n_u,
+    )?;
+    k.ple_gate_batch(
+        gpu,
+        &ps.ple_key_n_b,
+        &ps.ple_query_b,
+        &ps.ple_val_b,
+        &mut ps.ple_gated_b,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        inv_sqrt,
+        n_u,
+    )?;
+    k.hc_grouped_norm_batch(
+        gpu,
+        &ps.ple_gated_b,
+        w.resident_f32(&format!("{b}ple_norm_conv.weight"))?,
+        &mut ps.ple_gn_b,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        eps,
+        n_u,
+    )?;
+    k.ple_conv_batch(
+        gpu,
+        &ps.ple_gn_b,
+        &mut sess.ple_hist,
+        w.resident_f32(&format!("{b}ple_conv1d.weight"))?,
+        &mut ps.ple_co,
+        &mut ps.ple_res_b,
+        &ps.ple_gated_b,
+        a.hc_dim as u32,
+        hist_rows,
+        a.ple_ngram as u32,
+        a.ple_conv_kernel as u32,
+        n_u,
+    )?;
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            ps.res.cu_deviceptr(),
+            ps.ple_res_b.cu_deviceptr(),
+            n * hc_dim_bytes,
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("ple verify res copy out: {e:?}")))?;
+    Ok(())
+}
+
+/// Rebuild the PLE conv history for an accepted prefix from the `ple_gn_b`
+/// rows still resident in the verify scratch (pre-window history must already
+/// have been restored). Used by checkpoint rollback on the device-PLE path.
+pub fn restore_ple_history(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    sess: &mut NvSession,
+    accepted: usize,
+) -> R<()> {
+    let a = &w.arch;
+    if a.ple_layers.is_empty() || accepted == 0 {
+        return Ok(());
+    }
+    let il = a.ple_layers[0];
+    let b = format!("blk.{il}.");
+    let hist_rows = ((a.ple_conv_kernel - 1) * a.ple_ngram) as u32;
+    k.ple_conv_batch(
+        gpu,
+        &ps.ple_gn_b,
+        &mut sess.ple_hist,
+        w.resident_f32(&format!("{b}ple_conv1d.weight"))?,
+        &mut ps.ple_co,
+        &mut ps.ple_res_b,
+        &ps.ple_gated_b,
+        a.hc_dim as u32,
+        hist_rows,
+        a.ple_ngram as u32,
+        a.ple_conv_kernel as u32,
+        accepted as u32,
+    )?;
+    Ok(())
+}
+
+/// Host-side preparation for a verify window: profile pins, routing state H2D,
+/// token ids H2D, PLE embedding gather + H2D. Returns the async routing seq.
+pub fn prepare_verify_chunk(
+    gpu: &Gpu,
+    w: &NvWeights,
+    sess: &mut NvSession,
+    ps: &mut PrefillScratch,
+    chunk: &[u32],
+    pos0: usize,
+) -> R<u32> {
+    let a = &w.arch;
+    let bt = chunk.len();
+    if bt == 0 || bt > ps.bt {
+        return Err(ModelError(format!(
+            "verify chunk of {bt} tokens exceeds scratch of {}",
+            ps.bt
+        )));
+    }
+    if sess.kv_host_backed {
+        let (rs, re) = kv::ring_range_after(
+            sess.kv_ring_start,
+            sess.kv_ring_end,
+            pos0 as u32,
+            bt as u32,
+            sess.kv_resident as u32,
+        );
+        sess.kv_ring_start = rs;
+        sess.kv_ring_end = re;
+    }
+    w.profile_begin_chunk(bt as u32);
+    let seq = w.begin_token_batch(bt as u32);
+    {
+        let st = ps.route_state_pinned.as_mut_slice();
+        st[DS_TOK] = chunk[0];
+        st[DS_POS] = pos0 as u32;
+        st[DS_SEQ] = seq;
+        st[DS_HEAD_BASE] = w.token_head_base();
+        st[forward::DS_KV_RING_START] = if sess.kv_host_backed {
+            sess.kv_ring_start
+        } else {
+            0
+        };
+        st[forward::DS_KV_RING_END] = if sess.kv_host_backed {
+            sess.kv_ring_end
+        } else {
+            0
+        };
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                ps.route_state.cu_deviceptr(),
+                ps.route_state_pinned.as_ptr() as *const _,
+                DS_WORDS * std::mem::size_of::<u32>(),
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("route state h2d: {e:?}")))?;
+    }
+    ps.tok_ids_pinned.as_mut_slice()[..bt].copy_from_slice(chunk);
+    unsafe {
+        cuda_core::memory::memcpy_htod_async(
+            ps.tok_ids.cu_deviceptr(),
+            ps.tok_ids_pinned.as_ptr(),
+            std::mem::size_of_val(chunk),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("tok ids h2d: {e:?}")))?;
+    prepare_ple_embeddings(gpu, w, ps, sess, chunk)?;
+    let _ = a;
+    Ok(seq)
+}
+
+/// Device-only verify body: embedding, all layers with device PLE, async
+/// grouped MoE and dynamic-position attention/QSA plumbing. `pace` enables
+/// host log servicing during eager (non-graph) enqueue; capture passes false.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_verify_body(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    sess: &mut NvSession,
+    ps: &mut PrefillScratch,
+    bt: usize,
+    pos0: usize,
+    capture: Option<VerifyCapture>,
+    pace: bool,
+) -> R<()> {
+    let a = &w.arch;
+    let bt_u = bt as u32;
+    let emb_blocks = (a.n_embd / 256) as u32;
+    k.q5k_embed_batch(
+        gpu,
+        w.resident("token_embd.weight")?,
+        &mut ps.x,
+        &ps.tok_ids,
+        emb_blocks,
+        bt_u,
+    )?;
+    k.hc_bcast_batch(
+        gpu,
+        &ps.x,
+        &mut ps.res,
+        a.n_embd as u32,
+        a.hc_count as u32,
+        bt_u,
+    )?;
+    let mut ssm_slot = 0usize;
+    let mut kv_slot = 0usize;
+    let mut idx_slot = 0usize;
+    for il in 0..a.n_layer {
+        if a.ple_layers.contains(&il) {
+            enqueue_ple_device(gpu, k, w, ps, sess, bt)?;
+        }
+        hc_mix_batch(gpu, k, w, ps, il, "attn", bt)?;
+        if a.recurrent[il] {
+            gdn_step_batch(gpu, k, w, ps, sess, il, ssm_slot, bt, capture)?;
+            ssm_slot += 1;
+        } else {
+            attn_step_batch(
+                gpu, k, w, ps, sess, il, kv_slot, idx_slot, pos0, bt, capture, true,
+            )?;
+            kv_slot += 1;
+            if a.compress_ratios.get(il).copied().unwrap_or(0) > 0 {
+                idx_slot += 1;
+            }
+        }
+        hc_combine_batch(gpu, k, w, ps, bt)?;
+        hc_mix_batch(gpu, k, w, ps, il, "ffn", bt)?;
+        if pace {
+            while w.layers_logged() + 4 < il + 1 {
+                w.service_demand()?;
+                std::hint::spin_loop();
+            }
+        }
+        moe_step_batch_async(gpu, k, w, ps, il, bt)?;
+        hc_combine_batch(gpu, k, w, ps, bt)?;
+    }
+    Ok(())
+}
+
+/// Eager verify tail: status D2H, done marker, service uploads until done, and
+/// validate every layer's `moe_wait_batch` status.
+pub fn finish_verify_chunk(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    sess: &mut NvSession,
+    ps: &mut PrefillScratch,
+    seq: u32,
+    bt: usize,
+) -> R<()> {
+    let a = &w.arch;
+    unsafe {
+        cuda_core::memory::memcpy_dtoh_async(
+            ps.status_async_pinned.as_mut_ptr(),
+            ps.wait_status_async.cu_deviceptr(),
+            a.n_layer * std::mem::size_of::<u32>(),
+            gpu.stream.cu_stream(),
+        )
+    }
+    .map_err(|e| ModelError(format!("wait status d2h: {e:?}")))?;
+    k.mark_done(gpu, w.shared_done(), seq)?;
+    w.wait_token_demand(seq)?;
+    w.end_batch_pins();
+    let status = ps.status_async_pinned.as_slice();
+    if let Some((l, &stv)) = status
+        .iter()
+        .enumerate()
+        .take(a.n_layer)
+        .find(|(_, &s)| s != 1)
+    {
+        return Err(ModelError(format!(
+            "batch MoE wait failed in layer {l} (status {stv})"
+        )));
+    }
+    w.prefill_add(1, bt as u64, 0, 0, 0);
+    sess.pos += bt;
+    Ok(())
+}
+
 /// One chunk of tokens at positions `pos0 .. pos0 + chunk.len()` through all
 /// layers. Returns nothing; the logits of the last token are produced by
 /// `head_logits` after the final chunk.
@@ -640,6 +1076,16 @@ pub fn forward_chunk(
             return Err(ModelError(format!("token {tok} out of vocabulary range")));
         }
     }
+    if let Some(cap) = capture {
+        if bt <= crate::backend::nvidia::mtp::MAX_SPEC_T {
+            let seq = prepare_verify_chunk(gpu, w, sess, ps, chunk, pos0)?;
+            enqueue_verify_body(gpu, k, w, sess, ps, bt, pos0, Some(cap), true)?;
+            finish_verify_chunk(gpu, k, w, sess, ps, seq, bt)?;
+            return Ok(());
+        }
+    }
+    let capture: Option<VerifyCapture> = None;
+    let async_moe = false;
     let bt_u = bt as u32;
     if sess.kv_host_backed {
         let (rs, re) = kv::ring_range_after(
@@ -651,6 +1097,32 @@ pub fn forward_chunk(
         );
         sess.kv_ring_start = rs;
         sess.kv_ring_end = re;
+    }
+    {
+        let st = ps.route_state_pinned.as_mut_slice();
+        st[DS_TOK] = chunk[0];
+        st[DS_POS] = pos0 as u32;
+        st[DS_SEQ] = 0;
+        st[DS_HEAD_BASE] = 0;
+        st[forward::DS_KV_RING_START] = if sess.kv_host_backed {
+            sess.kv_ring_start
+        } else {
+            0
+        };
+        st[forward::DS_KV_RING_END] = if sess.kv_host_backed {
+            sess.kv_ring_end
+        } else {
+            0
+        };
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                ps.route_state.cu_deviceptr(),
+                ps.route_state_pinned.as_ptr() as *const _,
+                DS_WORDS * std::mem::size_of::<u32>(),
+                gpu.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| ModelError(format!("route state h2d: {e:?}")))?;
     }
 
     // embedding gather + broadcast into the HC streams
@@ -682,9 +1154,6 @@ pub fn forward_chunk(
         bt_u,
     )?;
 
-    // advance the profile decay window by the chunk's tokens BEFORE recording
-    // its selections (matches the per-token record/decay interleaving closely
-    // enough that stored cache priorities stay on the current scale)
     w.profile_begin_chunk(bt as u32);
     let prof = std::env::var_os("INFERRAM_PREFILL_PROFILE").is_some();
     let mut pt = [0.0f64; 8];
@@ -714,18 +1183,6 @@ pub fn forward_chunk(
             if bt < 32 {
                 for (p, &tok) in chunk.iter().enumerate() {
                     ple_step_row(gpu, k, w, ps, sess, tok, p)?;
-                    if let Some(cap) = capture {
-                        let n = sess.ple_hist.len();
-                        unsafe {
-                            cuda_core::memory::memcpy_dtod_async(
-                                cap.ple_hist + ((p * n) * 4) as u64,
-                                sess.ple_hist.cu_deviceptr(),
-                                n * 4,
-                                gpu.stream.cu_stream(),
-                            )
-                        }
-                        .map_err(|e| ModelError(format!("ple hist capture: {e:?}")))?;
-                    }
                 }
             } else {
                 ple_layer_batch(gpu, k, w, ps, sess, chunk)?;
@@ -761,7 +1218,7 @@ pub fn forward_chunk(
             ssm_slot += 1;
         } else {
             attn_step_batch(
-                gpu, k, w, ps, sess, il, kv_slot, idx_slot, pos0, bt, capture,
+                gpu, k, w, ps, sess, il, kv_slot, idx_slot, pos0, bt, capture, async_moe,
             )?;
             if prof {
                 gpu.stream
@@ -1209,6 +1666,7 @@ fn attend_batch_dispatch(
     counts: &DeviceBuffer<u32>,
     out: &mut DeviceBuffer<f32>,
     pos0: u32,
+    state: &DeviceBuffer<u32>,
     width: u32,
     n_head: u32,
     n_kv: u32,
@@ -1220,13 +1678,13 @@ fn attend_batch_dispatch(
         KvStorage::Device { k: kbuf, v: vbuf } => {
             if use_tc {
                 k.attend_batch_tc(
-                    gpu, qg, kbuf, vbuf, cells, counts, out, pos0, width, n_head, n_kv, gqa_group,
-                    bt,
+                    gpu, qg, kbuf, vbuf, cells, counts, out, pos0, state, width, n_head, n_kv,
+                    gqa_group, bt,
                 )
             } else {
                 k.attend_batch(
-                    gpu, qg, kbuf, vbuf, cells, counts, out, pos0, width, n_head, n_kv, gqa_group,
-                    bt,
+                    gpu, qg, kbuf, vbuf, cells, counts, out, pos0, state, width, n_head, n_kv,
+                    gqa_group, bt,
                 )
             }
         }
@@ -1265,6 +1723,7 @@ fn attend_batch_dispatch(
                     counts,
                     out,
                     pos0,
+                    state,
                     width,
                     n_head,
                     n_kv,
@@ -1293,6 +1752,7 @@ fn attn_step_batch(
     pos0: usize,
     bt: usize,
     capture: Option<VerifyCapture>,
+    async_moe: bool,
 ) -> R<()> {
     let a = &w.arch;
     let b = format!("blk.{il}.");
@@ -1345,28 +1805,42 @@ fn attn_step_batch(
             .map_err(|e| ModelError(format!("indexer key capture: {e:?}")))?;
         }
         let prefix = pos0 % ratio;
-        let ring_ptr = sess.indexer[idx_slot].0.cu_deviceptr();
-        let ext_ptr = ps.idx_keys_ext.cu_deviceptr();
-        if prefix > 0 {
+        if async_moe {
+            let ring = &sess.indexer[idx_slot].0;
+            k.indexer_keys_ext_batch_state(
+                gpu,
+                &ps.idx_k,
+                ring,
+                &mut ps.idx_keys_ext,
+                &ps.route_state,
+                bt_u,
+                ratio as u32,
+                dim as u32,
+            )?;
+        } else {
+            let ring_ptr = sess.indexer[idx_slot].0.cu_deviceptr();
+            let ext_ptr = ps.idx_keys_ext.cu_deviceptr();
+            if prefix > 0 {
+                unsafe {
+                    cuda_core::memory::memcpy_dtod_async(
+                        ext_ptr,
+                        ring_ptr,
+                        prefix * dim * std::mem::size_of::<f32>(),
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("indexer ring prefix copy: {e:?}")))?;
+            }
             unsafe {
                 cuda_core::memory::memcpy_dtod_async(
-                    ext_ptr,
-                    ring_ptr,
-                    prefix * dim * std::mem::size_of::<f32>(),
+                    ext_ptr + (prefix * dim * 4) as u64,
+                    ps.idx_k.cu_deviceptr(),
+                    bt * dim * std::mem::size_of::<f32>(),
                     gpu.stream.cu_stream(),
                 )
             }
-            .map_err(|e| ModelError(format!("indexer ring prefix copy: {e:?}")))?;
+            .map_err(|e| ModelError(format!("indexer key ext copy: {e:?}")))?;
         }
-        unsafe {
-            cuda_core::memory::memcpy_dtod_async(
-                ext_ptr + (prefix * dim * 4) as u64,
-                ps.idx_k.cu_deviceptr(),
-                bt * dim * std::mem::size_of::<f32>(),
-                gpu.stream.cu_stream(),
-            )
-        }
-        .map_err(|e| ModelError(format!("indexer key ext copy: {e:?}")))?;
     }
 
     // projections + q/k prep + KV append
@@ -1411,6 +1885,7 @@ fn attn_step_batch(
         w.resident_f32(&format!("{b}attn_q_norm.weight"))?,
         w.resident_f32(&format!("{b}attn_k_norm.weight"))?,
         pos0 as u32,
+        &ps.route_state,
         w.theta_scale,
         a.rms_eps,
         n_rot,
@@ -1430,6 +1905,8 @@ fn attn_step_batch(
                 kbuf,
                 vbuf,
                 pos0 as u32,
+                &ps.route_state,
+                0,
                 a.n_head_kv as u32,
                 a.head_dim as u32,
                 bt_u,
@@ -1444,6 +1921,7 @@ fn attn_step_batch(
                     host,
                     ring,
                     pos0 as u32,
+                    &ps.route_state,
                     a.n_head_kv as u32,
                     a.head_dim as u32,
                     mask,
@@ -1457,6 +1935,7 @@ fn attn_step_batch(
                     host,
                     ring,
                     pos0 as u32,
+                    &ps.route_state,
                     a.n_head_kv as u32,
                     a.head_dim as u32,
                     mask,
@@ -1472,23 +1951,40 @@ fn attn_step_batch(
         let blocks = &mut sess.indexer[idx_slot].1;
         let keys = &ps.idx_keys_ext;
         if !select_any {
-            // dense-only chunk: pool every block completed inside it
-            let completed = (n_cached_last.checked_div(ratio).unwrap_or(0)
-                - pos0.checked_div(ratio).unwrap_or(0)) as u32;
-            if completed > 0 {
-                k.indexer_pool_complete_batch(
+            if async_moe {
+                k.indexer_pool_complete_batch_dyn(
                     gpu,
                     keys,
                     k_norm,
                     blocks,
-                    pos0 as u32,
-                    completed,
+                    &ps.route_state,
+                    bt_u,
                     ratio as u32,
                     dim as u32,
                     a.rms_eps,
                     w.theta_scale,
                     n_rot,
                 )?;
+            } else {
+                // dense-only chunk: pool every block completed inside it
+                let completed = (n_cached_last.checked_div(ratio).unwrap_or(0)
+                    - pos0.checked_div(ratio).unwrap_or(0)) as u32;
+                if completed > 0 {
+                    k.indexer_pool_complete_batch(
+                        gpu,
+                        keys,
+                        k_norm,
+                        blocks,
+                        pos0 as u32,
+                        &ps.route_state,
+                        completed,
+                        ratio as u32,
+                        dim as u32,
+                        a.rms_eps,
+                        w.theta_scale,
+                        n_rot,
+                    )?;
+                }
             }
         }
         if select_any {
@@ -1518,6 +2014,7 @@ fn attn_step_batch(
                 dim as u32,
                 n_rot,
                 pos0 as u32,
+                &ps.route_state,
                 a.indexer_n_heads.max(1) as u32,
                 w.theta_scale,
                 bt_u,
@@ -1532,6 +2029,7 @@ fn attn_step_batch(
                     k_norm,
                     blocks,
                     pos0 as u32,
+                    &ps.route_state,
                     completed,
                     ratio as u32,
                     dim as u32,
@@ -1546,6 +2044,7 @@ fn attn_step_batch(
                 k_norm,
                 &mut ps.qsa_tails,
                 pos0 as u32,
+                &ps.route_state,
                 (pos0 % ratio) as u32,
                 bt_u,
                 ratio as u32,
@@ -1576,6 +2075,7 @@ fn attn_step_batch(
                     &ps.idx_qn,
                     &mut ps.qsa_scores,
                     pos0 as u32,
+                    &ps.route_state,
                     gn as u32,
                     grid_x,
                     ratio as u32,
@@ -1598,7 +2098,21 @@ fn attn_step_batch(
                 ps.scores_event
                     .record(&gpu.stream)
                     .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
-                wait_event(&ps.scores_event)?;
+                if async_moe {
+                    loop {
+                        if ps
+                            .scores_event
+                            .query()
+                            .map_err(|e| ModelError(format!("qsa event query: {e:?}")))?
+                        {
+                            break;
+                        }
+                        w.service_demand()?;
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    wait_event(&ps.scores_event)?;
+                }
                 ts_d2h += _t1.elapsed().as_secs_f64() * 1e3;
                 let _t2 = std::time::Instant::now();
                 // apply the reference's +1e9 partial-tail bias on the host
@@ -1735,6 +2249,7 @@ fn attn_step_batch(
                 &ps.cell_counts,
                 &mut ps.attn_gated,
                 pos0 as u32,
+                &ps.route_state,
                 width as u32,
                 a.n_head as u32,
                 a.n_head_kv as u32,
@@ -1758,6 +2273,7 @@ fn attn_step_batch(
                 &ps.counts_empty,
                 &mut ps.attn_gated,
                 pos0 as u32,
+                &ps.route_state,
                 0,
                 a.n_head as u32,
                 a.n_head_kv as u32,
@@ -1776,6 +2292,7 @@ fn attn_step_batch(
             &ps.counts_empty,
             &mut ps.attn_gated,
             pos0 as u32,
+            &ps.route_state,
             0,
             a.n_head as u32,
             a.n_head_kv as u32,
@@ -1784,23 +2301,36 @@ fn attn_step_batch(
         )?;
     }
     if ratio > 0 {
-        let prefix = pos0 % ratio;
-        let total_rows = prefix + bt;
-        let keep = ratio.min(total_rows);
-        let ring_ptr = sess.indexer[idx_slot].0.cu_deviceptr();
-        let ext_ptr = ps.idx_keys_ext.cu_deviceptr();
-        for i in 0..keep {
-            let row = total_rows - keep + i;
-            let slot = row % ratio;
-            unsafe {
-                cuda_core::memory::memcpy_dtod_async(
-                    ring_ptr + (slot * dim * 4) as u64,
-                    ext_ptr + (row * dim * 4) as u64,
-                    dim * std::mem::size_of::<f32>(),
-                    gpu.stream.cu_stream(),
-                )
+        if async_moe {
+            let ring = &mut sess.indexer[idx_slot].0;
+            k.indexer_ring_save_batch_state(
+                gpu,
+                &ps.idx_keys_ext,
+                ring,
+                &ps.route_state,
+                bt_u,
+                ratio as u32,
+                dim as u32,
+            )?;
+        } else {
+            let prefix = pos0 % ratio;
+            let total_rows = prefix + bt;
+            let keep = ratio.min(total_rows);
+            let ring_ptr = sess.indexer[idx_slot].0.cu_deviceptr();
+            let ext_ptr = ps.idx_keys_ext.cu_deviceptr();
+            for i in 0..keep {
+                let row = total_rows - keep + i;
+                let slot = row % ratio;
+                unsafe {
+                    cuda_core::memory::memcpy_dtod_async(
+                        ring_ptr + (slot * dim * 4) as u64,
+                        ext_ptr + (row * dim * 4) as u64,
+                        dim * std::mem::size_of::<f32>(),
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("indexer ring save: {e:?}")))?;
             }
-            .map_err(|e| ModelError(format!("indexer ring save: {e:?}")))?;
         }
     }
     q8_gemm_deq_w(
@@ -1986,6 +2516,177 @@ fn launch_moe_batch(
         )?,
         d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
     }
+    Ok(())
+}
+
+/// Asynchronous batched MoE for verify windows: the router publishes one log
+/// entry per token, a stream-ordered publish kernel advances the log head, and
+/// `moe_wait_batch` spins on doorbells while the decode thread services the
+/// uploads. Same per-token arithmetic as the grouped path (per-token fused
+/// gateup/down kernels), but no per-layer host sync or tile packing.
+#[allow(clippy::too_many_arguments)]
+fn moe_step_batch_async(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    il: usize,
+    bt: usize,
+) -> R<()> {
+    let a = &w.arch;
+    let b = format!("blk.{il}.");
+    let n_expert = a.n_expert as u32;
+    let n_used = a.n_expert_used as u32;
+    let bt_u = bt as u32;
+    let router_w = w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?;
+    k.f32_gemm(
+        gpu,
+        router_w,
+        &ps.mixed,
+        &mut ps.logits_r,
+        a.n_embd as u32,
+        n_expert,
+        bt_u,
+    )?;
+    k.softmax_rows(gpu, &mut ps.logits_r, n_expert, bt_u)?;
+    k.moe_router_topk_batch_pub(
+        gpu,
+        &ps.logits_r,
+        &mut ps.sel,
+        &mut ps.weights_m,
+        w.doorbell(),
+        &mut ps.masks_async,
+        w.shared_log_all(),
+        n_expert,
+        n_used,
+        bt_u,
+        (il * bt) as u32,
+        il as u32,
+    )?;
+    k.moe_publish_batch(
+        gpu,
+        w.shared_head(),
+        &ps.route_state,
+        ((il + 1) * bt) as u32,
+    )?;
+
+    // shared expert (same batched kernels as the grouped path)
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+        &mut ps.contribs,
+        &ps.mixed,
+        &mut ps.g_sh,
+        (a.n_embd / 32) as u32,
+        a.n_ff_shexp as u32,
+        bt_u,
+    )?;
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
+        &mut ps.contribs,
+        &ps.mixed,
+        &mut ps.u_sh,
+        (a.n_embd / 32) as u32,
+        a.n_ff_shexp as u32,
+        bt_u,
+    )?;
+    k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
+    q8_gemm_deq_w(
+        gpu,
+        k,
+        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
+        &mut ps.contribs,
+        &ps.g_sh,
+        &mut ps.sh,
+        (a.n_ff_shexp / 32) as u32,
+        a.n_embd as u32,
+        bt_u,
+    )?;
+    k.vec_dot_batch(
+        gpu,
+        &ps.mixed,
+        w.resident_f32(&format!("{b}ffn_gate_inp_shexp.weight"))?,
+        &mut ps.shgate,
+        a.n_embd as u32,
+        bt_u,
+    )?;
+
+    let max_tiles = (bt * a.n_expert_used) as u32;
+    k.moe_make_tiles(gpu, &ps.sel, &mut ps.tiles, max_tiles, max_tiles)?;
+
+    if w.wait_bypass() != 0 {
+        // debug bypass: continue without waiting for doorbells
+        uploader::write_u32(
+            &gpu.stream,
+            ps.wait_status_async.cu_deviceptr() + (il * 4) as u64,
+            1,
+        )?;
+    } else {
+        k.moe_wait_batch(
+            gpu,
+            w.doorbell(),
+            &ps.masks_async,
+            &ps.sel,
+            w.shared_stop(),
+            &mut ps.wait_status_async,
+            il as u32,
+            n_expert,
+            bt_u,
+            n_used,
+            w.wait_budget(),
+        )?;
+    }
+
+    let (gd, _, dd) = w.expert_dtypes(il as u32)?;
+    let table = w.slot_table();
+    let gu_stride = max_tiles.clamp(1, 16);
+    let dn_stride = max_tiles.clamp(1, 8);
+    k.moe_gateup_grouped(
+        gpu,
+        table,
+        &ps.sel,
+        il as u32,
+        n_expert,
+        &ps.mixed,
+        &mut ps.act,
+        &ps.tiles,
+        max_tiles,
+        gu_stride,
+        gd,
+    )?;
+    k.moe_down_grouped(
+        gpu,
+        table,
+        &ps.sel,
+        il as u32,
+        n_expert,
+        &ps.act,
+        &mut ps.contribs,
+        &ps.tiles,
+        max_tiles,
+        dn_stride,
+        dd,
+    )?;
+    k.weighted_add_batch(
+        gpu,
+        &mut ps.block_out,
+        &ps.contribs,
+        &ps.weights_m,
+        n_used,
+        a.n_embd as u32,
+        bt_u,
+    )?;
+    k.shared_add_batch(
+        gpu,
+        &mut ps.block_out,
+        &ps.sh,
+        &ps.shgate,
+        a.n_embd as u32,
+        bt_u,
+    )?;
     Ok(())
 }
 

@@ -138,6 +138,8 @@ pub struct VerifySaved {
     pub kv_ring_start: u32,
     pub kv_ring_end: u32,
     pub ple_toks: Vec<u32>,
+    /// verify used the device-only PLE layer (`ple_gn_b` restore path)
+    pub device_ple: bool,
 }
 
 fn alloc_f(gpu: &Gpu, n: usize) -> R<DeviceBuffer<f32>> {
@@ -487,18 +489,22 @@ fn restore_checkpoint(
             idx_slot += 1;
         }
     }
-    if !a.ple_layers.is_empty() && !ms.ple_hist_ckpt.is_empty() {
-        let hist = sess.ple_hist.len();
-        let src = ms.ple_hist_ckpt.cu_deviceptr() + (((accepted - 1) * hist) * 4) as u64;
-        unsafe {
-            cuda_core::memory::memcpy_dtod_async(
-                sess.ple_hist.cu_deviceptr(),
-                src,
-                hist * 4,
-                gpu.stream.cu_stream(),
-            )
+    if !a.ple_layers.is_empty() {
+        if saved.device_ple {
+            crate::backend::nvidia::prefill::restore_ple_history(gpu, k, w, ps, sess, accepted)?;
+        } else if !ms.ple_hist_ckpt.is_empty() {
+            let hist = sess.ple_hist.len();
+            let src = ms.ple_hist_ckpt.cu_deviceptr() + (((accepted - 1) * hist) * 4) as u64;
+            unsafe {
+                cuda_core::memory::memcpy_dtod_async(
+                    sess.ple_hist.cu_deviceptr(),
+                    src,
+                    hist * 4,
+                    gpu.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError(format!("ple hist restore: {e:?}")))?;
         }
-        .map_err(|e| ModelError(format!("ple hist restore: {e:?}")))?;
     }
     Ok(())
 }
@@ -709,6 +715,8 @@ pub fn mtp_cell(
         &mut ms.kv_k,
         &mut ms.kv_v,
         slot,
+        &ms.state,
+        MTP_WINDOW_MASK as u32,
         a.n_head_kv as u32,
         a.head_dim as u32,
         1,

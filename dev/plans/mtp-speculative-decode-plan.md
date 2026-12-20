@@ -376,3 +376,82 @@ position/token arguments in the batched kernels (today `pos0` is baked at
 capture), asynchronous batched MoE publication/wait (T tokens per layer through
 the doorbell/log system), and host PLE gather staging moved out of the graph;
 that is the next step for the 512k/200 tok/s target.
+
+### Phase 3 (dynamic batched kernels, async batched MoE, device PLE, dense verify graph)
+
+Implemented the three prerequisites plus a first graph-captured verify window:
+
+- **Dynamic position/ring state for batched kernels**: batched QSA/attention
+  kernels (`qk_prep_batch`, `kv_append_batch`, `attend_batch`,
+  `attend_batch_host`, `rope_batch`, `kv_append_host_{f16,q8}_batch`,
+  `indexer_{score,pool_complete,pool_tail}_batch`, `attend_batch_tc`) now read
+  `state[DS_POS]` instead of a baked `pos0`; `attend_batch_host` also reads
+  `DS_KV_RING_START/END` from `state`; `kv_append_batch` takes a `ring_mask`
+  (MTP ring uses `MTP_WINDOW_MASK`, prefill uses 0). `PrefillScratch` owns a
+  `route_state` device buffer (written and H2D-uploaded on every chunk, with
+  `DS_POS`, `DS_TOK`, `DS_SEQ`, `DS_HEAD_BASE`, and host KV ring range).
+  New fixed-geometry helpers: `indexer_keys_ext_batch_state`,
+  `indexer_pool_complete_batch_dyn`, `indexer_ring_save_batch_state`; verify
+  uses these instead of host-looped copies so a captured chunk has fixed nodes.
+- **Async batched MoE**:
+  - `NvWeights` shared routing log expanded to `MAX_ROUTE_BATCH = 9` entries
+    per layer with a monotonic `head_next`; `begin_token_batch(t)` opens a
+    T-entry log batch, `layers_logged()` counts completed layers,
+    `end_batch_pins()` drops pins. `drain_log` drains a whole layer's T log
+    entries at once, pins the union of all selected ids (`MAX_PIN_IDS = 144`),
+    records profile/touches and posts misses; T=1 decode is unchanged.
+  - New device kernels: `moe_router_topk_batch_pub` (one block/token, writes
+    sel/weights/masks + log entries), `moe_publish_batch` (system fence +
+    release store of the layer head), `moe_wait_batch` (waits all T tokens'
+    doorbells with stop/status/fast path), `moe_make_tiles` (single-thread
+    grouping of `bt*8` entries into 4-entry tiles on device), and persistent
+    grouped kernels `moe_gateup_grouped` / `moe_down_grouped` (fixed grid over
+    `tile_stride` tiles looping over all `max_tiles`, supporting Q4_K/Q5_K/
+    IQ4_XS gate/up and Q5_K/Q6_K down). Verify windows use these instead of
+    per-layer host router D2H + host sorting + synchronous subwaves.
+  - `service_demand` / `wait_token_demand` serve routing logs and finished
+    uploads without queueing background prefetch during a verify window.
+- **Device PLE layer**: `prepare_ple_embeddings` performs the host row hashing
+  / engram gather / token-ring update and H2D into `ps.ple_emb_b`;
+  `enqueue_ple_device` runs the whole PLE layer with existing batched kernels
+  (captureable); `restore_ple_history` rebuilds conv history for an accepted
+  prefix from the still-resident `ps.ple_gn_b` rows. `VerifySaved.device_ple`
+  selects this restore path.
+- **Split verify forward + dense graph**:
+  - `prepare_verify_chunk` (host: profile pins, begin_token_batch, route state,
+    token ids, PLE gather/H2D), `enqueue_verify_body` (device-only: embed, all
+    layers with device PLE + dynamic attention/QSA plumbing + async grouped
+    MoE + checkpoint copies), `finish_verify_chunk` (status D2H, mark_done,
+    wait_token_demand, status check, pos advance). `forward_chunk` routes
+    `capture = Some(cap)` windows through these; normal prefill keeps the
+    grouped synchronous path.
+  - `NvSession.verify_graphs: HashMap<usize, TokenGraph>` caches one captured
+    dense verify graph per window length `T`. `spec_verify` uses a graph when
+    `graph_enabled && !graph_disabled && tlen <= MAX_SPEC_T &&
+    start + tlen <= dense_limit(a)`; it prepares eagerly, launches the graph,
+    then runs the eager finish tail. Capture failure sets `graph_disabled` and
+    falls back to eager `forward_chunk`. Long-context windows (past
+    `dense_limit`) still use eager async verify with host QSA selection.
+- **Measurements** (GPU0, greedy, `--spec 3`):
+  - dense repeated prompt, 40 tokens: ~133-138 tok/s (vs ~143-157 tok/s in
+    Phase 2 with host-driven grouped MoE; the graph removes host launch work
+    but the async wait for draft-token cold experts ~5 ms/round now dominates,
+    so steady-state speed is roughly flat/slightly lower until expert
+    residency/prefetch is tuned);
+  - dense short real prompt: verify ~21-26 ms/round, commit ~1.9 ms;
+  - 4K-context prompt (graph disabled, eager async): verify ~31-35 ms/round;
+  - prompt 2100 tokens (selected attention, eager async) greedy `--spec 3`
+    ids match plain decoding for 8 tokens.
+
+Validation: clippy clean default + nvidia; lib 142; `nvidia_kernels` 28/28
+(batched attention/q8 tests updated for state/ring parameters);
+`nvidia_forward` 8/8; `nvidia_prefill` short + long (rms `1.504e-1`);
+`nvidia_spec` greedy/sampled exact match (exercises captured dense verify graph
+and device-PLE checkpoint restore); parity goldens pass.
+
+Known follow-ups: capture QSA-segment verify graphs for long context (host
+selection between segments, like decode) or move QSA selection on-device;
+reduce async MoE wait (~5 ms/round of cold draft-expert uploads) via
+draft-aware warm/residency or overlapping `moe_wait_batch` with next-layer
+compute; optional dynamic `n_tiles` grid sizing / further persistent-kernel
+tuning.

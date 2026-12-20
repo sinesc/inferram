@@ -1549,6 +1549,165 @@ pub fn indexer_pool_state(
     }
 }
 
+/// Assemble the extended raw-key buffer (`prefix` old ring rows + `bt` new
+/// rows) with a state-driven prefix, so captured graphs keep fixed geometry.
+#[kernel]
+pub fn indexer_keys_ext_batch_state(
+    idx_k: &[f32],
+    ring: &[f32],
+    ext: &mut [f32],
+    state: &[u32],
+    bt: u32,
+    ratio: u32,
+    dim: u32,
+) {
+    let r = ratio as usize;
+    let d = dim as usize;
+    if r == 0 || d == 0 {
+        return;
+    }
+    let pos0 = state[DS_POS] as usize;
+    let prefix = pos0 % r;
+    let total = prefix + bt as usize;
+    let i = thread::index_1d().get();
+    if i >= total * d {
+        return;
+    }
+    let row = i / d;
+    let col = i % d;
+    let val = if row < prefix {
+        ring[row * d + col]
+    } else {
+        idx_k[(row - prefix) * d + col]
+    };
+    unsafe { ext[i] = val };
+}
+
+/// State-driven completed-block pooling: the completed block count inside the
+/// chunk is derived from `state[DS_POS]` and `bt`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn indexer_pool_complete_batch_dyn(
+    keys: &[f32],
+    k_norm: &[f32],
+    blocks: &mut [f32],
+    state: &[u32],
+    bt: u32,
+    ratio: u32,
+    dim: u32,
+    eps: f32,
+    theta_scale: f32,
+    n_rot: u32,
+) {
+    let r = ratio as usize;
+    let pos0 = state[DS_POS] as usize;
+    let d = dim as usize;
+    if r == 0 || d == 0 || d > 128 {
+        return;
+    }
+    let count = (pos0 + bt as usize) / r - pos0 / r;
+    let gid = thread::index_1d().get();
+    let j = (gid / 256) as usize;
+    let tid = gid % 256;
+    if j >= count || k_norm.len() < d || n_rot as usize > d {
+        return;
+    }
+    let rel_start = j * r;
+    let rows = r;
+    if (rel_start + rows) * d > keys.len() {
+        return;
+    }
+    let abs_blk = pos0 / r + j;
+    let out_base = abs_blk * d;
+    if out_base + d > blocks.len() {
+        return;
+    }
+    static mut X: SharedArray<f32, 128> = SharedArray::UNINIT;
+    static mut SCALE: SharedArray<f32, 1> = SharedArray::UNINIT;
+    if (tid as usize) < d {
+        let mut sum = 0.0f32;
+        let mut m = 0;
+        while m < rows {
+            sum += keys[(rel_start + m) * d + tid as usize];
+            m += 1;
+        }
+        unsafe { X[tid as usize] = sum / rows as f32 };
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        let mut ss = 0.0f64;
+        let mut i = 0;
+        while i < d {
+            let v = unsafe { X[i] };
+            ss += (v * v) as f64;
+            i += 1;
+        }
+        let mean = (ss / d as f64) as f32;
+        unsafe { SCALE[0] = 1.0 / (mean + eps).sqrt() };
+    }
+    thread::sync_threads();
+    if (tid as usize) < d {
+        let s = unsafe { SCALE[0] };
+        unsafe {
+            blocks[out_base + tid as usize] = X[tid as usize] * s * k_norm[tid as usize];
+        }
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        let half = (n_rot / 2) as usize;
+        let start = (abs_blk * r) as u32;
+        let mut theta = start as f32;
+        let mut p = 0;
+        while p < half {
+            let c = theta.cos();
+            let sn = theta.sin();
+            let x0 = unsafe { blocks[out_base + p] };
+            let x1 = unsafe { blocks[out_base + p + half] };
+            unsafe {
+                blocks[out_base + p] = x0 * c - x1 * sn;
+                blocks[out_base + p + half] = x0 * sn + x1 * c;
+            }
+            theta *= theta_scale;
+            p += 1;
+        }
+    }
+}
+
+/// Save the chunk's trailing raw keys from `ext` into the per-block raw ring
+/// with state-driven positions (fixed grid over `ratio * dim`).
+#[kernel]
+pub fn indexer_ring_save_batch_state(
+    ext: &[f32],
+    ring: &mut [f32],
+    state: &[u32],
+    bt: u32,
+    ratio: u32,
+    dim: u32,
+) {
+    let r = ratio as usize;
+    let d = dim as usize;
+    if r == 0 || d == 0 {
+        return;
+    }
+    let pos0 = state[DS_POS] as usize;
+    let prefix = pos0 % r;
+    let total = prefix + bt as usize;
+    let keep = r.min(total);
+    let gid = thread::index_1d().get();
+    let i = gid / d;
+    let col = gid % d;
+    if i >= keep {
+        return;
+    }
+    let row = total - keep + i;
+    let slot = row % r;
+    let src = row * d + col;
+    let dst = slot * d + col;
+    if src < ext.len() && dst < ring.len() {
+        unsafe { ring[dst] = ext[src] };
+    }
+}
+
 /// Batched pooling of every block completed inside a prefill chunk. Block
 /// index `j` is the absolute block `floor(pos0/ratio) + j`, whose rows live at
 /// `j*ratio ..` in the chunk's extended raw-key buffer. Same arithmetic as
@@ -1558,7 +1717,7 @@ pub fn indexer_pool_complete_batch(
     keys: &[f32],
     k_norm: &[f32],
     blocks: &mut [f32],
-    pos0: u32,
+    state: &[u32],
     count: u32,
     ratio: u32,
     dim: u32,
@@ -1567,6 +1726,7 @@ pub fn indexer_pool_complete_batch(
     n_rot: u32,
 ) {
     let r = ratio as usize;
+    let pos0 = state[DS_POS];
     let d = dim as usize;
     if r == 0 || d == 0 || d > 128 {
         return;
@@ -1646,7 +1806,7 @@ pub fn indexer_pool_tail_batch(
     keys: &[f32],
     k_norm: &[f32],
     tails: &mut [f32],
-    pos0: u32,
+    state: &[u32],
     prefix: u32,
     bt: u32,
     ratio: u32,
@@ -1657,6 +1817,7 @@ pub fn indexer_pool_tail_batch(
     n_rot: u32,
 ) {
     let r = ratio as usize;
+    let pos0 = state[DS_POS];
     let d = dim as usize;
     if r == 0 || d == 0 || d > 128 {
         return;
@@ -1742,7 +1903,7 @@ pub fn indexer_score_batch(
     tails: &[f32],
     q_idx: &[f32],
     scores: &mut [f32],
-    pos0: u32,
+    state: &[u32],
     bt: u32,
     grid_x: u32,
     ratio: u32,
@@ -1752,6 +1913,7 @@ pub fn indexer_score_batch(
     tok_start: u32,
 ) {
     let r = ratio as usize;
+    let pos0 = state[DS_POS];
     let d = dim as usize;
     let nh = heads as usize;
     if r == 0 || d == 0 || nh == 0 || grid_x == 0 {
@@ -6755,7 +6917,7 @@ pub fn qk_prep_batch(
     kn: &mut [f32],
     q_norm: &[f32],
     k_norm: &[f32],
-    pos0: u32,
+    state: &[u32],
     theta_scale: f32,
     eps: f32,
     n_rot: u32,
@@ -6764,6 +6926,7 @@ pub fn qk_prep_batch(
     bt: u32,
 ) {
     const HD: usize = 256;
+    let pos0 = state[DS_POS];
     let gid = thread::index_1d().get();
     let blk = gid / 256;
     let tid = gid % 256;
@@ -6829,12 +6992,15 @@ pub fn kv_append_batch(
     vv: &[f32],
     kv_k: &mut [u16],
     kv_v: &mut [u16],
-    pos0: u32,
+    state: &[u32],
+    ring_mask: u32,
     n_kv: u32,
     head_dim: u32,
     bt: u32,
 ) {
     let i = thread::index_1d().get();
+    let pos0 = state[DS_POS];
+    let pos0 = if ring_mask == 0 { pos0 } else { pos0 & ring_mask };
     let per = n_kv as usize * head_dim as usize;
     if i < bt as usize * per {
         let t = i / per;
@@ -6860,7 +7026,7 @@ pub fn attend_batch(
     cells: &[u32],
     counts: &[u32],
     out: &mut [f32],
-    pos0: u32,
+    state: &[u32],
     width: u32,
     n_head: u32,
     n_kv: u32,
@@ -6868,6 +7034,9 @@ pub fn attend_batch(
     bt: u32,
 ) {
     const HD: usize = 256;
+    let pos0 = state[DS_POS];
+    let ring_start = state[DS_KV_RING_START];
+    let ring_end = state[DS_KV_RING_END];
     const MAX_CELLS: usize = 2051;
     let gid = thread::index_1d().get();
     let blk = gid / 256;
@@ -7096,13 +7265,14 @@ pub fn kv_append_host_f16_batch(
     vv: &[f32],
     host_kv: &mut [u8],
     ring_kv: &mut [u8],
-    pos0: u32,
+    state: &[u32],
     n_kv: u32,
     head_dim: u32,
     ring_mask: u32,
     bt: u32,
 ) {
     let elems = (n_kv * head_dim) as usize;
+    let pos0 = state[DS_POS];
     let row_bytes = elems * 4;
     let gid = thread::index_1d().get();
     let total = bt as usize * elems;
@@ -7245,13 +7415,14 @@ pub fn kv_append_host_q8_batch(
     vv: &[f32],
     host_kv: &mut [u8],
     ring_kv: &mut [u8],
-    pos0: u32,
+    state: &[u32],
     n_kv: u32,
     head_dim: u32,
     ring_mask: u32,
     bt: u32,
 ) {
     const WARPS: usize = 8;
+    let pos0 = state[DS_POS];
     let elems = (n_kv * head_dim) as usize;
     if elems == 0 || head_dim == 0 || head_dim % 64 != 0 || bt == 0 {
         return;
@@ -7863,7 +8034,7 @@ pub fn attend_batch_host(
     cells: &[u32],
     counts: &[u32],
     out: &mut [f32],
-    pos0: u32,
+    state: &[u32],
     width: u32,
     n_head: u32,
     n_kv: u32,
@@ -7875,6 +8046,7 @@ pub fn attend_batch_host(
     format: u32,
 ) {
     const HD: usize = 256;
+    let pos0 = state[DS_POS];
     const MAX_CELLS: usize = 2051;
     let gid = thread::index_1d().get();
     let blk = gid / 256;
@@ -7969,12 +8141,13 @@ pub fn rope_batch(
     x: &mut [f32],
     head_dim: u32,
     n_rot: u32,
-    pos0: u32,
+    state: &[u32],
     heads_per_token: u32,
     theta_scale: f32,
     bt: u32,
 ) {
     let h = thread::index_1d().get();
+    let pos0 = state[DS_POS];
     let hpt = heads_per_token as usize;
     if h < bt as usize * hpt {
         let t = h / hpt;
@@ -8094,6 +8267,493 @@ pub fn moe_router_topk_batch(
             unsafe { weights[sbase + q] = logits[base + eid] / denom };
             q += 1;
         }
+    }
+}
+
+/// Batched router top-k with async-log publication. One block per token in
+/// `bt`; writes `sel[blk*k..]`, `weights[blk*k..]`, `masks[blk]`, and the
+/// token's log entry at `(entry_base + blk)` (base pointer of the whole log,
+/// stride `BLOG_WORDS`). The stream-ordered `moe_publish_batch` kernel after
+/// this publishes the head once all entries of the layer are written.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_topk_batch_pub(
+    logits: &[f32],
+    sel: &mut [u32],
+    weights: &mut [f32],
+    doorbell: &[DeviceAtomicU32],
+    masks: &mut [u32],
+    log_out: &mut [u32],
+    n: u32,
+    k: u32,
+    bt: u32,
+    entry_base: u32,
+    model_layer: u32,
+) {
+    const BLOG_WORDS: usize = 18;
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    if blk >= bt as usize {
+        return;
+    }
+    let base = blk * n as usize;
+    let sbase = blk * k as usize;
+    let lane = warp::lane_id();
+    let mut bv = f32::NEG_INFINITY;
+    let mut bi: u32 = u32::MAX;
+    if (tid as u32) < n {
+        bv = unsafe { logits[base + tid] };
+        bi = tid as u32;
+    }
+    static mut WV: SharedArray<f32, 8> = SharedArray::UNINIT;
+    static mut WI: SharedArray<u32, 8> = SharedArray::UNINIT;
+    static mut WIN: SharedArray<u32, 1> = SharedArray::UNINIT;
+    let n_sel = k as usize;
+    let mut s = 0;
+    while s < n_sel {
+        let mut rv = bv;
+        let mut ri = bi;
+        let mut delta = 16u32;
+        while delta >= 1 {
+            let ov = f32::from_bits(warp::shuffle_down_sync(u32::MAX, rv.to_bits(), delta));
+            let oi = warp::shuffle_down_sync(u32::MAX, ri, delta);
+            if lane + delta < 32 && beats(ov, oi, rv, ri) {
+                rv = ov;
+                ri = oi;
+            }
+            delta /= 2;
+        }
+        if lane == 0 {
+            unsafe {
+                WV[tid / 32] = rv;
+                WI[tid / 32] = ri;
+            }
+        }
+        thread::sync_threads();
+        if tid == 0 {
+            let mut wv = f32::NEG_INFINITY;
+            let mut wi = u32::MAX;
+            let mut w = 0;
+            while w < 8 {
+                let cv = unsafe { WV[w] };
+                let ci = unsafe { WI[w] };
+                if beats(cv, ci, wv, wi) {
+                    wv = cv;
+                    wi = ci;
+                }
+                w += 1;
+            }
+            unsafe {
+                WIN[0] = wi;
+                sel[sbase + s] = wi;
+            }
+        }
+        thread::sync_threads();
+        let win = unsafe { WIN[0] };
+        if bi == win {
+            bi = u32::MAX;
+        }
+        thread::sync_threads();
+        s += 1;
+    }
+    if tid == 0 {
+        let mut wsum = 0.0f32;
+        let mut q = 0;
+        while q < n_sel {
+            let eid = unsafe { sel[sbase + q] } as usize;
+            wsum += unsafe { logits[base + eid] };
+            q += 1;
+        }
+        let denom = if wsum > 6.103515625e-5 {
+            wsum
+        } else {
+            6.103515625e-5
+        };
+        let mut mask = 0u32;
+        let entry = (entry_base as usize + blk) * BLOG_WORDS;
+        q = 0;
+        while q < n_sel {
+            let eid = unsafe { sel[sbase + q] };
+            unsafe {
+                weights[sbase + q] = logits[base + eid as usize] / denom;
+            }
+            unsafe {
+                log_out[entry + 2 + q] = eid;
+            }
+            if doorbell[model_layer as usize * n as usize + eid as usize]
+                .load(AtomicOrdering::Acquire)
+                == 0
+            {
+                mask |= 1 << q;
+            }
+            q += 1;
+        }
+        unsafe {
+            masks[blk] = mask;
+            log_out[entry] = model_layer;
+            log_out[entry + 1] = mask;
+        }
+    }
+}
+
+/// Publish a layer's batch of routing-log entries after the router kernel:
+/// system fence then release-store `state[DS_HEAD_BASE] + offset` into the
+/// host-visible head word.
+#[kernel]
+pub fn moe_publish_batch(
+    head_out: &[SystemAtomicU32],
+    state: &[u32],
+    offset: u32,
+) {
+    if thread::index_1d().get() == 0 {
+        threadfence_system();
+        head_out[0].store(state[DS_HEAD_BASE] + offset, AtomicOrdering::Release);
+    }
+}
+
+/// Wait for every expert selected by all `bt` tokens of one layer. Same
+/// doorbell polling / fast path / stop semantics as `moe_wait`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_wait_batch(
+    doorbell: &[DeviceAtomicU32],
+    masks: &[u32],
+    sel: &[u32],
+    stop: &[SystemAtomicU32],
+    status: &mut [u32],
+    layer: u32,
+    n_expert: u32,
+    bt: u32,
+    k: u32,
+    budget: u32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    let mut any = 0u32;
+    let mut t = 0usize;
+    while t < bt as usize {
+        any |= masks[t];
+        t += 1;
+    }
+    if any == 0 {
+        status[layer as usize] = 1;
+        return;
+    }
+    let mut spins = 0u32;
+    loop {
+        if (spins & 63) == 0 && stop[0].load(AtomicOrdering::Acquire) != 0 {
+            status[layer as usize] = 2;
+            return;
+        }
+        let mut missing = 0u32;
+        t = 0;
+        while t < bt as usize {
+            let m = masks[t];
+            let mut q = 0u32;
+            while q < k {
+                if ((m >> q) & 1) != 0 {
+                    let eid = sel[t * k as usize + q as usize] as usize;
+                    let didx = layer as usize * n_expert as usize + eid;
+                    if doorbell[didx].load(AtomicOrdering::Acquire) == 0 {
+                        missing += 1;
+                    }
+                }
+                q += 1;
+            }
+            t += 1;
+        }
+        if missing == 0 {
+            status[layer as usize] = 1;
+            return;
+        }
+        spins += 1;
+        if spins > budget {
+            status[layer as usize] = 0;
+            return;
+        }
+        unsafe { nanosleep(200) };
+    }
+}
+
+/// Build the per-layer grouped MoE tiles on device from `sel[0..n_entries]`
+/// (`n_entries = bt * 8`). Entries are sorted by expert id (stable by entry
+/// index) and packed into 4-entry tiles; unused tail slots are `u32::MAX`.
+/// Single thread: `n_entries <= 72`.
+#[kernel]
+pub fn moe_make_tiles(
+    sel: &[u32],
+    tiles: &mut [u32],
+    n_entries: u32,
+    max_tiles: u32,
+) {
+    if thread::index_1d().get() != 0 {
+        return;
+    }
+    let e = (n_entries as usize).min(72);
+    let mt = max_tiles as usize;
+    let mut i = 0usize;
+    while i < mt * 4 {
+        unsafe { tiles[i] = u32::MAX };
+        i += 1;
+    }
+    let mut order = [0u32; 72];
+    i = 0;
+    while i < e {
+        order[i] = i as u32;
+        i += 1;
+    }
+    // insertion sort by (expert id, entry index)
+    let mut a = 1usize;
+    while a < e {
+        let key = order[a];
+        let kv = sel[key as usize];
+        let mut b = a;
+        while b > 0 {
+            let prev = order[b - 1];
+            if sel[prev as usize] > kv {
+                order[b] = prev;
+                b -= 1;
+            } else {
+                break;
+            }
+        }
+        order[b] = key;
+        a += 1;
+    }
+    let mut idx = 0usize;
+    let mut tile = 0usize;
+    while idx < e && tile < mt {
+        let ex = sel[order[idx] as usize];
+        let mut end = idx + 1;
+        while end < e && sel[order[end] as usize] == ex {
+            end += 1;
+        }
+        let mut p = idx;
+        while p < end && tile < mt {
+            let base = tile * 4;
+            let mut k = 0usize;
+            while k < 4 && p + k < end {
+                unsafe { tiles[base + k] = order[p + k] };
+                k += 1;
+            }
+            tile += 1;
+            p += 4;
+        }
+        idx = end;
+    }
+}
+
+/// Persistent grouped gate+up+silu for async verify windows. Fixed grid
+/// (`tile_stride` tiles concurrently) loops over all `n_tiles` tiles so empty
+/// padded tiles cost no block scheduling; supports Q4_K/Q5_K/IQ4_XS.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gateup_grouped(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    x: &[f32],
+    act: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_stride: u32,
+    dtype: u32,
+) {
+    const TT: usize = 4;
+    const ROWS: usize = 512;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const NIN: usize = 2048;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let row = (blk % BPE) * RPB + tid / 32;
+    let stride = (tile_stride.max(1)) as usize;
+    let mut rel = blk / BPE;
+    while rel < n_tiles as usize {
+        let base = rel * TT;
+        let t0 = tiles[base];
+        if t0 != u32::MAX {
+            let t1 = tiles[base + 1];
+            let t2 = tiles[base + 2];
+            let t3 = tiles[base + 3];
+            let ok1 = t1 != u32::MAX;
+            let ok2 = t2 != u32::MAX;
+            let ok3 = t3 != u32::MAX;
+            let e0 = t0 as usize;
+            let e1 = if ok1 { t1 as usize } else { 0 };
+            let e2 = if ok2 { t2 as usize } else { 0 };
+            let e3 = if ok3 { t3 as usize } else { 0 };
+            let eid = sel[e0] as usize;
+            let tbase = (layer as usize * n_expert as usize + eid) * 3;
+            if table[tbase] != 0 {
+                let xp = x.as_ptr();
+                let x0 =
+                    unsafe { core::slice::from_raw_parts(xp.add((e0 / 8) * NIN), NIN) };
+                let x1 =
+                    unsafe { core::slice::from_raw_parts(xp.add((e1 / 8) * NIN), NIN) };
+                let x2 =
+                    unsafe { core::slice::from_raw_parts(xp.add((e2 / 8) * NIN), NIN) };
+                let x3 =
+                    unsafe { core::slice::from_raw_parts(xp.add((e3 / 8) * NIN), NIN) };
+                let (r0, r1, r2, r3, s0, s1, s2, s3) = if dtype == 12 {
+                    let w = unsafe {
+                        core::slice::from_raw_parts(table[tbase] as *const u8, ROWS * 8 * 144)
+                    };
+                    let u = unsafe {
+                        core::slice::from_raw_parts(table[tbase + 1] as *const u8, ROWS * 8 * 144)
+                    };
+                    let (g0, g1, g2, g3) =
+                        q4k_row_dot_t4(w, row * 8 * 144, x0, x1, x2, x3, lane, 8);
+                    let (u0, u1, u2, u3) =
+                        q4k_row_dot_t4(u, row * 8 * 144, x0, x1, x2, x3, lane, 8);
+                    (g0, g1, g2, g3, u0, u1, u2, u3)
+                } else if dtype == 13 {
+                    let w = unsafe {
+                        core::slice::from_raw_parts(table[tbase] as *const u8, ROWS * 8 * 176)
+                    };
+                    let u = unsafe {
+                        core::slice::from_raw_parts(table[tbase + 1] as *const u8, ROWS * 8 * 176)
+                    };
+                    let (g0, g1, g2, g3) =
+                        q5k_row_dot_t4(w, row * 8 * 176, x0, x1, x2, x3, lane, 8);
+                    let (u0, u1, u2, u3) =
+                        q5k_row_dot_t4(u, row * 8 * 176, x0, x1, x2, x3, lane, 8);
+                    (g0, g1, g2, g3, u0, u1, u2, u3)
+                } else if dtype == 23 {
+                    let w = unsafe {
+                        core::slice::from_raw_parts(table[tbase] as *const u8, ROWS * 8 * 136)
+                    };
+                    let u = unsafe {
+                        core::slice::from_raw_parts(table[tbase + 1] as *const u8, ROWS * 8 * 136)
+                    };
+                    let (g0, g1, g2, g3) =
+                        iq4xs_row_dot_t4(w, row * 8 * 136, x0, x1, x2, x3, lane, 8);
+                    let (u0, u1, u2, u3) =
+                        iq4xs_row_dot_t4(u, row * 8 * 136, x0, x1, x2, x3, lane, 8);
+                    (g0, g1, g2, g3, u0, u1, u2, u3)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                let rg0 = warp::reduce_sum_f32(r0);
+                let rg1 = warp::reduce_sum_f32(r1);
+                let rg2 = warp::reduce_sum_f32(r2);
+                let rg3 = warp::reduce_sum_f32(r3);
+                let ru0 = warp::reduce_sum_f32(s0);
+                let ru1 = warp::reduce_sum_f32(s1);
+                let ru2 = warp::reduce_sum_f32(s2);
+                let ru3 = warp::reduce_sum_f32(s3);
+                if lane == 0 && (dtype == 12 || dtype == 13 || dtype == 23) {
+                    unsafe {
+                        act[e0 * ROWS + row] =
+                            rg0 * (1.0 / (1.0 + (-rg0).exp())) * ru0;
+                        if ok1 {
+                            act[e1 * ROWS + row] =
+                                rg1 * (1.0 / (1.0 + (-rg1).exp())) * ru1;
+                        }
+                        if ok2 {
+                            act[e2 * ROWS + row] =
+                                rg2 * (1.0 / (1.0 + (-rg2).exp())) * ru2;
+                        }
+                        if ok3 {
+                            act[e3 * ROWS + row] =
+                                rg3 * (1.0 / (1.0 + (-rg3).exp())) * ru3;
+                        }
+                    }
+                }
+            }
+        }
+        rel += stride;
+    }
+}
+
+/// Persistent grouped down projection for async verify windows (Q5_K/Q6_K).
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_grouped(
+    table: &[u64],
+    sel: &[u32],
+    layer: u32,
+    n_expert: u32,
+    act: &[f32],
+    contribs: &mut [f32],
+    tiles: &[u32],
+    n_tiles: u32,
+    tile_stride: u32,
+    dtype: u32,
+) {
+    const TT: usize = 4;
+    const ROWS: usize = 2048;
+    const RPB: usize = 8;
+    const BPE: usize = ROWS / RPB;
+    const NIN: usize = 512;
+    let gid = thread::index_1d().get();
+    let blk = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
+    let lane = warp::lane_id() as usize;
+    let row = (blk % BPE) * RPB + tid / 32;
+    let stride = (tile_stride.max(1)) as usize;
+    let mut rel = blk / BPE;
+    while rel < n_tiles as usize {
+        let base = rel * TT;
+        let t0 = tiles[base];
+        if t0 != u32::MAX {
+            let t1 = tiles[base + 1];
+            let t2 = tiles[base + 2];
+            let t3 = tiles[base + 3];
+            let ok1 = t1 != u32::MAX;
+            let ok2 = t2 != u32::MAX;
+            let ok3 = t3 != u32::MAX;
+            let e0 = t0 as usize;
+            let e1 = if ok1 { t1 as usize } else { 0 };
+            let e2 = if ok2 { t2 as usize } else { 0 };
+            let e3 = if ok3 { t3 as usize } else { 0 };
+            let eid = sel[e0] as usize;
+            let tbase = (layer as usize * n_expert as usize + eid) * 3;
+            if table[tbase + 2] != 0 {
+                let ap = act.as_ptr();
+                let x0 = unsafe { core::slice::from_raw_parts(ap.add(e0 * NIN), NIN) };
+                let x1 = unsafe { core::slice::from_raw_parts(ap.add(e1 * NIN), NIN) };
+                let x2 = unsafe { core::slice::from_raw_parts(ap.add(e2 * NIN), NIN) };
+                let x3 = unsafe { core::slice::from_raw_parts(ap.add(e3 * NIN), NIN) };
+                let (d0, d1, d2, d3) = if dtype == 13 {
+                    let w = unsafe {
+                        core::slice::from_raw_parts(table[tbase + 2] as *const u8, ROWS * 2 * 176)
+                    };
+                    q5k_row_dot_t4(w, row * 2 * 176, x0, x1, x2, x3, lane, 2)
+                } else if dtype == 14 {
+                    let w = unsafe {
+                        core::slice::from_raw_parts(table[tbase + 2] as *const u8, ROWS * 2 * 210)
+                    };
+                    q6k_row_dot_t4(w, row * 2 * 210, x0, x1, x2, x3, lane, 2)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                let rd0 = warp::reduce_sum_f32(d0);
+                let rd1 = warp::reduce_sum_f32(d1);
+                let rd2 = warp::reduce_sum_f32(d2);
+                let rd3 = warp::reduce_sum_f32(d3);
+                if lane == 0 && (dtype == 13 || dtype == 14) {
+                    unsafe {
+                        contribs[e0 * ROWS + row] = rd0;
+                        if ok1 {
+                            contribs[e1 * ROWS + row] = rd1;
+                        }
+                        if ok2 {
+                            contribs[e2 * ROWS + row] = rd2;
+                        }
+                        if ok3 {
+                            contribs[e3 * ROWS + row] = rd3;
+                        }
+                    }
+                }
+            }
+        }
+        rel += stride;
     }
 }
 
@@ -9598,7 +10258,7 @@ pub fn attend_batch_tc(
     cells: &[u32],
     counts: &[u32],
     out: &mut [f32],
-    pos0: u32,
+    state: &[u32],
     width: u32,
     n_head: u32,
     n_kv: u32,
@@ -9611,6 +10271,7 @@ pub fn attend_batch_tc(
     use_host: u32,
 ) {
     const HD: usize = 256;
+    let pos0 = state[DS_POS];
     const TILE: usize = 128;
     const KVU: usize = 16; // 32 dims / 2 per u32
     const KST: usize = 20; // padded row stride (bank-conflict-free fragments)

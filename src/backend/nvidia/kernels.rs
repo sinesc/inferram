@@ -71,6 +71,9 @@ pub struct NvKernels {
     indexer_score: Function,
     indexer_score_state: Function,
     indexer_pool_complete_batch: Function,
+    indexer_pool_complete_batch_dyn: Function,
+    indexer_keys_ext_batch_state: Function,
+    indexer_ring_save_batch_state: Function,
     indexer_pool_tail_batch: Function,
     indexer_score_batch: Function,
     gdn_conv: Function,
@@ -130,6 +133,12 @@ pub struct NvKernels {
     attend_batch: Function,
     rope_batch: Function,
     moe_router_topk_batch: Function,
+    moe_router_topk_batch_pub: Function,
+    moe_publish_batch: Function,
+    moe_wait_batch: Function,
+    moe_make_tiles: Function,
+    moe_gateup_grouped: Function,
+    moe_down_grouped: Function,
     q8_gemm: Function,
     q8_gemm_tc: Function,
     q8_dequant_bf16: Function,
@@ -247,6 +256,9 @@ impl NvKernels {
             indexer_score: resolve("indexer_score")?,
             indexer_score_state: resolve("indexer_score_state")?,
             indexer_pool_complete_batch: resolve("indexer_pool_complete_batch")?,
+            indexer_pool_complete_batch_dyn: resolve("indexer_pool_complete_batch_dyn")?,
+            indexer_keys_ext_batch_state: resolve("indexer_keys_ext_batch_state")?,
+            indexer_ring_save_batch_state: resolve("indexer_ring_save_batch_state")?,
             indexer_pool_tail_batch: resolve("indexer_pool_tail_batch")?,
             indexer_score_batch: resolve("indexer_score_batch")?,
             gdn_conv: resolve("gdn_conv")?,
@@ -306,6 +318,12 @@ impl NvKernels {
             attend_batch: resolve("attend_batch")?,
             rope_batch: resolve("rope_batch")?,
             moe_router_topk_batch: resolve("moe_router_topk_batch")?,
+            moe_router_topk_batch_pub: resolve("moe_router_topk_batch_pub")?,
+            moe_publish_batch: resolve("moe_publish_batch")?,
+            moe_wait_batch: resolve("moe_wait_batch")?,
+            moe_make_tiles: resolve("moe_make_tiles")?,
+            moe_gateup_grouped: resolve("moe_gateup_grouped")?,
+            moe_down_grouped: resolve("moe_down_grouped")?,
             q8_gemm: resolve("q8_gemm")?,
             q8_gemm_tc: resolve("q8_gemm_tc")?,
             q8_dequant_bf16: resolve("q8_dequant_bf16")?,
@@ -1423,6 +1441,7 @@ impl NvKernels {
         host_kv: &MappedBytes,
         ring_kv: &mut DeviceBuffer<u8>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
         n_kv: u32,
         head_dim: u32,
         ring_mask: u32,
@@ -1447,12 +1466,13 @@ impl NvKernels {
         let mut p_hl = host_kv.len();
         let mut p_r = ring_kv.cu_deviceptr();
         let mut p_rl = ring_kv.len();
-        let mut p_pos = pos0;
         let mut p_nkv = n_kv;
         let mut p_hd = head_dim;
         let mut p_mask = ring_mask;
         let mut p_bt = bt;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 14] = [
             (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_knl as *mut usize).cast(),
             (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1461,7 +1481,8 @@ impl NvKernels {
             (&mut p_hl as *mut usize).cast(),
             (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_rl as *mut usize).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_nkv as *mut u32).cast(),
             (&mut p_hd as *mut u32).cast(),
             (&mut p_mask as *mut u32).cast(),
@@ -1537,6 +1558,7 @@ impl NvKernels {
         host_kv: &MappedBytes,
         ring_kv: &mut DeviceBuffer<u8>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
         n_kv: u32,
         head_dim: u32,
         ring_mask: u32,
@@ -1563,12 +1585,13 @@ impl NvKernels {
         let mut p_hl = host_kv.len();
         let mut p_r = ring_kv.cu_deviceptr();
         let mut p_rl = ring_kv.len();
-        let mut p_pos = pos0;
         let mut p_nkv = n_kv;
         let mut p_hd = head_dim;
         let mut p_mask = ring_mask;
         let mut p_bt = bt;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 14] = [
             (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_knl as *mut usize).cast(),
             (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1577,7 +1600,8 @@ impl NvKernels {
             (&mut p_hl as *mut usize).cast(),
             (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_rl as *mut usize).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_nkv as *mut u32).cast(),
             (&mut p_hd as *mut u32).cast(),
             (&mut p_mask as *mut u32).cast(),
@@ -2255,6 +2279,165 @@ impl NvKernels {
     }
 
     /// Batched pool of the blocks completed by a prefill chunk.
+    /// Assemble the extended raw-key buffer using the state position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_keys_ext_batch_state(
+        &self,
+        gpu: &Gpu,
+        idx_k: &DeviceBuffer<f32>,
+        ring: &DeviceBuffer<f32>,
+        ext: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        bt: u32,
+        ratio: u32,
+        dim: u32,
+    ) -> R<()> {
+        if bt == 0 || ratio == 0 || dim == 0 {
+            return Err(ModelError("indexer_keys_ext_batch_state: bad shape".into()));
+        }
+        if idx_k.len() < bt as usize * dim as usize
+            || ring.len() < ratio as usize * dim as usize
+            || ext.len() < (ratio as usize + bt as usize) * dim as usize
+            || state.len() < 4
+        {
+            return Err(ModelError(
+                "indexer_keys_ext_batch_state: bad shapes".into(),
+            ));
+        }
+        let blocks = ((ratio as usize + bt as usize) * dim as usize).div_ceil(256) as u32;
+        let mut p_k = idx_k.cu_deviceptr();
+        let mut p_kl = idx_k.len();
+        let mut p_r = ring.cu_deviceptr();
+        let mut p_rl = ring.len();
+        let mut p_e = ext.cu_deviceptr();
+        let mut p_el = ext.len();
+        let mut p_s = state.cu_deviceptr();
+        let mut p_sl = state.len();
+        let mut p_bt = bt;
+        let mut p_ratio = ratio;
+        let mut p_dim = dim;
+        let mut params: [*mut c_void; 11] = [
+            (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kl as *mut usize).cast(),
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_e as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_el as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_ratio as *mut u32).cast(),
+            (&mut p_dim as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.indexer_keys_ext_batch_state, blocks, &mut params)
+    }
+
+    /// State-driven completed-block pooling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_pool_complete_batch_dyn(
+        &self,
+        gpu: &Gpu,
+        keys: &DeviceBuffer<f32>,
+        k_norm: &DeviceBuffer<f32>,
+        blocks: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        bt: u32,
+        ratio: u32,
+        dim: u32,
+        eps: f32,
+        theta_scale: f32,
+        n_rot: u32,
+    ) -> R<()> {
+        if bt == 0 || ratio == 0 || dim == 0 || dim > 128 || state.len() < 4 {
+            return Err(ModelError(
+                "indexer_pool_complete_batch_dyn: bad shape".into(),
+            ));
+        }
+        let max_blocks = bt.div_ceil(ratio).max(1);
+        let mut p_k = keys.cu_deviceptr();
+        let mut p_kl = keys.len();
+        let mut p_n = k_norm.cu_deviceptr();
+        let mut p_nl = k_norm.len();
+        let mut p_b = blocks.cu_deviceptr();
+        let mut p_bl = blocks.len();
+        let mut p_s = state.cu_deviceptr();
+        let mut p_sl = state.len();
+        let mut p_bt = bt;
+        let mut p_r = ratio;
+        let mut p_d = dim;
+        let mut p_eps = eps;
+        let mut p_ts = theta_scale;
+        let mut p_nr = n_rot;
+        let mut params: [*mut c_void; 14] = [
+            (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kl as *mut usize).cast(),
+            (&mut p_n as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_nl as *mut usize).cast(),
+            (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_r as *mut u32).cast(),
+            (&mut p_d as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_ts as *mut f32).cast(),
+            (&mut p_nr as *mut u32).cast(),
+        ];
+        self.launch(
+            gpu,
+            &self.indexer_pool_complete_batch_dyn,
+            max_blocks,
+            &mut params,
+        )
+    }
+
+    /// Save the chunk's trailing raw keys into the ring using state position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_ring_save_batch_state(
+        &self,
+        gpu: &Gpu,
+        ext: &DeviceBuffer<f32>,
+        ring: &mut DeviceBuffer<f32>,
+        state: &DeviceBuffer<u32>,
+        bt: u32,
+        ratio: u32,
+        dim: u32,
+    ) -> R<()> {
+        if bt == 0 || ratio == 0 || dim == 0 || state.len() < 4 {
+            return Err(ModelError(
+                "indexer_ring_save_batch_state: bad shape".into(),
+            ));
+        }
+        let blocks = (ratio as usize * dim as usize).div_ceil(256) as u32;
+        let mut p_e = ext.cu_deviceptr();
+        let mut p_el = ext.len();
+        let mut p_r = ring.cu_deviceptr();
+        let mut p_rl = ring.len();
+        let mut p_s = state.cu_deviceptr();
+        let mut p_sl = state.len();
+        let mut p_bt = bt;
+        let mut p_ratio = ratio;
+        let mut p_dim = dim;
+        let mut params: [*mut c_void; 9] = [
+            (&mut p_e as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_el as *mut usize).cast(),
+            (&mut p_r as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_rl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_ratio as *mut u32).cast(),
+            (&mut p_dim as *mut u32).cast(),
+        ];
+        self.launch(
+            gpu,
+            &self.indexer_ring_save_batch_state,
+            blocks,
+            &mut params,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn indexer_pool_complete_batch(
         &self,
@@ -2263,6 +2446,7 @@ impl NvKernels {
         k_norm: &DeviceBuffer<f32>,
         blocks: &mut DeviceBuffer<f32>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
         count: u32,
         ratio: u32,
         dim: u32,
@@ -2289,21 +2473,23 @@ impl NvKernels {
         let mut p_nl = k_norm.len();
         let mut p_b = blocks_p;
         let mut p_bl = blocks_len;
-        let mut p_pos0 = pos0;
         let mut p_cnt = count;
         let mut p_r = ratio;
         let mut p_d = dim;
         let mut p_eps = eps;
         let mut p_ts = theta_scale;
         let mut p_nr = n_rot;
-        let mut params: [*mut c_void; 13] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 14] = [
             (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_kl as *mut usize).cast(),
             (&mut p_n as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_nl as *mut usize).cast(),
             (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_bl as *mut usize).cast(),
-            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_cnt as *mut u32).cast(),
             (&mut p_r as *mut u32).cast(),
             (&mut p_d as *mut u32).cast(),
@@ -2322,7 +2508,8 @@ impl NvKernels {
         keys: &DeviceBuffer<f32>,
         k_norm: &DeviceBuffer<f32>,
         tails: &mut DeviceBuffer<f32>,
-        pos0: u32,
+        _pos0: u32,
+        state: &DeviceBuffer<u32>,
         prefix: u32,
         bt: u32,
         ratio: u32,
@@ -2348,7 +2535,6 @@ impl NvKernels {
         let mut p_nl = k_norm.len();
         let mut p_t = tails.cu_deviceptr();
         let mut p_tl = tails.len();
-        let mut p_pos0 = pos0;
         let mut p_prefix = prefix;
         let mut p_bt = bt;
         let mut p_r = ratio;
@@ -2357,14 +2543,17 @@ impl NvKernels {
         let mut p_eps = eps;
         let mut p_ts = theta_scale;
         let mut p_nr = n_rot;
-        let mut params: [*mut c_void; 15] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 16] = [
             (&mut p_k as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_kl as *mut usize).cast(),
             (&mut p_n as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_nl as *mut usize).cast(),
             (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_tl as *mut usize).cast(),
-            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_prefix as *mut u32).cast(),
             (&mut p_bt as *mut u32).cast(),
             (&mut p_r as *mut u32).cast(),
@@ -2386,7 +2575,8 @@ impl NvKernels {
         tails: &DeviceBuffer<f32>,
         q_idx: &DeviceBuffer<f32>,
         scores: &mut DeviceBuffer<f32>,
-        pos0: u32,
+        _pos0: u32,
+        state: &DeviceBuffer<u32>,
         bt: u32,
         grid_x: u32,
         ratio: u32,
@@ -2418,7 +2608,6 @@ impl NvKernels {
         let mut p_ql = q_idx.len();
         let mut p_s = scores.cu_deviceptr();
         let mut p_sl = scores.len();
-        let mut p_pos0 = pos0;
         let mut p_bt = bt;
         let mut p_gx = grid_x;
         let mut p_r = ratio;
@@ -2426,7 +2615,9 @@ impl NvKernels {
         let mut p_d = dim;
         let mut p_stride = stride;
         let mut p_tok_start = tok_start;
-        let mut params: [*mut c_void; 16] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 17] = [
             (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_bl as *mut usize).cast(),
             (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -2435,7 +2626,8 @@ impl NvKernels {
             (&mut p_ql as *mut usize).cast(),
             (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_sl as *mut usize).cast(),
-            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_bt as *mut u32).cast(),
             (&mut p_gx as *mut u32).cast(),
             (&mut p_r as *mut u32).cast(),
@@ -4672,7 +4864,8 @@ impl NvKernels {
         kn: &mut DeviceBuffer<f32>,
         q_norm: &DeviceBuffer<f32>,
         k_norm: &DeviceBuffer<f32>,
-        pos0: u32,
+        _pos0: u32,
+        state: &DeviceBuffer<u32>,
         theta_scale: f32,
         eps: f32,
         n_rot: u32,
@@ -4703,14 +4896,15 @@ impl NvKernels {
         let mut p_q_norm_l = q_norm.len();
         let mut p_k_norm = k_norm.cu_deviceptr();
         let mut p_k_norm_l = k_norm.len();
-        let mut p_pos0 = pos0;
         let mut p_theta_scale = theta_scale;
         let mut p_eps = eps;
         let mut p_n_rot = n_rot;
         let mut p_n_head = n_head;
         let mut p_n_kv = n_kv;
         let mut p_bt = bt;
-        let mut params: [*mut c_void; 17] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 18] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qg_l as *mut usize).cast(),
             (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -4721,7 +4915,8 @@ impl NvKernels {
             (&mut p_q_norm_l as *mut usize).cast(),
             (&mut p_k_norm as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_k_norm_l as *mut usize).cast(),
-            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_theta_scale as *mut f32).cast(),
             (&mut p_eps as *mut f32).cast(),
             (&mut p_n_rot as *mut u32).cast(),
@@ -4742,6 +4937,8 @@ impl NvKernels {
         kv_k: &mut DeviceBuffer<u16>,
         kv_v: &mut DeviceBuffer<u16>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
+        ring_mask: u32,
         n_kv: u32,
         head_dim: u32,
         bt: u32,
@@ -4767,11 +4964,13 @@ impl NvKernels {
         let mut p_kv_k_l = kv_k.len();
         let mut p_kv_v = kv_v.cu_deviceptr();
         let mut p_kv_v_l = kv_v.len();
-        let mut p_pos0 = pos0;
         let mut p_n_kv = n_kv;
         let mut p_head_dim = head_dim;
         let mut p_bt = bt;
-        let mut params: [*mut c_void; 12] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut p_ring_mask = ring_mask;
+        let mut params: [*mut c_void; 14] = [
             (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_kn_l as *mut usize).cast(),
             (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -4780,7 +4979,9 @@ impl NvKernels {
             (&mut p_kv_k_l as *mut usize).cast(),
             (&mut p_kv_v as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_kv_v_l as *mut usize).cast(),
-            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
+            (&mut p_ring_mask as *mut u32).cast(),
             (&mut p_n_kv as *mut u32).cast(),
             (&mut p_head_dim as *mut u32).cast(),
             (&mut p_bt as *mut u32).cast(),
@@ -4800,6 +5001,7 @@ impl NvKernels {
         counts: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
         width: u32,
         n_head: u32,
         n_kv: u32,
@@ -4847,13 +5049,14 @@ impl NvKernels {
         let mut p_counts_l = counts.len();
         let mut p_out = out.cu_deviceptr();
         let mut p_out_l = out.len();
-        let mut p_pos0 = pos0;
         let mut p_width = width;
         let mut p_n_head = n_head;
         let mut p_n_kv = n_kv;
         let mut p_gqa_group = gqa_group;
         let mut p_bt = bt;
-        let mut params: [*mut c_void; 18] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 19] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qg_l as *mut usize).cast(),
             (&mut p_kv_k as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -4866,7 +5069,8 @@ impl NvKernels {
             (&mut p_counts_l as *mut usize).cast(),
             (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_out_l as *mut usize).cast(),
-            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_width as *mut u32).cast(),
             (&mut p_n_head as *mut u32).cast(),
             (&mut p_n_kv as *mut u32).cast(),
@@ -4889,6 +5093,7 @@ impl NvKernels {
         counts: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
         width: u32,
         n_head: u32,
         n_kv: u32,
@@ -4946,7 +5151,6 @@ impl NvKernels {
         let mut p_cntl = counts.len();
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out.len();
-        let mut p_pos = pos0;
         let mut p_w = width;
         let mut p_nh = n_head;
         let mut p_nkv = n_kv;
@@ -4956,7 +5160,9 @@ impl NvKernels {
         let mut p_rs = ring_start;
         let mut p_re = ring_end;
         let mut p_fmt = format;
-        let mut params: [*mut c_void; 26] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 27] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_h as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -4973,7 +5179,8 @@ impl NvKernels {
             (&mut p_cntl as *mut usize).cast(),
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_w as *mut u32).cast(),
             (&mut p_nh as *mut u32).cast(),
             (&mut p_nkv as *mut u32).cast(),
@@ -4998,6 +5205,7 @@ impl NvKernels {
         counts: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
         width: u32,
         n_head: u32,
         n_kv: u32,
@@ -5042,7 +5250,6 @@ impl NvKernels {
         let mut p_cntl = counts.len();
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out.len();
-        let mut p_pos = pos0;
         let mut p_w = width;
         let mut p_nh = n_head;
         let mut p_nkv = n_kv;
@@ -5053,7 +5260,9 @@ impl NvKernels {
         let mut p_re = 0u32;
         let mut p_fmt = 0u32;
         let mut p_host = 0u32;
-        let mut params: [*mut c_void; 31] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 32] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_dk as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -5074,7 +5283,8 @@ impl NvKernels {
             (&mut p_cntl as *mut usize).cast(),
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_w as *mut u32).cast(),
             (&mut p_nh as *mut u32).cast(),
             (&mut p_nkv as *mut u32).cast(),
@@ -5218,7 +5428,8 @@ impl NvKernels {
         x: &mut DeviceBuffer<f32>,
         head_dim: u32,
         n_rot: u32,
-        pos0: u32,
+        _pos0: u32,
+        state: &DeviceBuffer<u32>,
         heads_per_token: u32,
         theta_scale: f32,
         bt: u32,
@@ -5235,16 +5446,18 @@ impl NvKernels {
         let mut p_x_l = x.len();
         let mut p_head_dim = head_dim;
         let mut p_n_rot = n_rot;
-        let mut p_pos0 = pos0;
         let mut p_heads_per_token = heads_per_token;
         let mut p_theta_scale = theta_scale;
         let mut p_bt = bt;
-        let mut params: [*mut c_void; 8] = [
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut params: [*mut c_void; 9] = [
             (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_x_l as *mut usize).cast(),
             (&mut p_head_dim as *mut u32).cast(),
             (&mut p_n_rot as *mut u32).cast(),
-            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_heads_per_token as *mut u32).cast(),
             (&mut p_theta_scale as *mut f32).cast(),
             (&mut p_bt as *mut u32).cast(),
@@ -5293,6 +5506,307 @@ impl NvKernels {
             (&mut p_bt as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_router_topk_batch, blocks, &mut params)
+    }
+
+    /// Batched router top-k with async log publication (verify windows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_topk_batch_pub(
+        &self,
+        gpu: &Gpu,
+        logits: &DeviceBuffer<f32>,
+        sel: &mut DeviceBuffer<u32>,
+        weights: &mut DeviceBuffer<f32>,
+        doorbell: &DeviceBuffer<u32>,
+        masks: &mut DeviceBuffer<u32>,
+        log_all: (u64, usize),
+        n: u32,
+        k: u32,
+        bt: u32,
+        entry_base: u32,
+        model_layer: u32,
+    ) -> R<()> {
+        if bt == 0 || n == 0 || n > 256 || k == 0 || k > 16 {
+            return Err(ModelError("moe_router_topk_batch_pub: bad shape".into()));
+        }
+        let (n_u, k_u, bt_u) = (n as usize, k as usize, bt as usize);
+        if logits.len() < bt_u * n_u
+            || sel.len() < bt_u * k_u
+            || weights.len() < bt_u * k_u
+            || masks.len() < bt_u
+            || doorbell.len() < n_u
+        {
+            return Err(ModelError("moe_router_topk_batch_pub: bad shapes".into()));
+        }
+        let blocks = bt;
+        let mut p_logits = logits.cu_deviceptr();
+        let mut p_logits_l = logits.len();
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sel_l = sel.len();
+        let mut p_weights = weights.cu_deviceptr();
+        let mut p_weights_l = weights.len();
+        let mut p_doorbell = doorbell.cu_deviceptr();
+        let mut p_doorbell_l = doorbell.len();
+        let mut p_masks = masks.cu_deviceptr();
+        let mut p_masks_l = masks.len();
+        let mut p_log = log_all.0;
+        let mut p_log_l = log_all.1;
+        let mut p_n = n;
+        let mut p_k = k;
+        let mut p_bt = bt;
+        let mut p_entry_base = entry_base;
+        let mut p_layer = model_layer;
+        let mut params: [*mut c_void; 17] = [
+            (&mut p_logits as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_logits_l as *mut usize).cast(),
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sel_l as *mut usize).cast(),
+            (&mut p_weights as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_weights_l as *mut usize).cast(),
+            (&mut p_doorbell as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_doorbell_l as *mut usize).cast(),
+            (&mut p_masks as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_masks_l as *mut usize).cast(),
+            (&mut p_log as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_log_l as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_k as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_entry_base as *mut u32).cast(),
+            (&mut p_layer as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_router_topk_batch_pub, blocks, &mut params)
+    }
+
+    /// Publish a layer's batch of routing log entries.
+    pub fn moe_publish_batch(
+        &self,
+        gpu: &Gpu,
+        head: (u64, usize),
+        state: &DeviceBuffer<u32>,
+        offset: u32,
+    ) -> R<()> {
+        let mut p_head = head.0;
+        let mut p_head_l = head.1;
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut p_offset = offset;
+        let mut params: [*mut c_void; 5] = [
+            (&mut p_head as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_head_l as *mut usize).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
+            (&mut p_offset as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_publish_batch, 1, &mut params)
+    }
+
+    /// Wait for all experts selected by a layer's batch of tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_wait_batch(
+        &self,
+        gpu: &Gpu,
+        doorbell: &DeviceBuffer<u32>,
+        masks: &DeviceBuffer<u32>,
+        sel: &DeviceBuffer<u32>,
+        stop: (u64, usize),
+        status: &mut DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        bt: u32,
+        k: u32,
+        budget: u32,
+    ) -> R<()> {
+        if bt == 0 || k == 0 || status.len() < layer as usize + 1 {
+            return Err(ModelError("moe_wait_batch: bad shape".into()));
+        }
+        if masks.len() < bt as usize || sel.len() < bt as usize * k as usize {
+            return Err(ModelError("moe_wait_batch: bad shapes".into()));
+        }
+        let mut p_d = doorbell.cu_deviceptr();
+        let mut p_dl = doorbell.len();
+        let mut p_m = masks.cu_deviceptr();
+        let mut p_ml = masks.len();
+        let mut p_s = sel.cu_deviceptr();
+        let mut p_sl = sel.len();
+        let mut p_stop = stop.0;
+        let mut p_stop_l = stop.1;
+        let mut p_status = status.cu_deviceptr();
+        let mut p_status_l = status.len();
+        let mut p_layer = layer;
+        let mut p_ne = n_expert;
+        let mut p_bt = bt;
+        let mut p_k = k;
+        let mut p_budget = budget;
+        let mut params: [*mut c_void; 15] = [
+            (&mut p_d as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_dl as *mut usize).cast(),
+            (&mut p_m as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ml as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_stop as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_stop_l as *mut usize).cast(),
+            (&mut p_status as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_status_l as *mut usize).cast(),
+            (&mut p_layer as *mut u32).cast(),
+            (&mut p_ne as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_k as *mut u32).cast(),
+            (&mut p_budget as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_wait_batch, 1, &mut params)
+    }
+
+    /// Persistent grouped gate+up+silu for async verify windows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gateup_grouped(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        x: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        tile_stride: u32,
+        dtype: u32,
+    ) -> R<()> {
+        if n_tiles == 0 || tile_stride == 0 || n_tiles > 72 || tile_stride > n_tiles {
+            return Err(ModelError("moe_gateup_grouped: bad shape".into()));
+        }
+        if table.len() < (layer as usize + 1) * n_expert as usize * 3
+            || tiles.len() < n_tiles as usize * 4
+        {
+            return Err(ModelError("moe_gateup_grouped: bad shapes".into()));
+        }
+        let blocks = tile_stride * 64;
+        let mut p_t = table.cu_deviceptr();
+        let mut p_tl = table.len();
+        let mut p_s = sel.cu_deviceptr();
+        let mut p_sl = sel.len();
+        let mut p_l = layer;
+        let mut p_ne = n_expert;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_a = act.cu_deviceptr();
+        let mut p_al = act.len();
+        let mut p_tiles = tiles.cu_deviceptr();
+        let mut p_tiles_l = tiles.len();
+        let mut p_nt = n_tiles;
+        let mut p_ts = tile_stride;
+        let mut p_dt = dtype;
+        let mut params: [*mut c_void; 15] = [
+            (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_l as *mut u32).cast(),
+            (&mut p_ne as *mut u32).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_a as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_al as *mut usize).cast(),
+            (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tiles_l as *mut usize).cast(),
+            (&mut p_nt as *mut u32).cast(),
+            (&mut p_ts as *mut u32).cast(),
+            (&mut p_dt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_gateup_grouped, blocks, &mut params)
+    }
+
+    /// Persistent grouped down projection for async verify windows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_grouped(
+        &self,
+        gpu: &Gpu,
+        table: &DeviceBuffer<u64>,
+        sel: &DeviceBuffer<u32>,
+        layer: u32,
+        n_expert: u32,
+        act: &DeviceBuffer<f32>,
+        contribs: &mut DeviceBuffer<f32>,
+        tiles: &DeviceBuffer<u32>,
+        n_tiles: u32,
+        tile_stride: u32,
+        dtype: u32,
+    ) -> R<()> {
+        if n_tiles == 0 || tile_stride == 0 || n_tiles > 72 || tile_stride > n_tiles {
+            return Err(ModelError("moe_down_grouped: bad shape".into()));
+        }
+        if table.len() < (layer as usize + 1) * n_expert as usize * 3
+            || tiles.len() < n_tiles as usize * 4
+        {
+            return Err(ModelError("moe_down_grouped: bad shapes".into()));
+        }
+        let blocks = tile_stride * 256;
+        let mut p_t = table.cu_deviceptr();
+        let mut p_tl = table.len();
+        let mut p_s = sel.cu_deviceptr();
+        let mut p_sl = sel.len();
+        let mut p_l = layer;
+        let mut p_ne = n_expert;
+        let mut p_a = act.cu_deviceptr();
+        let mut p_al = act.len();
+        let mut p_c = contribs.cu_deviceptr();
+        let mut p_cl = contribs.len();
+        let mut p_tiles = tiles.cu_deviceptr();
+        let mut p_tiles_l = tiles.len();
+        let mut p_nt = n_tiles;
+        let mut p_ts = tile_stride;
+        let mut p_dt = dtype;
+        let mut params: [*mut c_void; 15] = [
+            (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tl as *mut usize).cast(),
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_l as *mut u32).cast(),
+            (&mut p_ne as *mut u32).cast(),
+            (&mut p_a as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_al as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cl as *mut usize).cast(),
+            (&mut p_tiles as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tiles_l as *mut usize).cast(),
+            (&mut p_nt as *mut u32).cast(),
+            (&mut p_ts as *mut u32).cast(),
+            (&mut p_dt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_down_grouped, blocks, &mut params)
+    }
+
+    /// Build grouped MoE tiles on device (async verify windows).
+    pub fn moe_make_tiles(
+        &self,
+        gpu: &Gpu,
+        sel: &DeviceBuffer<u32>,
+        tiles: &mut DeviceBuffer<u32>,
+        n_entries: u32,
+        max_tiles: u32,
+    ) -> R<()> {
+        if n_entries == 0 || n_entries > 72 || max_tiles == 0 || max_tiles > 72 {
+            return Err(ModelError("moe_make_tiles: bad shape".into()));
+        }
+        if sel.len() < n_entries as usize || tiles.len() < max_tiles as usize * 4 {
+            return Err(ModelError("moe_make_tiles: bad shapes".into()));
+        }
+        let mut p_s = sel.cu_deviceptr();
+        let mut p_sl = sel.len();
+        let mut p_t = tiles.cu_deviceptr();
+        let mut p_tl = tiles.len();
+        let mut p_e = n_entries;
+        let mut p_m = max_tiles;
+        let mut params: [*mut c_void; 6] = [
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tl as *mut usize).cast(),
+            (&mut p_e as *mut u32).cast(),
+            (&mut p_m as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_make_tiles, 1, &mut params)
     }
 
     /// Batched Q8_0 gemm: `out[t*rows + r] = dot(w[r], x[t])`. Dispatches to

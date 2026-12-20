@@ -3865,6 +3865,7 @@ mod batched_prefill {
         let theta = 0.5f32;
         let n_rot = 64u32;
         let pos0 = 5usize;
+        let state_b = state_dev(&gpu, 0, pos0 as u32, 0);
 
         // qk_prep_batch
         {
@@ -3888,6 +3889,7 @@ mod batched_prefill {
                     &qn_d,
                     &knorm_d,
                     pos0 as u32,
+                    &state_b,
                     theta,
                     eps,
                     n_rot,
@@ -3946,6 +3948,8 @@ mod batched_prefill {
                     &mut kk_d,
                     &mut kv_d,
                     pos0 as u32,
+                    &state_b,
+                    0,
                     n_kv as u32,
                     hd as u32,
                     bt as u32,
@@ -3992,6 +3996,7 @@ mod batched_prefill {
                     hdim as u32,
                     n_rot,
                     pos0 as u32,
+                    &state_b,
                     hpt as u32,
                     theta,
                     bt as u32,
@@ -4032,6 +4037,7 @@ mod batched_prefill {
                     &empty,
                     &mut out_d,
                     pos0 as u32,
+                    &state_b,
                     0,
                     n_head as u32,
                     n_kv as u32,
@@ -4092,6 +4098,7 @@ mod batched_prefill {
                     &counts_d,
                     &mut out2_d,
                     pos0 as u32,
+                    &state_b,
                     width as u32,
                     n_head as u32,
                     n_kv as u32,

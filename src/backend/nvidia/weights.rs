@@ -112,6 +112,11 @@ impl Layer {
 /// for `moe_wait`, and `SH_DONE` is the token-complete marker the decode thread
 /// waits for instead of a CUDA event.
 const MAX_USED: usize = 16;
+/// Maximum tokens in one asynchronous verify window whose routing entries can
+/// coexist in the shared log.
+pub const MAX_ROUTE_BATCH: usize = 9;
+/// Upper bound on experts pinned for one layer by a batch (T * n_expert_used).
+const MAX_PIN_IDS: usize = MAX_USED * MAX_ROUTE_BATCH;
 const LOG_WORDS: usize = 2 + MAX_USED;
 const SH_HEAD: usize = 0;
 const SH_STOP: usize = 1;
@@ -145,7 +150,7 @@ pub const MAX_EXPERTS_USED: usize = MAX_USED;
 #[derive(Clone, Copy)]
 struct Pins {
     may_evict: bool,
-    ids: [u32; MAX_USED],
+    ids: [u32; MAX_PIN_IDS],
     n: usize,
 }
 
@@ -155,8 +160,7 @@ struct PinState {
     in_token: bool,
     /// layers whose log entry has been consumed (layers `0..head` are routable)
     head: usize,
-    n_used: usize,
-    sel: Vec<[u32; MAX_USED]>,
+    sel: Vec<Vec<u32>>,
     missed: Vec<u32>,
     /// Prefill wave currently being made resident for this layer: its experts
     /// must not be evicted by another post in the same wave.
@@ -165,12 +169,11 @@ struct PinState {
 }
 
 impl PinState {
-    fn new(n_layer: usize, n_used: usize) -> Self {
+    fn new(n_layer: usize, _n_used: usize) -> Self {
         PinState {
             in_token: false,
             head: 0,
-            n_used,
-            sel: vec![[0; MAX_USED]; n_layer],
+            sel: vec![Vec::new(); n_layer],
             missed: vec![0; n_layer],
             wave_layer: None,
             wave_ids: Vec::new(),
@@ -181,19 +184,23 @@ impl PinState {
         if !self.in_token {
             Pins {
                 may_evict: true,
-                ids: [0; MAX_USED],
+                ids: [0; MAX_PIN_IDS],
                 n: 0,
             }
         } else if layer < self.head {
+            let mut ids = [0u32; MAX_PIN_IDS];
+            let src = &self.sel[layer];
+            let n = src.len().min(MAX_PIN_IDS);
+            ids[..n].copy_from_slice(&src[..n]);
             Pins {
                 may_evict: true,
-                ids: self.sel[layer],
-                n: self.n_used,
+                ids,
+                n,
             }
         } else {
             Pins {
                 may_evict: false,
-                ids: [0; MAX_USED],
+                ids: [0; MAX_PIN_IDS],
                 n: 0,
             }
         }
@@ -335,8 +342,12 @@ pub struct NvWeights {
     token_seq: AtomicU32,
     /// number of decode tokens launched via a captured graph (diagnostics/tests)
     graph_launches: AtomicU64,
-    /// base of the current token's log-head values: `(seq - 1) * n_layer`
+    /// base of the current token's log-head values in the monotonic entry space
     token_base: AtomicU32,
+    /// next unused log-head value (entries, not tokens)
+    head_next: AtomicU32,
+    /// tokens in the current async routing batch (1 for decode)
+    batch_t: AtomicU32,
     /// `INFERRAM_NVIDIA_NOWAIT` debug bypass for `moe_wait`
     nowait: u32,
     /// expert wait budget in spins (see `moe_wait`)
@@ -660,7 +671,8 @@ impl NvWeights {
             .map_err(|e| ModelError(format!("slot table alloc: {e:?}")))?;
         let doorbell = DeviceBuffer::<u32>::zeroed(&gpu.stream, prof_dims.0 * prof_dims.1)
             .map_err(|e| ModelError(format!("doorbell alloc: {e:?}")))?;
-        let shared = MappedHost::zeroed(&gpu.ctx, SH_LOG + prof_dims.0 * LOG_WORDS)?;
+        let shared =
+            MappedHost::zeroed(&gpu.ctx, SH_LOG + prof_dims.0 * MAX_ROUTE_BATCH * LOG_WORDS)?;
         let cache = Mutex::new(CacheState {
             layers: (0..prof_dims.0).map(|_| None).collect(),
             slots: 0,
@@ -707,6 +719,8 @@ impl NvWeights {
             token_seq: AtomicU32::new(0),
             graph_launches: AtomicU64::new(0),
             token_base: AtomicU32::new(0),
+            head_next: AtomicU32::new(0),
+            batch_t: AtomicU32::new(1),
             nowait: u32::from(std::env::var("INFERRAM_NVIDIA_NOWAIT").ok().as_deref() == Some("1")),
             wait_budget: MOE_WAIT_BUDGET,
             logits_pinned: logits_pinned_buf,
@@ -766,6 +780,12 @@ impl NvWeights {
     pub fn shared_log(&self, layer: usize) -> (u64, usize) {
         self.shared
             .dev_slice(SH_LOG + layer * LOG_WORDS, 2 + self.arch.n_expert_used)
+    }
+
+    /// `(device address, words)` of the whole routing log (all batch slots).
+    pub fn shared_log_all(&self) -> (u64, usize) {
+        self.shared
+            .dev_slice(SH_LOG, self.arch.n_layer * MAX_ROUTE_BATCH * LOG_WORDS)
     }
 
     /// `(device address, words)` of the shared log head.
@@ -1401,12 +1421,19 @@ impl NvWeights {
     /// Must be called with the compute stream idle: the previous token's done
     /// marker was observed (decode runs one token at a time).
     pub fn begin_token(&self) -> u32 {
+        self.begin_token_batch(1)
+    }
+
+    /// Open an async routing batch of `t` tokens (decode uses `t = 1`; verify
+    /// windows use the window length). Each layer's T log entries are published
+    /// together after the layer's router kernel.
+    pub fn begin_token_batch(&self, t: u32) -> u32 {
+        let t = t.max(1);
         let seq = self.token_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        // log-head values for this token start at `base`: the router writes
-        // `base + layer + 1`, so the counter never has to be reset and the host
-        // cannot mistake the previous token's final value for this token's log
-        let base = seq.wrapping_sub(1).wrapping_mul(self.arch.n_layer as u32);
+        let entries = self.arch.n_layer as u32 * t;
+        let base = self.head_next.fetch_add(entries, Ordering::Relaxed);
         self.token_base.store(base, Ordering::Relaxed);
+        self.batch_t.store(t, Ordering::Relaxed);
         self.log_seen.store(0, Ordering::Relaxed);
         {
             let mut p = self.pins.lock().unwrap();
@@ -1414,9 +1441,15 @@ impl NvWeights {
             p.head = 0;
         }
         self.shared.store(SH_STOP, 0);
-        // make the stop-flag store visible to a kernel launched after this
         std::sync::atomic::fence(Ordering::SeqCst);
         seq
+    }
+
+    /// Drop the routing pins once an async batch has completed.
+    pub fn end_batch_pins(&self) {
+        let mut p = self.pins.lock().unwrap();
+        p.in_token = false;
+        p.head = 0;
     }
 
     /// Base value of this token's log-head counter (see `begin_token`).
@@ -1429,10 +1462,13 @@ impl NvWeights {
     /// in a kernel launch while the device is waiting on an upload.
     pub fn layers_logged(&self) -> usize {
         let base = self.token_base.load(Ordering::Relaxed);
-        self.shared
+        let t = self.batch_t.load(Ordering::Relaxed).max(1);
+        let entries = self
+            .shared
             .load(SH_HEAD)
             .wrapping_sub(base)
-            .min(self.arch.n_layer as u32) as usize
+            .min(self.arch.n_layer as u32 * t);
+        (entries / t) as usize
     }
 
     /// Cooperative cancel: every `moe_wait` spinning on the compute stream sees
@@ -1473,6 +1509,47 @@ impl NvWeights {
             r?;
         }
         Ok(())
+    }
+
+    /// Demand-only service pass for verify windows: drain routing log and
+    /// publish finished uploads, but do not queue background prefetch work that
+    /// would compete with the window's own misses.
+    pub fn service_demand(&self) -> R<()> {
+        self.drain_log()?;
+        self.publish_ready()
+    }
+
+    /// Service demand uploads until `seq`'s done marker is published.
+    pub fn wait_token_demand(&self, seq: u32) -> R<()> {
+        let t0 = Instant::now();
+        let r = self.wait_token_demand_inner(seq);
+        self.t_wait
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    fn wait_token_demand_inner(&self, seq: u32) -> R<()> {
+        let mut spins = 0u32;
+        let mut seen_head = 0u32;
+        let mut seen_done = self.up.finished();
+        loop {
+            if self.shared.load(SH_DONE) == seq {
+                return Ok(());
+            }
+            spins = spins.wrapping_add(1);
+            let head = self.shared.load(SH_HEAD);
+            let done = self.up.finished();
+            if head != seen_head || done != seen_done || spins & 63 == 0 {
+                seen_head = head;
+                seen_done = done;
+                if let Err(e) = self.service_demand() {
+                    self.stop_token();
+                    self.await_done(seq);
+                    return Err(e);
+                }
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// Turn finished uploads into cache entries. Only an entry whose copy event
@@ -1524,43 +1601,50 @@ impl NvWeights {
     /// no lock.
     fn drain_log(&self) -> R<()> {
         let n_layer = self.arch.n_layer;
+        let batch = self.batch_t.load(Ordering::Relaxed).max(1) as usize;
         let base = self.token_base.load(Ordering::Relaxed);
         let head = self.shared.load(SH_HEAD);
-        let logged = head.wrapping_sub(base).min(n_layer as u32) as usize;
+        let logged = head.wrapping_sub(base).min((n_layer * batch) as u32) as usize;
         if logged == self.log_seen.load(Ordering::Relaxed) as usize {
             return Ok(());
         }
         let n_used = self.arch.n_expert_used;
+        let logged_layers = logged / batch;
         loop {
-            let item = {
-                let mut p = self.pins.lock().unwrap();
-                let li = p.head;
-                if li >= logged {
-                    break;
-                }
-                let entry = SH_LOG + li * LOG_WORDS;
-                let mut ids = [0u32; MAX_USED];
-                for (i, id) in ids.iter_mut().enumerate().take(n_used) {
-                    *id = self.shared.get(entry + 2 + i);
-                }
+            let li = { self.pins.lock().unwrap().head };
+            if li >= logged_layers {
+                break;
+            }
+            let mut per_tok: Vec<(Vec<u32>, u32)> = Vec::with_capacity(batch);
+            let mut all_ids: Vec<u32> = Vec::with_capacity(batch * n_used);
+            for t in 0..batch {
+                let entry = SH_LOG + (li * batch + t) * LOG_WORDS;
                 let mask = self.shared.get(entry + 1);
-                p.sel[li] = ids;
-                p.missed[li] = mask;
+                let mut ids = Vec::with_capacity(n_used);
+                for q in 0..n_used {
+                    ids.push(self.shared.get(entry + 2 + q));
+                }
+                all_ids.extend_from_slice(&ids);
+                per_tok.push((ids, mask));
+            }
+            {
+                let mut p = self.pins.lock().unwrap();
+                p.sel[li] = all_ids;
+                p.missed[li] = per_tok.iter().map(|(_, m)| *m).fold(0, |a, b| a | b);
                 p.head = li + 1;
-                (li, ids, mask)
-            };
-            let (li, ids, mask) = item;
-            // profile first: `touch`, `post_expert` and `publish` rank by it
-            self.profile_record(li, &ids[..n_used]);
-            for (k, &id) in ids.iter().enumerate().take(n_used) {
-                self.touch(li, id);
-                if (mask >> k) & 1 != 0 {
-                    match self.post_expert(li as u32, id, true)? {
-                        Post::Posted | Post::Resident => {}
-                        other => {
-                            return Err(ModelError(format!(
-                                "layer {li} expert {id}: demand upload refused ({other:?})"
-                            )))
+            }
+            for (ids, mask) in per_tok {
+                self.profile_record(li, &ids);
+                for (q, &id) in ids.iter().enumerate() {
+                    self.touch(li, id);
+                    if (mask >> q) & 1 != 0 {
+                        match self.post_expert(li as u32, id, true)? {
+                            Post::Posted | Post::Resident => {}
+                            other => {
+                                return Err(ModelError(format!(
+                                    "layer {li} expert {id}: demand upload refused ({other:?})"
+                                )))
+                            }
                         }
                     }
                 }
