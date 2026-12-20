@@ -7,6 +7,7 @@ pub mod gguf;
 pub mod pool;
 pub mod sampler;
 pub mod server;
+pub mod spec;
 pub mod template;
 pub mod tokenizer;
 pub mod toolcall;

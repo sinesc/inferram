@@ -4810,3 +4810,173 @@ mod batched_prefill {
         eprintln!("PASS batched_moe_tc_kernels_match_scalar");
     }
 }
+
+#[test]
+fn mtp_small_kernels_match_reference() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::dequant::{fp16_to_fp32, fp32_to_fp16};
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+
+    // mtp_add_bcast
+    let n = 64usize;
+    let hc = 4usize;
+    let h2: Vec<f32> = (0..hc * n).map(|i| (i as f32) * 0.03125 - 1.5).collect();
+    let e2: Vec<f32> = (0..n).map(|i| (i as f32) * -0.0625 + 0.5).collect();
+    let h2_d = DeviceBuffer::from_host(&gpu.stream, &h2).unwrap();
+    let e2_d = DeviceBuffer::from_host(&gpu.stream, &e2).unwrap();
+    let mut res_d = DeviceBuffer::<f32>::zeroed(&gpu.stream, hc * n).unwrap();
+    kernels
+        .mtp_add_bcast(&gpu, &h2_d, &e2_d, &mut res_d, n as u32, hc as u32)
+        .unwrap();
+    let got = res_d.to_host_vec(&gpu.stream).unwrap();
+    let mut want = vec![0.0f32; hc * n];
+    for c in 0..hc {
+        for i in 0..n {
+            want[c * n + i] = h2[c * n + i] + e2[i];
+        }
+    }
+    assert_eq!(got, want, "mtp_add_bcast differs");
+
+    // mtp_attend_window over a wrapped 8-cell ring
+    let window = 8usize;
+    let mask = window - 1;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 256usize;
+    let pos = 11usize;
+    let first = 5usize;
+    let mut qg = vec![0.0f32; nh * 2 * hd];
+    for (i, v) in qg.iter_mut().enumerate() {
+        *v = (((i as u32).wrapping_mul(1103515245).wrapping_add(12345) >> 8) as f32 / 8388608.0)
+            - 1.0;
+    }
+    let mut kk_f = vec![0.0f32; window * nkv * hd];
+    let mut vv_f = vec![0.0f32; window * nkv * hd];
+    for i in 0..kk_f.len() {
+        kk_f[i] = (((i as u32).wrapping_mul(2654435761) >> 9) as f32 / 4194304.0) - 1.0;
+        vv_f[i] = (((i as u32).wrapping_mul(40503) >> 7) as f32 / 16777216.0) - 1.0;
+    }
+    let kk_h: Vec<u16> = kk_f.iter().map(|&v| fp32_to_fp16(v)).collect();
+    let vv_h: Vec<u16> = vv_f.iter().map(|&v| fp32_to_fp16(v)).collect();
+    let kk_d = DeviceBuffer::from_host(&gpu.stream, &kk_h).unwrap();
+    let vv_d = DeviceBuffer::from_host(&gpu.stream, &vv_h).unwrap();
+    let qg_d = DeviceBuffer::from_host(&gpu.stream, &qg).unwrap();
+    let mut out_d = DeviceBuffer::<f32>::zeroed(&gpu.stream, nh * hd).unwrap();
+    kernels
+        .mtp_attend_window(
+            &gpu,
+            &qg_d,
+            &kk_d,
+            &vv_d,
+            &mut out_d,
+            pos as u32,
+            nh as u32,
+            nkv as u32,
+            (nh / nkv) as u32,
+            mask as u32,
+            first as u32,
+        )
+        .unwrap();
+    let got = out_d.to_host_vec(&gpu.stream).unwrap();
+    let mut want = vec![0.0f32; nh * hd];
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    for h in 0..nh {
+        let kvh = h / (nh / nkv);
+        let mut scores = Vec::new();
+        for abs in first..=pos {
+            let slot = abs & mask;
+            let mut dot = 0.0f32;
+            for d in 0..hd {
+                let kf = fp16_to_fp32(kk_h[slot * nkv * hd + kvh * hd + d]);
+                dot += qg[h * 2 * hd + d] * kf;
+            }
+            scores.push(dot * scale);
+        }
+        let m = scores.iter().copied().fold(f32::MIN, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for d in 0..hd {
+            let mut acc = 0.0f32;
+            for (ci, abs) in (first..=pos).enumerate() {
+                let slot = abs & mask;
+                let vf = fp16_to_fp32(vv_h[slot * nkv * hd + kvh * hd + d]);
+                acc += exps[ci] / sum * vf;
+            }
+            let gate = qg[h * 2 * hd + hd + d];
+            want[h * hd + d] = acc * (1.0 / (1.0 + (-gate).exp()));
+        }
+    }
+    let e = max_rel_err(&want, &got);
+    eprintln!("mtp_attend_window max rel err: {e:.3e}");
+    assert!(e < 1e-4, "mtp_attend_window diverges: {e}");
+    eprintln!("PASS mtp_small_kernels_match_reference");
+}
+
+#[test]
+fn q8_gemv_multi_is_bit_exact_with_single_token() {
+    if skip_msg() {
+        return;
+    }
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let rows = 512usize;
+    let nb = 64usize;
+    let bt = 3usize;
+    let mut w = vec![0u8; rows * nb * 34];
+    for i in (0..w.len()).step_by(2) {
+        let v = ((i as u32).wrapping_mul(2654435761) % 1000) as u16;
+        let h = fp32_to_f16_test((v as f32 / 500.0) - 1.0);
+        w[i] = (h & 0xff) as u8;
+        w[i + 1] = (h >> 8) as u8;
+    }
+    for i in 0..rows * nb {
+        for j in 0..32 {
+            let q = ((((i * 17 + j * 31) % 251) as i32) - 125) as i8;
+            w[i * 34 + 2 + j] = q as u8;
+        }
+    }
+    let x: Vec<f32> = (0..bt * nb * 32)
+        .map(|i| (((i as u32).wrapping_mul(1103515245) >> 8) as f32 / 8388608.0) - 1.0)
+        .collect();
+    let x_d = DeviceBuffer::from_host(&gpu.stream, &x).unwrap();
+    let w_d = DeviceBuffer::from_host(&gpu.stream, &w).unwrap();
+    let mut out_multi = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * rows).unwrap();
+    kernels
+        .q8_gemv_multi_ptr(
+            &gpu,
+            w_d.cu_deviceptr() as usize,
+            w.len(),
+            &x_d,
+            &mut out_multi,
+            nb as u32,
+            rows as u32,
+            bt as u32,
+        )
+        .unwrap();
+    let got = out_multi.to_host_vec(&gpu.stream).unwrap();
+    for t in 0..bt {
+        let mut x_t = vec![0.0f32; nb * 32];
+        x_t.copy_from_slice(&x[t * nb * 32..(t + 1) * nb * 32]);
+        let x_t_d = DeviceBuffer::from_host(&gpu.stream, &x_t).unwrap();
+        let mut out_t = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows).unwrap();
+        kernels
+            .q8_gemv(&gpu, &w_d, &x_t_d, &mut out_t, nb as u32)
+            .unwrap();
+        let want = out_t.to_host_vec(&gpu.stream).unwrap();
+        assert_eq!(
+            &got[t * rows..(t + 1) * rows],
+            &want[..],
+            "q8_gemv_multi token {t} differs from q8_gemv"
+        );
+    }
+    eprintln!("PASS q8_gemv_multi_is_bit_exact_with_single_token");
+}
+
+fn fp32_to_f16_test(v: f32) -> u16 {
+    inferram::dequant::fp32_to_fp16(v)
+}

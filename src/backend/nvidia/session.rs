@@ -31,6 +31,17 @@ pub fn session_vram_bytes(
     cache: KvCache,
     kv_resident: usize,
 ) -> usize {
+    session_vram_bytes_mtp(arch, cap, batch, cache, kv_resident, false)
+}
+
+pub fn session_vram_bytes_mtp(
+    arch: &Arch,
+    cap: usize,
+    batch: usize,
+    cache: KvCache,
+    kv_resident: usize,
+    with_mtp: bool,
+) -> usize {
     let host_backed = kv::is_host_backed(cap, kv_resident);
     let format = cache.resolve(host_backed);
     let batch = batch.min(cap.max(1));
@@ -50,6 +61,9 @@ pub fn session_vram_bytes(
     }
     if batch >= 2 {
         bytes += crate::backend::nvidia::prefill::batch_scratch_bytes(arch, batch, cap);
+    }
+    if with_mtp {
+        bytes += crate::backend::nvidia::mtp::state_vram_bytes(arch);
     }
     bytes
 }
@@ -173,6 +187,8 @@ pub struct NvSession {
     /// conversation-local prefix cache (None unless the server enabled it)
     pub prefix: Option<PrefixCache>,
     prefix_state_elems: usize,
+    /// MTP drafter state when `--spec` loaded the drafter
+    pub mtp: Option<crate::backend::nvidia::mtp::MtpState>,
 }
 
 impl NvSession {
@@ -185,6 +201,7 @@ impl NvSession {
         batch: usize,
         kv_cache: KvCache,
         kv_resident: usize,
+        with_mtp: bool,
     ) -> R<Self> {
         kv::validate_kv_resident(kv_resident)?;
         let batch = batch.min(cap.max(1));
@@ -207,7 +224,7 @@ impl NvSession {
         // (after the context and the resident weights exist). Without it an
         // over-large --ctx walks into the 40th DeviceBuffer::zeroed and fails on
         // an opaque alloc error, after having already fragmented the card.
-        let need = session_vram_bytes(arch, cap, batch, kv_cache, kv_resident);
+        let need = session_vram_bytes_mtp(arch, cap, batch, kv_cache, kv_resident, with_mtp);
         let free = gpu.free_bytes().unwrap_or(usize::MAX);
         if need + crate::backend::nvidia::device::CACHE_OVERHEAD_BYTES > free {
             return Err(ModelError(format!(
@@ -315,6 +332,11 @@ impl NvSession {
                 .map_err(|e| ModelError(format!("kv stage init sync: {e:?}")))?;
         }
         let scratch = crate::backend::nvidia::forward::Scratch::new(gpu, arch, cap)?;
+        let mtp_state = if with_mtp {
+            Some(crate::backend::nvidia::mtp::MtpState::new(gpu, arch)?)
+        } else {
+            None
+        };
         let pbatch = if batch >= 2 {
             Some(crate::backend::nvidia::prefill::PrefillScratch::new(
                 gpu, arch, cap, batch,
@@ -356,6 +378,7 @@ impl NvSession {
             ctx: Arc::clone(&gpu.ctx),
             prefix: None,
             prefix_state_elems: prefix::state_elems(arch) + raw_ring_elems(arch),
+            mtp: mtp_state,
         })
     }
 
@@ -821,6 +844,9 @@ impl BackendSession for NvSession {
         }
         if let Err(e) = self.invalidate_stages() {
             eprintln!("FATAL: session reset KV stage: {e}");
+        }
+        if let Some(m) = self.mtp.as_mut() {
+            m.invalidate();
         }
     }
 

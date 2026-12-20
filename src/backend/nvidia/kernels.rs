@@ -31,6 +31,7 @@ pub struct NvKernels {
     #[allow(dead_code)]
     module: Arc<Module>,
     q8_gemv: Function,
+    q8_gemv_multi: Function,
     q8_gemv_dual: Function,
     q8_gemv_dual_seg1: Function,
     q8_gemv_up_mix: Function,
@@ -48,6 +49,8 @@ pub struct NvKernels {
     qk_prep: Function,
     kv_append: Function,
     attend_dense: Function,
+    mtp_add_bcast: Function,
+    mtp_attend_window: Function,
     kv_append_host_f16_state: Function,
     kv_append_host_f16_batch: Function,
     kv_append_host_q8_state: Function,
@@ -203,6 +206,7 @@ impl NvKernels {
         };
         Ok(NvKernels {
             q8_gemv: resolve("q8_gemv")?,
+            q8_gemv_multi: resolve("q8_gemv_multi")?,
             q8_gemv_dual: resolve("q8_gemv_dual")?,
             q8_gemv_dual_seg1: resolve("q8_gemv_dual_seg1")?,
             q8_gemv_up_mix: resolve("q8_gemv_up_mix")?,
@@ -220,6 +224,8 @@ impl NvKernels {
             qk_prep: resolve("qk_prep")?,
             kv_append: resolve("kv_append")?,
             attend_dense: resolve("attend_dense")?,
+            mtp_add_bcast: resolve("mtp_add_bcast")?,
+            mtp_attend_window: resolve("mtp_attend_window")?,
             kv_append_host_f16_state: resolve("kv_append_host_f16_state")?,
             kv_append_host_f16_batch: resolve("kv_append_host_f16_batch")?,
             kv_append_host_q8_state: resolve("kv_append_host_q8_state")?,
@@ -6523,5 +6529,192 @@ impl NvKernels {
             (&mut p_dtype as *mut u32).cast(),
         ];
         self.launch(gpu, &self.moe_down_tc32, blocks, &mut params)
+    }
+    /// Raw-pointer Q8_0 gemv for slices of a resident tensor / scratch buffer
+    /// (addresses passed as usize and cast inside unsafe).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_gemv_raw(
+        &self,
+        gpu: &Gpu,
+        w_addr: usize,
+        w_len: usize,
+        x_addr: usize,
+        x_len: usize,
+        out_addr: usize,
+        out_len: usize,
+        nb: u32,
+    ) -> R<()> {
+        let rows_u = out_len;
+        if nb == 0 || rows_u == 0 || w_len < rows_u * nb as usize * 34 || x_len < nb as usize * 32 {
+            return Err(ModelError("q8_gemv_raw: bad shapes".into()));
+        }
+        let seg = q8_seg(rows_u, nb as usize) as u32;
+        let blocks = (rows_u * seg as usize * 32).div_ceil(BLOCK as usize) as u32;
+        let mut p_w = w_addr as cuda_core::sys::CUdeviceptr;
+        let mut p_wl = w_len;
+        let mut p_x = x_addr as cuda_core::sys::CUdeviceptr;
+        let mut p_xl = x_len;
+        let mut p_o = out_addr as cuda_core::sys::CUdeviceptr;
+        let mut p_ol = out_len;
+        let mut p_nb = nb;
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv, blocks, &mut params)
+    }
+
+    /// MTP hyper-connection input mix: res[c*n+i] = h2[c*n+i] + e2[i].
+    pub fn mtp_add_bcast(
+        &self,
+        gpu: &Gpu,
+        h2: &DeviceBuffer<f32>,
+        e2: &DeviceBuffer<f32>,
+        res: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc: u32,
+    ) -> R<()> {
+        let total = hc as usize * n as usize;
+        if n == 0 || hc == 0 || h2.len() < total || e2.len() < n as usize || res.len() < total {
+            return Err(ModelError("mtp_add_bcast: bad shapes".into()));
+        }
+        let blocks = total.div_ceil(BLOCK as usize) as u32;
+        let mut p_h2 = h2.cu_deviceptr();
+        let mut p_h2l = h2.len();
+        let mut p_e2 = e2.cu_deviceptr();
+        let mut p_e2l = e2.len();
+        let mut p_res = res.cu_deviceptr();
+        let mut p_resl = res.len();
+        let mut p_n = n;
+        let mut p_hc = hc;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_h2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_h2l as *mut usize).cast(),
+            (&mut p_e2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_e2l as *mut usize).cast(),
+            (&mut p_res as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_resl as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_hc as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.mtp_add_bcast, blocks, &mut params)
+    }
+
+    /// MTP drafter ring-window attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_attend_window(
+        &self,
+        gpu: &Gpu,
+        qg: &DeviceBuffer<f32>,
+        kv_k: &DeviceBuffer<u16>,
+        kv_v: &DeviceBuffer<u16>,
+        out: &mut DeviceBuffer<f32>,
+        pos: u32,
+        n_head: u32,
+        n_kv: u32,
+        gqa_group: u32,
+        window_mask: u32,
+        first_cell: u32,
+    ) -> R<()> {
+        if pos as usize >= 1 << 31
+            || n_head == 0
+            || n_kv == 0
+            || gqa_group == 0
+            || !(window_mask + 1).is_power_of_two()
+            || qg.len() < n_head as usize * 512
+            || out.len() < n_head as usize * 256
+            || kv_k.len() < (window_mask as usize + 1) * n_kv as usize * 256
+            || kv_v.len() < (window_mask as usize + 1) * n_kv as usize * 256
+        {
+            return Err(ModelError("mtp_attend_window: bad shapes".into()));
+        }
+        let mut p_qg = qg.cu_deviceptr();
+        let mut p_qgl = qg.len();
+        let mut p_kk = kv_k.cu_deviceptr();
+        let mut p_kkl = kv_k.len();
+        let mut p_vv = kv_v.cu_deviceptr();
+        let mut p_vvl = kv_v.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_outl = out.len();
+        let mut p_pos = pos;
+        let mut p_nh = n_head;
+        let mut p_nkv = n_kv;
+        let mut p_gqa = gqa_group;
+        let mut p_mask = window_mask;
+        let mut p_first = first_cell;
+        let mut params: [*mut c_void; 14] = [
+            (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qgl as *mut usize).cast(),
+            (&mut p_kk as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kkl as *mut usize).cast(),
+            (&mut p_vv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_vvl as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_outl as *mut usize).cast(),
+            (&mut p_pos as *mut u32).cast(),
+            (&mut p_nh as *mut u32).cast(),
+            (&mut p_nkv as *mut u32).cast(),
+            (&mut p_gqa as *mut u32).cast(),
+            (&mut p_mask as *mut u32).cast(),
+            (&mut p_first as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.mtp_attend_window, n_head, &mut params)
+    }
+    /// Small-batch Q8_0 gemv (bt <= 8): one weight scan serves all tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_gemv_multi_ptr(
+        &self,
+        gpu: &Gpu,
+        w_addr: usize,
+        w_len: usize,
+        x: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (rows_u, nb_u, bt_u) = (rows as usize, nb as usize, bt as usize);
+        if bt == 0
+            || bt > 8
+            || rows == 0
+            || nb == 0
+            || w_len < rows_u * nb_u * 34
+            || x.len() < bt_u * nb_u * 32
+            || out.len() < bt_u * rows_u
+        {
+            return Err(ModelError("q8_gemv_multi: bad shapes".into()));
+        }
+        let seg = q8_seg(rows_u, nb_u) as u32;
+        let blocks = (rows_u * seg as usize * 32).div_ceil(BLOCK as usize) as u32;
+        let mut p_w = w_addr as cuda_core::sys::CUdeviceptr;
+        let mut p_wl = w_len;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_nb = nb;
+        let mut p_rows = rows;
+        let mut p_bt = bt;
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_w as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wl as *mut usize).cast(),
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_rows as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.q8_gemv_multi, blocks, &mut params)
     }
 }

@@ -3338,6 +3338,8 @@ mod tests {
         let arch = Arch {
             n_layer: 4,
             block_count: 4,
+            n_mtp: 0,
+            mtp_compress_ratio: 0,
             n_embd: 2048,
             vocab: 248320,
             rms_eps: 1e-6,

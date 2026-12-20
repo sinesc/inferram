@@ -23,6 +23,10 @@ pub struct Arch {
     /// trunk layers (block_count minus the MTP predict layers)
     pub n_layer: usize,
     pub block_count: usize,
+    /// number of MTP draft blocks at the tail of the file (0 if none)
+    pub n_mtp: usize,
+    /// compress ratio of the first MTP block (0 if absent/unused)
+    pub mtp_compress_ratio: usize,
     pub n_embd: usize,
     pub vocab: usize,
     pub rms_eps: f32,
@@ -291,6 +295,7 @@ impl Arch {
 
         // QSA / lightning indexer (optional key group; this artifact has it on
         // every full-attention layer with compress ratio 4)
+        let mut mtp_compress_ratio = 0usize;
         let compress_ratios: Vec<usize> =
             match g.meta().arr_int("qwen4exp.attention.compress_ratios") {
                 None => vec![0; n_layer],
@@ -304,6 +309,9 @@ impl Arch {
                             block_count,
                             n_layer
                         )));
+                    }
+                    if r.len() == block_count && nextn > 0 {
+                        mtp_compress_ratio = r[n_layer].max(0) as usize;
                     }
                     let v: Vec<usize> = r[..n_layer].iter().map(|&x| x.max(0) as usize).collect();
                     // validate against the recurrence flags: GDN layers must be 0,
@@ -357,6 +365,8 @@ impl Arch {
         Ok(Arch {
             n_layer,
             block_count,
+            n_mtp: nextn,
+            mtp_compress_ratio,
             n_embd,
             vocab: g
                 .meta()
@@ -433,6 +443,8 @@ mod tests {
         let a = Arch::from_gguf(&g).expect("arch");
         assert_eq!(a.block_count, 41);
         assert_eq!(a.n_layer, 40); // MTP blk.40 excluded
+        assert_eq!(a.n_mtp, 1);
+        assert_eq!(a.mtp_compress_ratio, 4);
         assert_eq!(a.n_embd, 2048);
         assert_eq!(a.vocab, 248320);
         assert_eq!(a.n_head, 16);

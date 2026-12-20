@@ -218,6 +218,199 @@ pub fn q8_gemv(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, seg: u32) {
     }
 }
 
+/// Small-batch Q8_0 gemv: one warp scans each weight row once and computes
+/// up to 8 tokens' dot products (`out[t*rows + r] = dot(w[r], x[t])`).
+/// Arithmetic per (token, row) matches `q8_gemv` (same lane mapping, block
+/// order, seg fold), so small verify chunks stay bit-exact with decode.
+#[kernel]
+pub fn q8_gemv_multi(
+    w: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    nb: u32,
+    rows: u32,
+    bt: u32,
+    seg: u32,
+) {
+    let gid = thread::index_1d().get();
+    let wid = (gid / 32) as usize;
+    let lane = (gid % 32) as usize;
+    let seg = seg.max(1).min(8) as usize;
+    let wb = wid % 8;
+    let row = wid / seg;
+    let part = wb % seg;
+    let nb = nb as usize;
+    let rows = rows as usize;
+    let bt = bt as usize;
+    let per = (nb + seg - 1) / seg;
+    let lo = part * per;
+    let hi = (lo + per).min(nb);
+    let valid = row < rows && bt <= 8;
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+    if valid && lo < hi {
+        let g = lane / 16;
+        let j = lane % 16;
+        let base = row * nb * 34;
+        let xlen = bt * nb * 16;
+        let xv = unsafe { core::slice::from_raw_parts(x.as_ptr() as *const F32x2, xlen) };
+        let nfull = (hi - lo) / 2;
+        let mut p = 0;
+        while p < nfull {
+            let b = lo + 2 * p + g;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let q0 = (q & 0xff) as u8 as i8 as f32 * d;
+            let q1 = (q >> 8) as u8 as i8 as f32 * d;
+            let xb = b * 16 + j;
+            if bt > 0 {
+                let xq = xv[xb].to_array();
+                a0 += q0 * xq[0];
+                a0 += q1 * xq[1];
+            }
+            if bt > 1 {
+                let xq = xv[nb * 16 + xb].to_array();
+                a1 += q0 * xq[0];
+                a1 += q1 * xq[1];
+            }
+            if bt > 2 {
+                let xq = xv[2 * nb * 16 + xb].to_array();
+                a2 += q0 * xq[0];
+                a2 += q1 * xq[1];
+            }
+            if bt > 3 {
+                let xq = xv[3 * nb * 16 + xb].to_array();
+                a3 += q0 * xq[0];
+                a3 += q1 * xq[1];
+            }
+            if bt > 4 {
+                let xq = xv[4 * nb * 16 + xb].to_array();
+                a4 += q0 * xq[0];
+                a4 += q1 * xq[1];
+            }
+            if bt > 5 {
+                let xq = xv[5 * nb * 16 + xb].to_array();
+                a5 += q0 * xq[0];
+                a5 += q1 * xq[1];
+            }
+            if bt > 6 {
+                let xq = xv[6 * nb * 16 + xb].to_array();
+                a6 += q0 * xq[0];
+                a6 += q1 * xq[1];
+            }
+            if bt > 7 {
+                let xq = xv[7 * nb * 16 + xb].to_array();
+                a7 += q0 * xq[0];
+                a7 += q1 * xq[1];
+            }
+            p += 1;
+        }
+        if ((hi - lo) & 1) != 0 && g == 0 {
+            let b = hi - 1;
+            let o = base + b * 34;
+            let d = f16_bits_to_f32(load_u16(w, o));
+            let q = load_u16(w, o + 2 + 2 * j);
+            let q0 = (q & 0xff) as u8 as i8 as f32 * d;
+            let q1 = (q >> 8) as u8 as i8 as f32 * d;
+            let xb = b * 16 + j;
+            if bt > 0 {
+                let xq = xv[xb].to_array();
+                a0 += q0 * xq[0];
+                a0 += q1 * xq[1];
+            }
+            if bt > 1 {
+                let xq = xv[nb * 16 + xb].to_array();
+                a1 += q0 * xq[0];
+                a1 += q1 * xq[1];
+            }
+            if bt > 2 {
+                let xq = xv[2 * nb * 16 + xb].to_array();
+                a2 += q0 * xq[0];
+                a2 += q1 * xq[1];
+            }
+            if bt > 3 {
+                let xq = xv[3 * nb * 16 + xb].to_array();
+                a3 += q0 * xq[0];
+                a3 += q1 * xq[1];
+            }
+            if bt > 4 {
+                let xq = xv[4 * nb * 16 + xb].to_array();
+                a4 += q0 * xq[0];
+                a4 += q1 * xq[1];
+            }
+            if bt > 5 {
+                let xq = xv[5 * nb * 16 + xb].to_array();
+                a5 += q0 * xq[0];
+                a5 += q1 * xq[1];
+            }
+            if bt > 6 {
+                let xq = xv[6 * nb * 16 + xb].to_array();
+                a6 += q0 * xq[0];
+                a6 += q1 * xq[1];
+            }
+            if bt > 7 {
+                let xq = xv[7 * nb * 16 + xb].to_array();
+                a7 += q0 * xq[0];
+                a7 += q1 * xq[1];
+            }
+        }
+    }
+    let s0 = warp::reduce_sum_f32(a0);
+    let s1 = warp::reduce_sum_f32(a1);
+    let s2 = warp::reduce_sum_f32(a2);
+    let s3 = warp::reduce_sum_f32(a3);
+    let s4 = warp::reduce_sum_f32(a4);
+    let s5 = warp::reduce_sum_f32(a5);
+    let s6 = warp::reduce_sum_f32(a6);
+    let s7 = warp::reduce_sum_f32(a7);
+    if seg == 1 {
+        if valid && lane == 0 {
+            if bt > 0 { out[row] = s0; }
+            if bt > 1 { out[rows + row] = s1; }
+            if bt > 2 { out[2 * rows + row] = s2; }
+            if bt > 3 { out[3 * rows + row] = s3; }
+            if bt > 4 { out[4 * rows + row] = s4; }
+            if bt > 5 { out[5 * rows + row] = s5; }
+            if bt > 6 { out[6 * rows + row] = s6; }
+            if bt > 7 { out[7 * rows + row] = s7; }
+        }
+        return;
+    }
+    static mut SLOTM: SharedArray<f32, 64> = SharedArray::UNINIT;
+    if lane == 0 {
+        let vals = [s0, s1, s2, s3, s4, s5, s6, s7];
+        let mut t = 0;
+        while t < bt {
+            // SAFETY: wb < 8, t < 8, SLOTM has 64 slots
+            unsafe {
+                SLOTM[wb * 8 + t] = if valid { vals[t] } else { 0.0 };
+            }
+            t += 1;
+        }
+    }
+    thread::sync_threads();
+    if part == 0 && valid && lane == 0 {
+        let mut t = 0;
+        while t < bt {
+            let mut s = 0.0f32;
+            let mut i = 0;
+            while i < seg {
+                s += unsafe { SLOTM[(wb + i) * 8 + t] };
+                i += 1;
+            }
+            out[t * rows + row] = s;
+            t += 1;
+        }
+    }
+}
+
 /// Seg=1 pair of Q8_0 gemvs over one contiguous row stack, specialized for
 /// the GDN qkv+z projection (both parts have large row counts and nb=64, so
 /// the launcher's `q8_seg` is 1 for both). One warp per row, a single branch
@@ -1873,6 +2066,151 @@ pub fn attend_dense(
         let p = unsafe { SCORES[c] };
         let cc = if use_cells { cells[c] as usize } else { c };
         let vb = unsafe { kv_v[cc * n_kv as usize * HD + kvh as usize * HD + tid] };
+        let vf = cuda_device::convert::cvt_f32_f16x2_lo(vb as u32);
+        acc += p * vf;
+        c += 1;
+    }
+    let gate = qg[h * 2 * HD + HD + tid];
+    // SAFETY: out has n_head * HD elements; h < n_head
+    out[h * HD + tid] = acc * (1.0 / (1.0 + (-gate).exp()));
+}
+
+/// MTP input mix: res[c*n + i] = h2[c*n + i] + e2[i] (broadcast embedding
+/// projection over the hyper-connection streams).
+#[kernel]
+pub fn mtp_add_bcast(h2: &[f32], e2: &[f32], res: &mut [f32], n: u32, hc: u32) {
+    let i = thread::index_1d().get();
+    let n = n as usize;
+    let total = hc as usize * n;
+    if i < total {
+        let c = i / n;
+        let e = i % n;
+        // SAFETY: e < n = e2 len; i < hc*n = h2/res len
+        unsafe {
+            res[i] = h2[i] + e2[e];
+        }
+        let _ = c;
+    }
+}
+
+/// MTP drafter attention over a ring of `window_mask + 1` f16 KV cells.
+/// Causal range is `[max(first_cell, pos+1-window) ..= pos]` (absolute cell
+/// positions); cache row = absolute cell & window_mask. Same arithmetic/order
+/// as `attend_dense`; one block per q head.
+#[kernel]
+pub fn mtp_attend_window(
+    qg: &[f32],
+    kv_k: &[u16],
+    kv_v: &[u16],
+    out: &mut [f32],
+    pos: u32,
+    n_head: u32,
+    n_kv: u32,
+    gqa_group: u32,
+    window_mask: u32,
+    first_cell: u32,
+) {
+    const HD: usize = 256;
+    const MAX_W: usize = 4096;
+    let gid = thread::index_1d().get();
+    let h = (gid / 256) as u32;
+    let tid = gid % 256;
+    if h >= n_head {
+        return;
+    }
+    let h = h as usize;
+    let pos = pos as usize;
+    let window = window_mask as usize + 1;
+    let lo = (first_cell as usize).max((pos + 1).saturating_sub(window));
+    if lo > pos {
+        return;
+    }
+    let n_cells = pos + 1 - lo;
+    if n_cells == 0 || n_cells > MAX_W || n_cells > window {
+        return;
+    }
+    let need = window * n_kv as usize * HD;
+    if kv_k.len() < need
+        || kv_v.len() < need
+        || qg.len() < n_head as usize * 2 * HD
+        || out.len() < n_head as usize * HD
+    {
+        return;
+    }
+    let kvh = (h / gqa_group as usize) as u32;
+    let kq_scale = 1.0 / (HD as f32).sqrt();
+
+    static mut SQ: SharedArray<f32, HD> = SharedArray::UNINIT;
+    static mut SCORES: SharedArray<f32, MAX_W> = SharedArray::UNINIT;
+    // SAFETY: single writer per tid; barrier below
+    unsafe { SQ[tid] = qg[h * 2 * HD + tid] };
+    thread::sync_threads();
+
+    let warp = (tid / 32) as usize;
+    let lane = tid % 32;
+    let mut c = warp;
+    while c < n_cells {
+        let abs = lo + c;
+        let slot = abs & window_mask as usize;
+        let mut partial = 0.0f32;
+        let mut j = 0;
+        while j < 8 {
+            let d = lane * 8 + j;
+            // SAFETY: slot < window, kvh < n_kv, d < HD
+            let kb = kv_k[slot * n_kv as usize * HD + kvh as usize * HD + d];
+            let kf = cuda_device::convert::cvt_f32_f16x2_lo(kb as u32);
+            // SAFETY: d < HD = shared size
+            partial += unsafe { SQ[d] } * kf;
+            j += 1;
+        }
+        let dot = warp::reduce_sum_f32(partial);
+        if lane == 0 {
+            // SAFETY: c < n_cells <= MAX_W
+            unsafe { SCORES[c] = dot * kq_scale };
+        }
+        c += 8;
+    }
+    thread::sync_threads();
+
+    let mut m = f32::MIN;
+    let mut i = tid;
+    while i < n_cells {
+        // SAFETY: i < n_cells <= MAX_W
+        m = m.max(unsafe { SCORES[i] });
+        i += 256;
+    }
+    let m = block_max_256(m);
+    i = tid;
+    while i < n_cells {
+        // SAFETY: i < n_cells <= MAX_W
+        unsafe { SCORES[i] = (unsafe { SCORES[i] } - m).exp() };
+        i += 256;
+    }
+    thread::sync_threads();
+    let mut sum = 0.0f32;
+    i = tid;
+    while i < n_cells {
+        // SAFETY: i < n_cells <= MAX_W
+        sum += unsafe { SCORES[i] };
+        i += 256;
+    }
+    let sum = block_sum_256(sum);
+    i = tid;
+    while i < n_cells {
+        // SAFETY: i < n_cells <= MAX_W
+        unsafe { SCORES[i] = unsafe { SCORES[i] } / sum };
+        i += 256;
+    }
+    thread::sync_threads();
+
+    let mut acc = 0.0f32;
+    let mut c = 0;
+    while c < n_cells {
+        let p = unsafe { SCORES[c] };
+        let abs = lo + c;
+        let slot = abs & window_mask as usize;
+        // SAFETY: c < n_cells; slot < window; dim tid < HD
+        let vb = kv_v[slot * n_kv as usize * HD + kvh as usize * HD + tid];
         let vf = cuda_device::convert::cvt_f32_f16x2_lo(vb as u32);
         acc += p * vf;
         c += 1;

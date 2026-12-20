@@ -241,6 +241,9 @@ fn q8_gemm_deq(
             );
         }
     }
+    if btu <= 8 {
+        return k.q8_gemv_multi_ptr(gpu, w_ptr as usize, w_len, x, out, nb, rows, bt);
+    }
     let tc_blocks = btu.div_ceil(64) * ru.div_ceil(64);
     let direct_tc = ru >= 1024 && btu >= 32 && tc_blocks >= 64;
     if !direct_tc && btu >= 32 && ru >= 64 && tc_blocks >= 16 && need_u32 <= scratch.len() {
@@ -377,7 +380,7 @@ pub struct PrefillScratch {
     pub bt: usize,
     // core
     x: DeviceBuffer<f32>,
-    res: DeviceBuffer<f32>,
+    pub(crate) res: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
     mixed: DeviceBuffer<f32>,
     lo: DeviceBuffer<f32>,

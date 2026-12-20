@@ -1,0 +1,304 @@
+# MTP speculative decoding (qwen4exp blk.40 drafter)
+
+Status: implementation plan; committed with the code.
+
+## Scope
+
+Add MTP/speculative decoding to the nvidia backend using the in-file Qwen4
+MTP block (`blk.40`, `nextn_predict_layers=1`). The drafter is a full
+attention block with hyper-connections, a 256-expert Q5_K MoE and `nextn`
+input/output heads. Draft tokens are only proposals: every emitted token is
+decided by the target model's verify logits, so a drafter numerical
+difference can never change the target distribution.
+
+Phase 1 (this commit):
+- load and requantize the drafter when `--spec N` is non-zero;
+- implement one MTP cell (`mtp_cell`) with a 4096-cell dense ring KV window
+  and a 64-cell prompt residual ring filled before the first draft;
+- implement greedy and sampled speculative rounds on top of the existing
+  batched prompt path (`forward_chunk`), with exact rollback of recurrent /
+  PLE / indexer state (restore snapshot + replay accepted rows);
+- add `q8_gemv_multi` for 2..8-row batched Q8 projections (bit-exact with
+  single-token `q8_gemv`, used by small verify/replay chunks);
+- wire `--spec N` through `generate` and `serve`;
+- validate token-exact equivalence against plain decoding, measure draft
+  acceptance and throughput, and add kernel/integration tests.
+
+Phase 2 follow-up (not this commit): the Phase 1 verify window still runs the
+prompt `forward_chunk` path (no CUDA graph; per-layer MoE host selection waits)
+and replays accepted rows after a rejection. Measured Phase 1 at a short
+prompt: verify ~35 ms/round, replay ~17-26 ms on rejected rounds, MTP draft
+~2 ms/3 drafts. At high draft acceptance (94%, repetitive prompt) this is
+slightly faster than plain decode (106 vs 101 tok/s); on natural text with
+~56-67% draft acceptance it is slower (44-62 vs ~100 tok/s). Phase 2 replaces
+the verify/replay path with a graph-captured small-batch decode window
+(batched q8 projections, batched QSA selection attention, asynchronous expert
+service, and cheap state rollback). Reaching the 200+ tok/s target at 512k
+depends on that path; Phase 1 establishes the lossless speculation loop,
+acceptance measurements and state semantics.
+
+## MTP mathematics (from the Qwen4 GGUF and Strata `q4_mtp.hpp`)
+
+For cell `i` (rope position `i`), the drafter consumes the target's final
+4-stream residual `R_i` (8192 floats) and token `x_{i+1}`:
+
+```
+en      = rms_norm(embed(x_{i+1}), nextn.enorm, 2048)
+e2      = fc_embedding @ en                     # eh_proj[:, :2048]
+hn      = rms_norm_flat(R_i, nextn.hnorm, 8192)  # one RMS over 4 streams
+h2[c]   = fc_hidden @ hn[c*2048..]               # eh_proj[:, 2048:]
+Rm[c]   = h2[c] + e2                             # c = 0..3
+Rm     += attn(hc_attn_read(Rm))                 # own KV cache, dense window
+Rm     += moe(hc_ffn_read(Rm))                   # router + shared + 256 routed
+mixed   = hc_head_read(Rm)                       # nextn.hc_head_{norm,down,up}
+logits  = output_head @ mixed                    # shared output.weight
+```
+
+`hc_head` uses the same grouped norm + low-rank mix as the trunk final HC
+mix. The drafter's KV cache is one full-attention layer; QSA selection is not
+used by the drafter in Phase 1. Dense attention over the last min(4096, valid)
+draft cells gives higher quality than the model's sparse attention but only
+affects draft acceptance.
+
+## Weight loading (`NvWeights::load`)
+
+`Arch` exposes `n_mtp` and `mtp_compress_ratio` (from the original metadata,
+before trunk truncation).
+
+`LoadOpts.spec` (default 0) enables loading `blk.40`. All MTP tensors live in
+VRAM; no expert-cache slots are used for them:
+
+- Q5_K dense matrices are dequantized on the host with
+  `dequant::dequant_tensor` and requantized row-wise to Q8_0
+  (`mtp::quantize_q8_0`), then stored under their original names in
+  `NvWeights::resident`:
+  `attn_{q,k,v,output}`, `hc_{attn,ffn}_{down_inject,up}`,
+  `nextn.hc_head_{down,up}`, `ffn_{shexp gate/up/down}`.
+- `nextn.eh_proj` (`[2*2048, 2048]`) is column-split into Q8_0
+  `blk.40.nextn.fc_embedding.weight` and `blk.40.nextn.fc_hidden.weight`.
+- F32 1-D norms, `ffn_gate_inp.weight` and `ffn_gate_inp_shexp.weight` use the
+  existing `resident_f32` upload.
+- The 256 routed experts stay raw Q5_K in three resident buffers
+  (`ffn_{gate,up,down}_exps.weight`); a `DeviceBuffer<u64>` table
+  `[256][3]` stores each expert's three device pointers. `MtpWeights` holds
+  that table. Expert geometry is validated against Q5_K 512x2048 / 2048x512.
+- `indexer.*` and `hc_*` packed-down half rows are unused by the dense Phase 1
+  drafter and are not loaded.
+
+Requantization is draft-only: wrong quantization moves drafts, never emitted
+tokens.
+
+## Kernels (`nv-kernels/src/lib.rs`)
+
+New kernels, rebuilt into `nv-kernels/artifact/qwen4_sm89.ptx`:
+
+- `mtp_add_bcast(h2, e2, res, n, hc)`:
+  `res[c*n+i] = h2[c*n+i] + e2[i]`.
+- `mtp_attend_window(qg, kv_k, kv_v, out, pos, n_head, n_kv, gqa_group,
+  window_mask, first_cell)`:
+  same arithmetic/order as `attend_dense`, but the causal range is
+  `[max(first_cell, pos+1-(mask+1)) ..= pos]` and cache row is
+  `abs_cell & mask`; shared scores bound 4096 cells. One block per head.
+
+Existing kernels reused by the drafter cell: `q5k_dequant_row`,
+`rms_norm`, `q8_gemv`, `q8_gemv_ptr`, `hc_grouped_norm`, `q8_gemv_dual_ptr`,
+`q8_gemv_up_mix`, `qk_prep`, `kv_append_batch` (called at ring slot
+`pos & mask`), `hc_combine`, `f32_gemv`, `softmax_1d`,
+`moe_router_topk_batch` (bt=1), `q8_gemv_gateup_silu`, `vec_dot`,
+`moe_gateup_silu_q5k` / `moe_down_q5k` (MTP table, layer 0, n_expert 256),
+`weighted_add`, `shared_add`.
+
+Add a raw-pointer `q8_gemv_raw(gpu, w_addr, w_len, x_addr, x_len, out_addr,
+out_len, nb)` launcher for the four `fc_hidden` stream slices (addresses
+passed as `usize`, cast inside `unsafe` to satisfy clippy).
+
+## MTP cell (`src/backend/nvidia/mtp.rs`)
+
+`mtp_cell(gpu, k, w, scratch, mtp_state, cell_pos, tok, want_logits) -> R<Option<u32>>`:
+
+1. Write `mtp.state[DS_TOK]=tok`, `[DS_POS]=cell_pos` with
+   `uploader::write_u32` (stream-ordered device writes; no pinned H2D race).
+2. Embedding gather `q5k_dequant_row` on `token_embd`, `rms_norm(enorm)`,
+   `q8_gemv(fc_embedding)`.
+3. `rms_norm` flat 8192 of `mtp.res_in` with `nextn.hnorm`; four
+   `q8_gemv_raw(fc_hidden)` slices into `mtp.h2`; `mtp_add_bcast` into
+   `scratch.res`.
+4. `forward::hc_mix(..., 40, "attn")`; q/k/v projections; `qk_prep` with
+   `mtp.state`; append K/V into MTP ring at slot `cell_pos & mask`
+   (`kv_append_batch(... pos0=slot, bt=1)`); `mtp_attend_window`; output
+   projection; `hc_combine`.
+5. `hc_mix(..., 40, "ffn")`; router `f32_gemv` + `softmax_1d` +
+   `moe_router_topk_batch`; shared expert gemvs; `moe_gateup_silu_q5k` /
+   `moe_down_q5k` with `mtp.weights.table`; combine; `hc_combine`.
+6. Copy final `scratch.res` (8192 f32) to `mtp.res_in` for the next cell.
+7. If `want_logits`: `nextn.hc_head_*` mix (same code as `hc_mix_final` with
+   names), `q8_gemv(output.weight)`, async D2H to `weights.logits_pinned`,
+   synchronize, host argmax -> token. Return `Some(token)`.
+
+KV floor: `MtpState.floor: Option<usize>` is the first valid cell in the
+ring. On first write set `floor=Some(cell_pos)`; `mtp_attend_window` receives
+`first_cell = floor.unwrap_or(cell_pos)` and `window_mask=4095`.
+
+`MtpState::new(gpu, arch)` allocates: KV rings `[4096][n_kv*hd]` f16 K/V,
+`res_in`, `pending_target`, `window_res [MAX_SPEC+1][hc_dim]`,
+`prompt_res_ring [64][hc_dim]`, `en`, `hn`, `e2`, `h2`, `logits_r`, `sel`,
+`weights`, `state`, `ssm_snap`, `ring_snap`, `ple_snap`, and host bookkeeping
+`floor`, `primed_pos`, `pending_pos`, `first_draft`, prompt interval/token ring,
+counters and saved verify metadata. `MAX_SPEC_DRAFTS = 8`.
+
+## Target residual and session state
+
+After every successful normal `NvidiaBackend::forward` (prompt chunk or
+single-token decode), copy the final target residual row (`ps.res` last row for
+batched, `scratch.res` for decode) into `MtpState.pending_target` and set
+`pending_pos = Some(sess.pos - 1)`; clear `primed_pos`. This 32 KiB D2D copy
+only happens when `weights.mtp.is_some()`.
+
+`NvSession::reset` and `restore_checkpoint` invalidate `MtpState` (`floor=None,
+primed_pos=None, pending_pos=None, first_draft=None`, clear counters only on
+reset). A subsequent forward restores `pending_target`.
+
+Draft round:
+- `spec_drafts(sess, pending_tok, k)`:
+  - If `primed_pos != Some(sess.pos-1)`: require
+    `pending_pos == Some(sess.pos-1)`; run `mtp_cell(pos-1, pending_tok,
+    want_logits=true)` on `pending_target`; set `primed_pos=Some(pos-1)` and
+    `first_draft=Some(argmax)`.
+  - `d0 = first_draft.take()`; for `j=1..k`: run
+    `mtp_cell(pos + j - 1, drafts[j-1], want_logits=true)` using the MTP
+    residual left in `res_in`; collect argmax.
+  - Return `k` drafts (clamped to remaining context and `k<=8`).
+
+Verify window:
+- `spec_verify(sess, window_tokens)`:
+  - require `window_tokens.len() = k+1 <= self.batch` and `pbatch` present;
+  - snapshot before forward: `ssm` states+conv, raw indexer rings, `ple_hist`,
+    host `ple_toks`, `pos`, `kv_ring_start/end` (D2D async on compute stream);
+  - run one `prefill::forward_chunk(..., window_tokens, s.pos)`;
+  - copy `ps.res[0..T]` to `mtp.window_res`; for each row compute logits with
+    `forward::head_logits_from_row` (blocking per row; T <= 9);
+  - leave session advanced and snapshot active; return `T` logit vectors.
+- `spec_commit(sess, window_tokens, accepted, next_tok)`:
+  - accepted is the number of window rows fed to the target that are kept
+    (`1..=T`); next_tok is the pending target token after those rows (not yet
+    fed);
+  - if `accepted < T`, restore ssm/ple/indexer snapshot D2D, restore
+    `ple_toks`, `pos = start + accepted`, reconstruct host KV ring range with
+    `kv::ring_range_after(saved_start, saved_end, start, accepted,
+    kv_resident)`; if `accepted == T`, keep device state and set ring metadata
+    from the same formula;
+  - on rollback restore the pre-window snapshot and replay the accepted rows
+    `window[..accepted]` through `prefill::forward_chunk` at `start` (the
+    recurrent state cannot be rewound by position alone; KV rows overwrite in
+    place and raw indexer rings / PLE tokens are restored first);
+  - refresh MTP cells for accepted rows `i=start..start+accepted-1`: copy
+    `window_res[i-start]` into `res_in`, token =
+    `window_tokens[i-start+1]` for `i<start+accepted-1` else `next_tok`; run
+    `mtp_cell(i, token, want_logits = last)`; the last cell's argmax becomes
+    `first_draft`, `primed_pos=Some(start+accepted-1)`;
+  - copy last accepted `window_res` row into `pending_target` and set
+    `pending_pos=Some(start+accepted-1)`;
+  - record only `window_tokens[..accepted]` in the prefix cache history via
+    `sess.prefix_after_forward` (rejected rows are never recorded).
+  - MTP KV cells beyond accepted remain stale but are overwritten by the next
+    draft chain before any query can attend them; the window kernel never
+    attends past `pos`.
+
+Snapshot safety: a rejected block written by the verify chunk is overwritten
+when the replayed block completes; the raw key ring and recurrent/PLE state
+are restored exactly. `blocks` rows below the accepted position are untouched
+by subsequent tokens; tail scoring recomputes from the raw ring.
+
+## Backend API and specs
+
+Add to `Backend` trait (defaults = unsupported/no-op):
+```
+fn spec_drafts(&self, sess: &mut dyn BackendSession, pending: u32, k: usize) -> R<Vec<u32>>;
+fn spec_verify(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<Vec<f32>>>;
+fn spec_commit(&self, sess: &mut dyn BackendSession, tokens: &[u32], accepted: usize, next: u32) -> R<()>;
+fn spec_stats(&self, sess: &dyn BackendSession) -> Option<String>;
+```
+`NvidiaBackend` stores `spec: usize` from `LoadOpts`; `spec_drafts` returns
+an error if MTP is not loaded or `spec==0`, and clamps `k` to
+`min(spec, 8, cap-pos-1)`. If `pbatch` is missing or T > batch, `spec_verify`
+returns an error; the caller falls back to plain decoding for that request.
+
+## Speculative generation loop
+
+Shared by `generate` and `serve` (helper in `src/spec.rs`):
+- Keep the existing prompt prefill and first token sample. Emit/record the
+  sampled pending token exactly as before.
+- While `model.spec_drafts` is available and budget remains:
+  - `drafts = spec_drafts(pending, spec)`;
+  - `window = [pending] ++ drafts`;
+  - `rows = spec_verify(window)`;
+  - for `j in 0..=drafts.len()`:
+    - sample `tok = sample_step(&rows[j], ...)` with the same sampler/RNG as
+      plain generation (greedy `temp==0` -> argmax; sampled uses target draw);
+    - if `j < drafts.len() && tok == drafts[j]`: token accepted; emit/stream
+      `tok`; if emission hit a stop token, set `accepted=j+1, next=tok` and
+      stop the loop after commit; else continue;
+    - otherwise: `tok` is the true next token; emit/stream it;
+      `accepted=j+1; next=tok`; stop the row loop and commit;
+  - `spec_commit(window, accepted, next)`; `pending = next`;
+  - if a stop token was emitted, generation ends (the stop token itself is
+    emitted in the answer but not forwarded; `accepted` excludes it when it
+    was a draft match at row `j`, because accepted counts target-fed rows);
+  - if any verify/commit error occurs, fall back to plain forward from the
+    current pending token (after resetting any half-applied MTP state).
+- Sampling with target draws + equality check is distribution-exact: a draft
+  is kept only when the target's own draw equals it; a mismatch emits that
+  target draw and discards the rest of the window. Under the bit-exact
+  small-batch prefill path, fixed-seed sampled output matches plain decoding.
+- Plain decoding (CPU backend, `spec==0`, `spec_verify` unsupported) keeps the
+  existing loop.
+
+## CLI / server / docs
+
+- `LoadOpts.spec: usize` default `0`.
+- `generate` and `serve` accept `--spec N` (0..8 drafts; default 0), passed
+  to `LoadOpts`. `serve` exposes the same per-request speculation for all
+  requests (single worker session).
+- `INFERRAM_STATS=1` prints MTP counters: rounds, drafts proposed/accepted.
+- `doc/cli-arguments.md` documents `--spec N`.
+
+## Validation
+
+- `cargo clippy --release --all-targets --features nvidia` and default.
+- `cargo test --release --lib`.
+- New kernel tests:
+  - `mtp_add_bcast` vs reference;
+  - `mtp_attend_window` with a wrapped ring and `first_cell > 0` vs a CPU
+    reference (or existing dense attention over packed K/V), tolerance f32.
+- New integration test `tests/nvidia_spec.rs`:
+  - open with `LoadOpts { spec: 3, ..Default::default() }` on a short prompt;
+  - run speculative greedy generation for 24 tokens and plain generation on a
+    fresh session; require identical token ids and identical next decoded
+    token after the 24 tokens (validates rollback/refresh state);
+  - run a fixed-seed sampled (`temp=0.8, top_k=20, top_p=0.95`) comparison on
+    a shorter run; require identical output tokens if verify is bit-exact;
+  - assert drafts proposed > 0 and report accepted counts / speed.
+- Existing suites: `nvidia_kernels`, `nvidia_forward`, `nvidia_prefill`
+  (short+long), parity goldens.
+- Measurements (GPU0, greedy, `--spec 3`):
+  - prompt 40 real tokens: 45.8% draft acceptance, 24 drafts / 8 rounds,
+    41-45 tok/s vs ~98-115 tok/s plain (Phase 1 verify overhead);
+  - prompt 4096 real tokens: 56.1% draft acceptance, 66 drafts / 22 rounds,
+    39 tok/s plain-context baseline ~84-115 tok/s;
+  - repeated synthetic prompt: 94.4% draft acceptance, 106 tok/s vs 101 tok/s
+    plain (throughput turns positive only at very high acceptance);
+  - sampled (`temp .8, top_k 20, top_p .95`, seed 7) tokens exactly equal to
+    plain decoding.
+
+## Known follow-ups / open items
+
+- Phase 1 verify uses the prompt `forward_chunk` path, which is not optimised
+  for T=2..9: per-layer MoE selection waits and scalar small-batch scans limit
+  round speed. Phase 2 adds a small-batch decode window graph (batched q8
+  projections, batched QSA selection attention, async expert service) and
+  MTP prompt KV fill over the last window cells. Acceptance measured on a
+  short prompt decides whether prompt KV fill is needed for the 200 tok/s
+  target.
+- Sampled acceptance uses target-draw equality (exact, lower acceptance than
+  stochastic rejection for flat distributions); stochastic proposal acceptance
+  can be added later without changing the outer loop.

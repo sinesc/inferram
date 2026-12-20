@@ -94,6 +94,37 @@ pub trait Backend: Send + Sync {
     fn persist(&self) -> R<()> {
         Ok(())
     }
+    /// Maximum speculative drafts configured for this backend (0 = plain).
+    fn spec_drafts_max(&self) -> usize {
+        0
+    }
+    /// Propose up to `k` draft tokens after the pending target token. The
+    /// backend's session must hold the target residual of the last forwarded
+    /// token (updated by `forward`). Unsupported backends return an error.
+    fn spec_drafts(&self, _sess: &mut dyn BackendSession, _pending: u32, _k: usize) -> R<Vec<u32>> {
+        err("speculative decoding is not supported by this backend")
+    }
+    /// Run the target over a verify window `tokens`, returning logits for
+    /// every row. The session is left advanced; `spec_commit` restores the
+    /// accepted prefix.
+    fn spec_verify(&self, _sess: &mut dyn BackendSession, _tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+        err("speculative decoding is not supported by this backend")
+    }
+    /// Commit `accepted` rows of the verified window and set `next` as the
+    /// pending target token for the next round.
+    fn spec_commit(
+        &self,
+        _sess: &mut dyn BackendSession,
+        _tokens: &[u32],
+        _accepted: usize,
+        _next: u32,
+    ) -> R<()> {
+        err("speculative decoding is not supported by this backend")
+    }
+    /// Optional one-line speculation counters for INFERRAM_STATS.
+    fn spec_stats(&self, _sess: &dyn BackendSession) -> Option<String> {
+        None
+    }
 }
 
 /// Load-time options. Backends ignore what does not apply to them.
@@ -111,6 +142,8 @@ pub struct LoadOpts {
     pub kv_cache: crate::backend::nvidia::kv::KvCache,
     /// KV cells kept in the VRAM ring per full-attention layer (nvidia only).
     pub kv_resident: usize,
+    /// Maximum MTP speculative drafts (nvidia only; 0 = disabled).
+    pub spec: usize,
 }
 
 impl Default for LoadOpts {
@@ -122,6 +155,7 @@ impl Default for LoadOpts {
             expert_prefill: true,
             kv_cache: crate::backend::nvidia::kv::KvCache::Auto,
             kv_resident: crate::backend::nvidia::kv::DEFAULT_KV_RESIDENT,
+            spec: 0,
         }
     }
 }

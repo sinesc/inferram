@@ -41,6 +41,7 @@ use crate::backend::layout;
 use crate::backend::nvidia::device::{Gpu, MappedHost};
 use crate::backend::nvidia::expert_cache::{CacheStats, LruCache};
 use crate::backend::nvidia::forward;
+use crate::backend::nvidia::mtp;
 use crate::backend::nvidia::profile::ExpertProfile;
 use crate::backend::R;
 use crate::gguf::GgufFile;
@@ -383,10 +384,17 @@ pub struct NvWeights {
     targets: Mutex<VecDeque<(u32, u32)>>,
     /// moves expert bytes: file -> pinned staging -> device, off the decode thread
     up: uploader::Uploader,
+    /// MTP drafter weights when `--spec` requested them
+    pub mtp: Option<mtp::MtpWeights>,
 }
 
 impl NvWeights {
-    pub fn load(trunk_path: &Path, engram_path: Option<&Path>, reserve_mib: usize) -> R<Self> {
+    pub fn load(
+        trunk_path: &Path,
+        engram_path: Option<&Path>,
+        reserve_mib: usize,
+        load_mtp: bool,
+    ) -> R<Self> {
         let gpu = Arc::new(Gpu::new(0, reserve_mib)?);
         let trunk = GgufFile::open(trunk_path).map_err(|e| ModelError(e.to_string()))?;
         let arch = Arch::from_gguf(&trunk).map_err(|e| ModelError(e.0))?;
@@ -511,6 +519,137 @@ impl NvWeights {
             }
         }
 
+        // MTP drafter block (`blk.<n_layer>`, blk.40): draft-only weights. The
+        // dense projections are requantized to Q8_0 so the existing Q8 kernels
+        // serve the drafter; routed experts stay raw Q5_K and are all resident.
+        let mut mtp_weights: Option<mtp::MtpWeights> = None;
+        if load_mtp {
+            if arch.n_mtp != 1 {
+                return Err(ModelError(format!(
+                    "--spec needs exactly one MTP block, artifact has {}",
+                    arch.n_mtp
+                )));
+            }
+            let b = format!("blk.{}.", arch.n_layer);
+            let requant = [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "hc_attn_down_inject.weight",
+                "hc_attn_up.weight",
+                "hc_ffn_down_inject.weight",
+                "hc_ffn_up.weight",
+                "nextn.hc_head_down.weight",
+                "nextn.hc_head_up.weight",
+                "ffn_gate_shexp.weight",
+                "ffn_up_shexp.weight",
+                "ffn_down_shexp.weight",
+            ];
+            for info in trunk.tensors() {
+                if !info.name.starts_with(&b) {
+                    continue;
+                }
+                let suffix = &info.name[b.len()..];
+                if suffix.starts_with("indexer.") {
+                    continue;
+                }
+                if EXPERT_TENSORS.iter().any(|(n, _)| *n == suffix) {
+                    resident_bytes += Self::upload_resident(
+                        &trunk,
+                        &gpu,
+                        info,
+                        &mut resident,
+                        &mut resident_f32,
+                    )?;
+                    continue;
+                }
+                if suffix == "nextn.eh_proj.weight" {
+                    let byte_size = info.byte_size().ok_or_else(|| {
+                        ModelError(format!("tensor {}: unknown dtype geometry", info.name))
+                    })? as usize;
+                    let data = trunk
+                        .tensor_data_range(info, 0, byte_size as u64)
+                        .map_err(|e| ModelError(e.to_string()))?;
+                    let (emb, hid) = mtp::split_eh_proj_q8_0(data, info.dtype, arch.n_embd)?;
+                    let emb_name = format!("{b}nextn.fc_embedding.weight");
+                    let hid_name = format!("{b}nextn.fc_hidden.weight");
+                    let emb_buf = DeviceBuffer::from_host(&gpu.stream, emb.as_slice())
+                        .map_err(|e| ModelError(format!("upload {emb_name}: {e:?}")))?;
+                    let hid_buf = DeviceBuffer::from_host(&gpu.stream, hid.as_slice())
+                        .map_err(|e| ModelError(format!("upload {hid_name}: {e:?}")))?;
+                    resident_bytes += emb.len() + hid.len();
+                    resident.insert(emb_name, emb_buf);
+                    resident.insert(hid_name, hid_buf);
+                    continue;
+                }
+                if requant.contains(&suffix) {
+                    if info.dims.len() != 2 {
+                        return Err(ModelError(format!(
+                            "tensor {}: expected 2-D dense matrix, dims {:?}",
+                            info.name, info.dims
+                        )));
+                    }
+                    let cols = info.dims[0] as usize;
+                    let rows = info.dims[1] as usize;
+                    let byte_size = info.byte_size().ok_or_else(|| {
+                        ModelError(format!("tensor {}: unknown dtype geometry", info.name))
+                    })? as usize;
+                    let data = trunk
+                        .tensor_data_range(info, 0, byte_size as u64)
+                        .map_err(|e| ModelError(e.to_string()))?;
+                    let q8 = mtp::requant_tensor_q8_0(data, info.dtype, rows, cols)?;
+                    let buf = DeviceBuffer::from_host(&gpu.stream, q8.as_slice())
+                        .map_err(|e| ModelError(format!("upload {}: {e:?}", info.name)))?;
+                    resident_bytes += q8.len();
+                    resident.insert(info.name.clone(), buf);
+                    continue;
+                }
+                resident_bytes +=
+                    Self::upload_resident(&trunk, &gpu, info, &mut resident, &mut resident_f32)?;
+            }
+            let gate_name = format!("{b}ffn_gate_exps.weight");
+            let up_name = format!("{b}ffn_up_exps.weight");
+            let down_name = format!("{b}ffn_down_exps.weight");
+            let n_exp = arch.n_expert;
+            let expect_stride = 512 * 8 * 176usize; // 512x2048 Q5_K
+            let gate = resident
+                .get(&gate_name)
+                .ok_or_else(|| ModelError(format!("MTP tensor {gate_name} missing")))?;
+            let up = resident
+                .get(&up_name)
+                .ok_or_else(|| ModelError(format!("MTP tensor {up_name} missing")))?;
+            let down = resident
+                .get(&down_name)
+                .ok_or_else(|| ModelError(format!("MTP tensor {down_name} missing")))?;
+            if gate.len() != n_exp * expect_stride
+                || up.len() != n_exp * expect_stride
+                || down.len() != n_exp * expect_stride
+            {
+                return Err(ModelError(
+                    "MTP routed experts are not 256 x Q5_K 512x2048".into(),
+                ));
+            }
+            let mut table = vec![0u64; n_exp * 3];
+            for e in 0..n_exp {
+                let off = (e * expect_stride) as u64;
+                table[e * 3] = gate.cu_deviceptr() + off;
+                table[e * 3 + 1] = up.cu_deviceptr() + off;
+                table[e * 3 + 2] = down.cu_deviceptr() + off;
+            }
+            let table_buf = DeviceBuffer::from_host(&gpu.stream, table.as_slice())
+                .map_err(|e| ModelError(format!("MTP expert table upload: {e:?}")))?;
+            eprintln!(
+                "nvidia: MTP drafter loaded ({} dense/raw tensors, {} resident experts)",
+                requant.len() + 3,
+                n_exp
+            );
+            mtp_weights = Some(mtp::MtpWeights {
+                table: table_buf,
+                n_expert: n_exp,
+            });
+        }
+
         let prof_dims = (arch.n_layer, arch.n_expert);
         // The expert cache is not sized here: the per-layer slabs are allocated by
         // `resize_cache` once a session exists and the driver can say how much VRAM
@@ -595,6 +734,7 @@ impl NvWeights {
             tokens: AtomicU64::new(0),
             targets: Mutex::new(VecDeque::new()),
             up,
+            mtp: mtp_weights,
         })
     }
 

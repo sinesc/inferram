@@ -43,6 +43,7 @@ inferram serve --weights <trunk.gguf> [--engram <engram.gguf>] [options]
 | `--port <P>` | `8080` | Port to bind. |
 | `--model <NAME>` | `qwen4-35b-a3b-ud-q4_k_m` | Model name reported by the API. |
 | `--no-prefix-cache` | off | Disable the session prefix cache (each request replays the whole prompt from scratch instead of reusing a prior turn's state). |
+| `--spec <N>` | `0` | *(nvidia, MTP)* Enable speculative decoding with `N` drafts per round (0..8; 0 disables). Loads the in-file `blk.40` MTP drafter (~0.6 GiB VRAM) and verifies every draft against the target model. |
 | `--temp <T>` | `0.0` | Default temperature for requests that omit `temperature`. `0` = greedy. Must be `>= 0`. |
 | `--top-k <K>` | `0` | Default top-k sampling; `0` disables. |
 | `--top-p <P>` | `1.0` | Default top-p (nucleus) sampling; `1.0` disables. Must be in `[0, 1]`. |
@@ -104,6 +105,7 @@ Sampling:
 | `--top-k <K>` | `0` | Top-k sampling; `0` disables. |
 | `--top-p <P>` | `1.0` | Top-p (nucleus) sampling; `1.0` disables. |
 | `--seed <S>` | `0` | RNG seed for reproducible sampling. |
+| `--spec <N>` | `0` | *(nvidia, MTP)* Speculative drafts per round (0..8; 0 disables). See `serve`. |
 | `--quiet` | off | Print only the answer text (suppress ids/reasoning/finish lines). |
 
 Plus all [common arguments](#common-arguments).

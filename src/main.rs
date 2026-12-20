@@ -35,8 +35,8 @@ fn main() -> ExitCode {
             eprintln!("  inferram dq-blocks <file.gguf> <tensor> <first_elem> <n_elems> <raw.bin> <f32.bin>");
             eprintln!("  inferram tokenize --weights <f.gguf> (--prompt TEXT | --messages JSON [--tools JSON]) [opts]");
             eprintln!("  inferram forward --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--tokens IDS | --prompt TEXT) [--ctx N] [--topk N] [--prefill-batch N] [--threads N]");
-            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--threads N] [--quiet]");
-            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--threads N] [--model NAME] [--no-prefix-cache] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--enable-thinking B] [--effort L] [--preserve-thinking B]");
+            eprintln!("  inferram generate --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] (--prompt TEXT | --messages JSON [--tools JSON]) [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--prefill-batch N] [--threads N] [--spec N] [--quiet]");
+            eprintln!("  inferram serve --weights <f.gguf> [--engram <f.gguf>] [--backend cpu|nvidia] [--host H] [--port P] [--ctx N] [--prefill-batch N] [--threads N] [--model NAME] [--no-prefix-cache] [--spec N] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--enable-thinking B] [--effort L] [--preserve-thinking B]");
             eprintln!();
             eprintln!("commands:");
             eprintln!("  gguf-info   parse GGUF file(s), validate layout, print a summary");
@@ -82,6 +82,10 @@ fn main() -> ExitCode {
             eprintln!("    device-only sessions, int8 for host-backed sessions.");
             eprintln!("  --kv-resident N (nvidia only, default 32768, power of two): recent KV");
             eprintln!("    cells kept in a VRAM ring; full-context KV lives in pinned host RAM.");
+            eprintln!(
+                "  --spec N (nvidia only, default 0): MTP speculative drafts per round (1..8);"
+            );
+            eprintln!("    0 disables and loads no MTP drafter weights.");
             ExitCode::FAILURE
         }
     }
@@ -405,6 +409,7 @@ fn cmd_forward(args: &[String]) -> ExitCode {
             expert_prefill,
             kv_cache: kv_cache_opt,
             kv_resident,
+            spec: 0,
         },
     ) {
         Ok(m) => m,
@@ -532,6 +537,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
     let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
     let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
+    let mut spec: usize = inferram::backend::LoadOpts::default().spec;
 
     let mut i = 0;
     while i < args.len() {
@@ -664,6 +670,13 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--spec" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => spec = n,
+                None => {
+                    eprintln!("ERROR: --spec expects an integer (0..8)");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--threads" => match next(&mut i).and_then(|s| s.parse().ok()) {
                 Some(n) => threads = Some(n),
                 None => {
@@ -720,6 +733,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
             expert_prefill,
             kv_cache: kv_cache_opt,
             kv_resident,
+            spec,
         },
     ) {
         Ok(m) => m,
@@ -873,36 +887,85 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let mut finish = "length";
     let mut cur_logits = logits;
     let t0 = std::time::Instant::now();
-    loop {
-        if generated.len() >= max_tokens {
-            break;
+    if model.spec_drafts_max() > 0 {
+        let pending_opt =
+            inferram::sampler::sample_step(&cur_logits, temp, top_k, top_p, &mut rng, &stop_ids);
+        if pending_opt.is_none() {
+            finish = "stop";
         }
-        let next = match inferram::sampler::sample_step(
-            &cur_logits,
-            temp,
-            top_k,
-            top_p,
-            &mut rng,
-            &stop_ids,
-        ) {
-            Some(t) => t,
-            // stop token (greedy argmax or sampled) or nothing samplable
-            None => {
-                finish = "stop";
+        if let Some(pending) = pending_opt {
+            generated.push(pending);
+            let _ = ans.push(pending);
+            let mut pending_tok = pending;
+            while generated.len() < max_tokens {
+                let remain = max_tokens - generated.len();
+                let round = match inferram::spec::spec_round(
+                    &*model,
+                    sess.as_mut(),
+                    pending_tok,
+                    model.spec_drafts_max(),
+                    temp,
+                    top_k,
+                    top_p,
+                    &mut rng,
+                    &stop_ids,
+                    remain,
+                    |tok| {
+                        generated.push(tok);
+                        let _ = ans.push(tok);
+                        generated.len() < max_tokens
+                    },
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("ERROR: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if round.stopped {
+                    if round.stop_token {
+                        finish = "stop";
+                    }
+                    break;
+                }
+                pending_tok = match round.next_pending {
+                    Some(t) => t,
+                    None => break,
+                };
+            }
+        }
+    } else {
+        loop {
+            if generated.len() >= max_tokens {
                 break;
             }
-        };
-        generated.push(next);
-        let _ = ans.push(next);
-        if generated.len() >= max_tokens {
-            break;
-        }
-        // decode step on a single-token slice
-        match model.forward(sess.as_mut(), &[next]) {
-            Ok(l) => cur_logits = l,
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                return ExitCode::FAILURE;
+            let next = match inferram::sampler::sample_step(
+                &cur_logits,
+                temp,
+                top_k,
+                top_p,
+                &mut rng,
+                &stop_ids,
+            ) {
+                Some(t) => t,
+                // stop token (greedy argmax or sampled) or nothing samplable
+                None => {
+                    finish = "stop";
+                    break;
+                }
+            };
+            generated.push(next);
+            let _ = ans.push(next);
+            if generated.len() >= max_tokens {
+                break;
+            }
+            // decode step on a single-token slice
+            match model.forward(sess.as_mut(), &[next]) {
+                Ok(l) => cur_logits = l,
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
+                    return ExitCode::FAILURE;
+                }
             }
         }
     }
@@ -950,6 +1013,9 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                 eprintln!("stats: {l}");
             }
         }
+        if let Some(l) = model.spec_stats(sess.as_ref()) {
+            eprintln!("stats: {l}");
+        }
     }
     if std::env::var("INFERRAM_ATTN_PHASES").ok().as_deref() == Some("1") {
         eprintln!(
@@ -980,6 +1046,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut expert_prefill = inferram::backend::LoadOpts::default().expert_prefill;
     let mut kv_cache_opt = inferram::backend::LoadOpts::default().kv_cache;
     let mut kv_resident = inferram::backend::LoadOpts::default().kv_resident;
+    let mut spec: usize = inferram::backend::LoadOpts::default().spec;
     let mut model_name = "qwen4-35b-a3b-ud-q4_k_m".to_string();
     let mut threads: Option<usize> = None;
     let mut prefix_cache = true;
@@ -1071,6 +1138,13 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 Some(n) => kv_resident = n,
                 None => {
                     eprintln!("ERROR: --kv-resident expects a positive power-of-two integer");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--spec" => match next(&mut i).and_then(|s| s.parse().ok()) {
+                Some(n) => spec = n,
+                None => {
+                    eprintln!("ERROR: --spec expects an integer (0..8)");
                     return ExitCode::FAILURE;
                 }
             },
@@ -1180,6 +1254,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             expert_prefill,
             kv_cache: kv_cache_opt,
             kv_resident,
+            spec,
         },
     ) {
         Ok(m) => m,

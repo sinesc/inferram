@@ -29,7 +29,7 @@ fn nvidia_load_and_cache() {
     use inferram::backend::nvidia::weights::NvWeights;
 
     let t0 = std::time::Instant::now();
-    let w = NvWeights::load(Path::new(&trunk), Some(Path::new(&engram)), 512).expect("load");
+    let w = NvWeights::load(Path::new(&trunk), Some(Path::new(&engram)), 512, false).expect("load");
     let load_s = t0.elapsed().as_secs_f64();
 
     let mib = 1024.0 * 1024.0;

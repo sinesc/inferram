@@ -51,6 +51,8 @@ pub mod graph;
 pub mod kernels;
 pub mod kv;
 #[cfg(feature = "nvidia")]
+pub mod mtp;
+#[cfg(feature = "nvidia")]
 pub mod prefill;
 #[cfg(feature = "nvidia")]
 pub mod session;
@@ -79,6 +81,7 @@ pub struct NvidiaBackend {
     profile_path: Option<String>,
     kv_cache: kv::KvCache,
     kv_resident: usize,
+    spec: usize,
 }
 
 #[cfg(feature = "nvidia")]
@@ -90,7 +93,15 @@ pub fn open(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<Box<dyn B
 /// the expert cache to force evictions inside a token).
 #[cfg(feature = "nvidia")]
 pub fn open_backend(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<NvidiaBackend> {
-    let weights = weights::NvWeights::load(trunk, engram, opts.vram_reserve_mib)?;
+    let spec = opts.spec.min(mtp::MAX_SPEC_DRAFTS);
+    if opts.spec > spec {
+        eprintln!(
+            "nvidia: --spec {} clamped to {}",
+            opts.spec,
+            mtp::MAX_SPEC_DRAFTS
+        );
+    }
+    let weights = weights::NvWeights::load(trunk, engram, opts.vram_reserve_mib, spec > 0)?;
     weights.set_prefill_enabled(opts.expert_prefill);
     if let Some(p) = opts.expert_profile.as_deref() {
         // A missing file is the normal first run; a mismatched or corrupt one
@@ -111,6 +122,7 @@ pub fn open_backend(trunk: &Path, engram: Option<&Path>, opts: &LoadOpts) -> R<N
         profile_path: opts.expert_profile.clone(),
         kv_cache: opts.kv_cache,
         kv_resident: opts.kv_resident,
+        spec,
     })
 }
 
@@ -150,6 +162,7 @@ impl Backend for NvidiaBackend {
             self.batch,
             self.kv_cache,
             self.kv_resident,
+            self.weights.mtp.is_some(),
         )?;
         // The session just took its VRAM, so the expert cache ceiling has to be
         // re-measured against what the driver reports free now. The old rule
@@ -169,12 +182,13 @@ impl Backend for NvidiaBackend {
         let host_mib =
             kv::kv_host_bytes(&self.weights.arch, cap, host_backed, kv_format) as f64 / mib;
         let slots = self.weights.logical_cap();
-        let sess_mib = session::session_vram_bytes(
+        let sess_mib = session::session_vram_bytes_mtp(
             &self.weights.arch,
             cap,
             self.batch,
             self.kv_cache,
             self.kv_resident,
+            self.weights.mtp.is_some(),
         ) as f64
             / mib;
         eprintln!(
@@ -228,12 +242,12 @@ impl Backend for NvidiaBackend {
         let use_batch = self.batch >= 2 && tokens.len() > 1 && pb.is_some();
         let mut last = Vec::new();
         let mut res: R<()> = Ok(());
+        let mut last_bt = 0usize;
         if use_batch {
             let ps = pb.as_mut().expect("pbatch");
             let chunk = self.batch.min(ps.bt);
             let mut pos = s.pos;
             let mut i = 0usize;
-            let mut last_bt = 0usize;
             while i < tokens.len() {
                 let end = (i + chunk).min(tokens.len());
                 if let Err(e) = prefill::forward_chunk(
@@ -286,6 +300,45 @@ impl Backend for NvidiaBackend {
                 }
             }
         }
+        // Remember the last target residual (and the tail of the chunk) for
+        // the MTP drafter (draft-only).
+        if res.is_ok() && s.mtp.is_some() && s.pos > 0 {
+            let a = &self.weights.arch;
+            let (ptr, mut nrows, mut chunk_start) = if use_batch {
+                let ps = pb.as_ref().expect("pbatch");
+                let base = ps.res.cu_deviceptr();
+                (base, last_bt, s.pos - last_bt)
+            } else {
+                (scratch.res.cu_deviceptr(), 1usize, s.pos - 1)
+            };
+            let ptr_last = ptr + (((nrows.saturating_sub(1)) * a.hc_dim * 4) as u64);
+            let tok_tail = &tokens[tokens.len().saturating_sub(nrows)..];
+            if let Some(m) = s.mtp.as_mut() {
+                let cap =
+                    mtp::capture_pending(&self.weights.gpu, m, ptr_last, a.hc_dim).and_then(|_| {
+                        mtp::capture_prompt(
+                            &self.weights.gpu,
+                            m,
+                            ptr,
+                            nrows,
+                            chunk_start,
+                            tok_tail,
+                            a.hc_dim,
+                        )
+                    });
+                if let Err(e) = cap {
+                    s.scratch = Some(scratch);
+                    if let Some(p) = pb {
+                        s.pbatch = Some(p);
+                    }
+                    return Err(e);
+                }
+                m.pending_pos = Some(s.pos - 1);
+                m.primed_pos = None;
+                m.first_draft = None;
+                let _ = (&mut nrows, &mut chunk_start);
+            }
+        }
         s.scratch = Some(scratch);
         if let Some(p) = pb {
             s.pbatch = Some(p);
@@ -328,6 +381,210 @@ impl Backend for NvidiaBackend {
                 Ok(target)
             }
         }
+    }
+
+    fn spec_drafts_max(&self) -> usize {
+        self.spec
+    }
+
+    fn spec_drafts(&self, sess: &mut dyn BackendSession, pending: u32, k: usize) -> R<Vec<u32>> {
+        let any: &mut dyn std::any::Any = sess;
+        let s = any.downcast_mut::<session::NvSession>().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: wrong session".into())
+        })?;
+        if self.spec == 0 || self.weights.mtp.is_none() {
+            return Err(crate::backend::cpu::model::ModelError(
+                "nvidia: speculative decoding is not enabled".into(),
+            ));
+        }
+        let mut scratch = s.scratch.take().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: session has no scratch".into())
+        })?;
+        let mut ms = s.mtp.take().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: session has no MTP state".into())
+        })?;
+        let r = mtp::spec_drafts(
+            &self.weights.gpu,
+            &self.kernels,
+            &self.weights,
+            &mut scratch,
+            s,
+            &mut ms,
+            pending,
+            k.min(self.spec),
+        );
+        s.scratch = Some(scratch);
+        s.mtp = Some(ms);
+        r
+    }
+
+    fn spec_verify(&self, sess: &mut dyn BackendSession, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+        use crate::backend::nvidia::mtp::VerifySaved;
+        let any: &mut dyn std::any::Any = sess;
+        let s = any.downcast_mut::<session::NvSession>().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: wrong session".into())
+        })?;
+        if self.spec == 0 || self.weights.mtp.is_none() {
+            return Err(crate::backend::cpu::model::ModelError(
+                "nvidia: speculative decoding is not enabled".into(),
+            ));
+        }
+        let tlen = tokens.len();
+        if tlen == 0 || tlen > self.batch || s.pbatch.is_none() {
+            return Err(crate::backend::cpu::model::ModelError(format!(
+                "nvidia spec verify: window {tlen} exceeds prefill batch {}",
+                self.batch
+            )));
+        }
+        if s.pos + tlen > s.cap {
+            return Err(crate::backend::cpu::model::ModelError(format!(
+                "context limit exceeded: pos {} + {} tokens > cap {}",
+                s.pos, tlen, s.cap
+            )));
+        }
+        for &tok in tokens {
+            if tok >= self.weights.arch.vocab as u32 {
+                return Err(crate::backend::cpu::model::ModelError(format!(
+                    "token {tok} out of vocabulary range"
+                )));
+            }
+        }
+        let a = &self.weights.arch;
+        let mut scratch = s.scratch.take().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: session has no scratch".into())
+        })?;
+        let mut pb = s.pbatch.take();
+        let mut ms = s.mtp.take().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: session has no MTP state".into())
+        })?;
+        let result = (|| -> R<Vec<Vec<f32>>> {
+            if ms.saved.is_some() {
+                return Err(crate::backend::cpu::model::ModelError(
+                    "nvidia spec verify: a verify is already active".into(),
+                ));
+            }
+            let ps = pb.as_mut().ok_or_else(|| {
+                crate::backend::cpu::model::ModelError(
+                    "nvidia spec verify: no prefill scratch".into(),
+                )
+            })?;
+            let start = s.pos;
+            let old_ring = (s.kv_ring_start, s.kv_ring_end);
+            let old_toks: Vec<u32> = s.ple_toks.iter().copied().collect();
+            mtp::snapshot_verify(&self.weights.gpu, s, &mut ms)?;
+            ms.saved = Some(VerifySaved {
+                start_pos: start,
+                window_len: tlen,
+                kv_ring_start: old_ring.0,
+                kv_ring_end: old_ring.1,
+                ple_toks: old_toks,
+            });
+            prefill::forward_chunk(
+                &self.weights.gpu,
+                &self.kernels,
+                &self.weights,
+                s,
+                ps,
+                tokens,
+                start,
+            )?;
+            // capture the verify window's final target residuals
+            unsafe {
+                cuda_core::memory::memcpy_dtod_async(
+                    ms.window_res.cu_deviceptr(),
+                    ps.res.cu_deviceptr(),
+                    tlen * a.hc_dim * 4,
+                    self.weights.gpu.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| {
+                crate::backend::cpu::model::ModelError(format!("window res copy: {e:?}"))
+            })?;
+            let mut rows = Vec::with_capacity(tlen);
+            for t in 0..tlen {
+                let ptr = ps.res.cu_deviceptr() + ((t * a.hc_dim * 4) as u64);
+                rows.push(forward::head_logits_from_row(
+                    &self.weights.gpu,
+                    &self.kernels,
+                    &self.weights,
+                    &mut scratch,
+                    ptr,
+                )?);
+            }
+            Ok(rows)
+        })();
+        s.scratch = Some(scratch);
+        s.pbatch = pb;
+        s.mtp = Some(ms);
+        result
+    }
+
+    fn spec_commit(
+        &self,
+        sess: &mut dyn BackendSession,
+        tokens: &[u32],
+        accepted: usize,
+        next: u32,
+    ) -> R<()> {
+        let any: &mut dyn std::any::Any = sess;
+        let s = any.downcast_mut::<session::NvSession>().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: wrong session".into())
+        })?;
+        if self.spec == 0 || self.weights.mtp.is_none() {
+            return Err(crate::backend::cpu::model::ModelError(
+                "nvidia: speculative decoding is not enabled".into(),
+            ));
+        }
+        let mut scratch = s.scratch.take().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: session has no scratch".into())
+        })?;
+        let mut pb = s.pbatch.take();
+        let mut ms = s.mtp.take().ok_or_else(|| {
+            crate::backend::cpu::model::ModelError("nvidia: session has no MTP state".into())
+        })?;
+        let r = match pb.as_mut() {
+            Some(ps) => mtp::spec_commit(
+                &self.weights.gpu,
+                &self.kernels,
+                &self.weights,
+                &mut scratch,
+                ps,
+                s,
+                &mut ms,
+                tokens,
+                accepted,
+                next,
+            ),
+            None => Err(crate::backend::cpu::model::ModelError(
+                "nvidia spec commit: no prefill scratch".into(),
+            )),
+        };
+        s.scratch = Some(scratch);
+        s.pbatch = pb;
+        s.mtp = Some(ms);
+        r
+    }
+
+    fn spec_stats(&self, sess: &dyn BackendSession) -> Option<String> {
+        let any: &dyn std::any::Any = sess;
+        let s = any.downcast_ref::<session::NvSession>()?;
+        let m = s.mtp.as_ref()?;
+        Some(format!(
+            "spec: {} rounds, {} drafts proposed, {} drafts accepted ({:.1}%), {} drafted per round",
+            m.rounds,
+            m.drafted,
+            m.accepted,
+            if m.drafted > 0 {
+                100.0 * m.accepted as f64 / m.drafted as f64
+            } else {
+                0.0
+            },
+            if m.rounds > 0 {
+                m.drafted as f64 / m.rounds as f64
+            } else {
+                0.0
+            }
+        ))
     }
 
     fn persist(&self) -> crate::backend::R<()> {

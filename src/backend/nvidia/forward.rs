@@ -237,83 +237,83 @@ fn qsa_verbose() -> bool {
 /// deferred `cuMemFree`s could overlap the next token's `moe_wait` and stall the
 /// decode thread inside `cuLaunchKernel` (the P13b hang).
 pub struct Scratch {
-    x: DeviceBuffer<f32>,
-    res: DeviceBuffer<f32>,
-    xn: DeviceBuffer<f32>,
-    mixed: DeviceBuffer<f32>,
-    lo: DeviceBuffer<f32>,
-    inject: DeviceBuffer<f32>,
-    block_out: DeviceBuffer<f32>,
+    pub(crate) x: DeviceBuffer<f32>,
+    pub(crate) res: DeviceBuffer<f32>,
+    pub(crate) xn: DeviceBuffer<f32>,
+    pub(crate) mixed: DeviceBuffer<f32>,
+    pub(crate) lo: DeviceBuffer<f32>,
+    pub(crate) inject: DeviceBuffer<f32>,
+    pub(crate) block_out: DeviceBuffer<f32>,
     // PLE
-    emb: DeviceBuffer<f32>,
-    ple_key: DeviceBuffer<f32>,
-    ple_val: DeviceBuffer<f32>,
-    query: DeviceBuffer<f32>,
-    key_n: DeviceBuffer<f32>,
-    gated: DeviceBuffer<f32>,
-    ple_gn: DeviceBuffer<f32>,
-    ple_co: DeviceBuffer<f32>,
-    emb_host: PinnedHostBuffer<f32>,
+    pub(crate) emb: DeviceBuffer<f32>,
+    pub(crate) ple_key: DeviceBuffer<f32>,
+    pub(crate) ple_val: DeviceBuffer<f32>,
+    pub(crate) query: DeviceBuffer<f32>,
+    pub(crate) key_n: DeviceBuffer<f32>,
+    pub(crate) gated: DeviceBuffer<f32>,
+    pub(crate) ple_gn: DeviceBuffer<f32>,
+    pub(crate) ple_co: DeviceBuffer<f32>,
+    pub(crate) emb_host: PinnedHostBuffer<f32>,
     /// host-written decode scalar state (tok/pos/seq/head_base)
-    state: DeviceBuffer<u32>,
-    state_pinned: PinnedHostBuffer<u32>,
+    pub(crate) state: DeviceBuffer<u32>,
+    pub(crate) state_pinned: PinnedHostBuffer<u32>,
     // GDN
-    qkv: DeviceBuffer<f32>,
-    z: DeviceBuffer<f32>,
-    beta_raw: DeviceBuffer<f32>,
-    alpha_raw: DeviceBuffer<f32>,
-    beta: DeviceBuffer<f32>,
-    g: DeviceBuffer<f32>,
-    g_conv: DeviceBuffer<f32>,
-    qn: DeviceBuffer<f32>,
-    kn: DeviceBuffer<f32>,
-    vv: DeviceBuffer<f32>,
-    o: DeviceBuffer<f32>,
-    g_gn: DeviceBuffer<f32>,
+    pub(crate) qkv: DeviceBuffer<f32>,
+    pub(crate) z: DeviceBuffer<f32>,
+    pub(crate) beta_raw: DeviceBuffer<f32>,
+    pub(crate) alpha_raw: DeviceBuffer<f32>,
+    pub(crate) beta: DeviceBuffer<f32>,
+    pub(crate) g: DeviceBuffer<f32>,
+    pub(crate) g_conv: DeviceBuffer<f32>,
+    pub(crate) qn: DeviceBuffer<f32>,
+    pub(crate) kn: DeviceBuffer<f32>,
+    pub(crate) vv: DeviceBuffer<f32>,
+    pub(crate) o: DeviceBuffer<f32>,
+    pub(crate) g_gn: DeviceBuffer<f32>,
     // attention
-    qg: DeviceBuffer<f32>,
-    kk: DeviceBuffer<f32>,
-    vv_a: DeviceBuffer<f32>,
-    kn_a: DeviceBuffer<f32>,
-    attn_gated: DeviceBuffer<f32>,
+    pub(crate) qg: DeviceBuffer<f32>,
+    pub(crate) kk: DeviceBuffer<f32>,
+    pub(crate) vv_a: DeviceBuffer<f32>,
+    pub(crate) kn_a: DeviceBuffer<f32>,
+    pub(crate) attn_gated: DeviceBuffer<f32>,
     // QSA indexer: raw key + query for this position, block scores, chosen cells
-    idx_k: DeviceBuffer<f32>,
-    idx_q: DeviceBuffer<f32>,
+    pub(crate) idx_k: DeviceBuffer<f32>,
+    pub(crate) idx_q: DeviceBuffer<f32>,
     /// idx_q after rms_norm (the norm kernel cannot read and write the same buffer)
-    idx_qn: DeviceBuffer<f32>,
-    scores: DeviceBuffer<f32>,
-    cells: DeviceBuffer<u32>,
+    pub(crate) idx_qn: DeviceBuffer<f32>,
+    pub(crate) scores: DeviceBuffer<f32>,
+    pub(crate) cells: DeviceBuffer<u32>,
     /// zero-length buffer: the dense path's "no cell list" marker
-    cells_empty: DeviceBuffer<u32>,
+    pub(crate) cells_empty: DeviceBuffer<u32>,
     /// decode selection attention: per-head scores/probs and V chunk partials
-    attn_scores: DeviceBuffer<f32>,
-    attn_partial: DeviceBuffer<f32>,
-    scores_pinned: PinnedHostBuffer<f32>,
-    cells_pinned: PinnedHostBuffer<u32>,
+    pub(crate) attn_scores: DeviceBuffer<f32>,
+    pub(crate) attn_partial: DeviceBuffer<f32>,
+    pub(crate) scores_pinned: PinnedHostBuffer<f32>,
+    pub(crate) cells_pinned: PinnedHostBuffer<u32>,
     /// biased block scores, reused per step (no allocation in the hot path)
-    scores_host: Vec<f32>,
+    pub(crate) scores_host: Vec<f32>,
     /// marks the block-score D2H complete on the compute stream
-    scores_event: CudaEvent,
+    pub(crate) scores_event: CudaEvent,
     // MoE
-    logits_r: DeviceBuffer<f32>,
+    pub(crate) logits_r: DeviceBuffer<f32>,
     /// per-layer selection, `n_layer * n_expert_used` ids: the router writes its
     /// layer's slice, the fused gemvs and `moe_wait` index it, and nothing per
     /// token is copied from the host
-    sel_all: DeviceBuffer<u32>,
+    pub(crate) sel_all: DeviceBuffer<u32>,
     /// per-layer miss mask the router computed (`n_layer` words): 0 means every
     /// selected id was resident, which is `moe_wait`'s fast path
-    masks: DeviceBuffer<u32>,
+    pub(crate) masks: DeviceBuffer<u32>,
     /// per-layer `moe_wait` outcome (`n_layer` words: 1 ok, 0 budget, 2 stopped)
-    wait_status: DeviceBuffer<u32>,
-    weights_m: DeviceBuffer<f32>,
+    pub(crate) wait_status: DeviceBuffer<u32>,
+    pub(crate) weights_m: DeviceBuffer<f32>,
     /// [n_expert_used * n_ff_exp] fused gateup output / down input
-    act: DeviceBuffer<f32>,
-    contribs: DeviceBuffer<f32>,
-    g_sh: DeviceBuffer<f32>,
-    sh: DeviceBuffer<f32>,
-    shgate: DeviceBuffer<f32>,
+    pub(crate) act: DeviceBuffer<f32>,
+    pub(crate) contribs: DeviceBuffer<f32>,
+    pub(crate) g_sh: DeviceBuffer<f32>,
+    pub(crate) sh: DeviceBuffer<f32>,
+    pub(crate) shgate: DeviceBuffer<f32>,
     // output
-    logits: DeviceBuffer<f32>,
+    pub(crate) logits: DeviceBuffer<f32>,
 }
 
 pub struct Forward<'a> {
@@ -1078,7 +1078,7 @@ impl Drop for Forward<'_> {
 
 /// HC mix for one side ("attn"/"ffn"): writes `scratch.xn`, `scratch.mixed`,
 /// `scratch.inject`.
-fn hc_mix(
+pub(crate) fn hc_mix(
     gpu: &Gpu,
     k: &NvKernels,
     w: &NvWeights,
@@ -1213,7 +1213,7 @@ pub(crate) fn head_logits_from_row(
 }
 
 /// HC combine: res += block_out * 2*sigmoid(inject*inv_hc), in place.
-fn hc_combine(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch) -> R<()> {
+pub(crate) fn hc_combine(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch) -> R<()> {
     let a = &w.arch;
     k.hc_combine(
         gpu,

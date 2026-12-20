@@ -397,87 +397,158 @@ fn generate_job(model: &dyn Backend, sess: &mut dyn BackendSession, tok: &Tokeni
         .unwrap_or(0);
     let mut sent = 0usize;
 
-    loop {
-        if generated >= p.max_tokens {
-            break;
-        }
-        let next = match crate::sampler::sample_step(
+    macro_rules! handle_token {
+        ($next:expr) => {{
+            let next = $next;
+            generated += 1;
+            let (r_piece, _c_piece) = ans.push(next);
+            prog.n += 1;
+            prog.enter(phase_of(&ans), p.max_tokens);
+            prog.tick();
+            for call in ans.take_calls() {
+                calls.push(call);
+            }
+            drain_events(&mut ans, out, &mut started);
+            let full = ans.content().to_string();
+            let hit = stop_hit(&full, &p.stop);
+            let cut = match hit {
+                Some(pos) => pos,
+                None => floor_char_boundary(&full, full.len().saturating_sub(hold)),
+            };
+            if cut > sent || !r_piece.is_empty() {
+                let piece = if cut > sent {
+                    full[sent..cut].to_string()
+                } else {
+                    String::new()
+                };
+                sent = sent.max(cut);
+                let _ = out.send(Out::Delta {
+                    reasoning: r_piece,
+                    content: piece,
+                });
+            }
+            if let Some(pos) = hit {
+                // the stop string itself is not part of the answer
+                text = full[..pos].to_string();
+                sent = pos;
+                finish = "stop";
+                clipped = true;
+                false
+            } else {
+                true
+            }
+        }};
+    }
+
+    if model.spec_drafts_max() > 0 {
+        let pending_opt = crate::sampler::sample_step(
             &logits,
             p.temperature,
             p.top_k,
             p.top_p,
             &mut rng,
             &stop_ids,
-        ) {
-            Some(t) => t,
-            // stop token (greedy argmax or sampled) or nothing samplable
-            None => {
-                finish = "stop";
+        );
+        if pending_opt.is_none() {
+            finish = "stop";
+        }
+        if let Some(pending) = pending_opt {
+            let cont = handle_token!(pending);
+            if cont && generated < p.max_tokens {
+                let mut pending_tok = pending;
+                while generated < p.max_tokens {
+                    let remain = p.max_tokens - generated;
+                    let round = match crate::spec::spec_round(
+                        model,
+                        sess,
+                        pending_tok,
+                        model.spec_drafts_max(),
+                        p.temperature,
+                        p.top_k,
+                        p.top_p,
+                        &mut rng,
+                        &stop_ids,
+                        remain,
+                        |t| handle_token!(t),
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = ans.finish();
+                            drain_events(&mut ans, out, &mut started);
+                            prog.finish_phase();
+                            sess.reset();
+                            let _ = out.send(Out::Failed {
+                                message: e.to_string(),
+                                text: ans.content().to_string(),
+                                reasoning: ans.reasoning().to_string(),
+                                prompt_tokens,
+                                completion_tokens: generated,
+                                tool_calls: calls,
+                            });
+                            return;
+                        }
+                    };
+                    if round.stopped {
+                        if round.stop_token {
+                            finish = "stop";
+                        }
+                        break;
+                    }
+                    pending_tok = match round.next_pending {
+                        Some(t) => t,
+                        None => break,
+                    };
+                }
+            }
+        }
+    } else {
+        loop {
+            if generated >= p.max_tokens {
                 break;
             }
-        };
-        generated += 1;
-
-        let (r_piece, _c_piece) = ans.push(next);
-        prog.n += 1;
-        prog.enter(phase_of(&ans), p.max_tokens);
-        prog.tick();
-        for call in ans.take_calls() {
-            calls.push(call);
-        }
-        drain_events(&mut ans, out, &mut started);
-        let full = ans.content().to_string();
-        let hit = stop_hit(&full, &p.stop);
-        let cut = match hit {
-            Some(pos) => pos,
-            None => floor_char_boundary(&full, full.len().saturating_sub(hold)),
-        };
-        if cut > sent || !r_piece.is_empty() {
-            let piece = if cut > sent {
-                full[sent..cut].to_string()
-            } else {
-                String::new()
+            let next = match crate::sampler::sample_step(
+                &logits,
+                p.temperature,
+                p.top_k,
+                p.top_p,
+                &mut rng,
+                &stop_ids,
+            ) {
+                Some(t) => t,
+                // stop token (greedy argmax or sampled) or nothing samplable
+                None => {
+                    finish = "stop";
+                    break;
+                }
             };
-            sent = sent.max(cut);
-            let _ = out.send(Out::Delta {
-                reasoning: r_piece,
-                content: piece,
-            });
-        }
-        if let Some(pos) = hit {
-            // the stop string itself is not part of the answer
-            text = full[..pos].to_string();
-            sent = pos;
-            finish = "stop";
-            clipped = true;
-            break;
-        }
-        if generated >= p.max_tokens {
-            break;
-        }
-        logits = match model.forward(sess, &[next]) {
-            Ok(l) => l,
-            Err(e) => {
-                // keep the partial answer: the error explains the cut-off.
-                // finish() flushes a half-emitted character into the stored
-                // text, so read the complete strings after it.
-                let _ = ans.finish();
-                drain_events(&mut ans, out, &mut started);
-                prog.finish_phase();
-                sess.reset();
-                let _ = out.send(Out::Failed {
-                    message: e.to_string(),
-                    text: ans.content().to_string(),
-                    reasoning: ans.reasoning().to_string(),
-                    prompt_tokens,
-                    completion_tokens: generated,
-                    // calls completed before the error are kept, like the
-                    // partial text; one still open at the cut is gone
-                    tool_calls: calls,
-                });
-                return;
+            let cont = handle_token!(next);
+            if !cont || generated >= p.max_tokens {
+                break;
             }
-        };
+            logits = match model.forward(sess, &[next]) {
+                Ok(l) => l,
+                Err(e) => {
+                    // keep the partial answer: the error explains the cut-off.
+                    // finish() flushes a half-emitted character into the stored
+                    // text, so read the complete strings after it.
+                    let _ = ans.finish();
+                    drain_events(&mut ans, out, &mut started);
+                    prog.finish_phase();
+                    sess.reset();
+                    let _ = out.send(Out::Failed {
+                        message: e.to_string(),
+                        text: ans.content().to_string(),
+                        reasoning: ans.reasoning().to_string(),
+                        prompt_tokens,
+                        completion_tokens: generated,
+                        // calls completed before the error are kept, like the
+                        // partial text; one still open at the cut is gone
+                        tool_calls: calls,
+                    });
+                    return;
+                }
+            };
+        }
     }
 
     if !clipped {
