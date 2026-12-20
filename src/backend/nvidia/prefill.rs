@@ -1833,15 +1833,35 @@ fn moe_step_batch(
     let mut cpu = ps.cpu.take().expect("prefill cpu scratch");
     let res = (|| -> R<()> {
         // router
-        k.f32_gemm(
-            gpu,
-            w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?,
-            &ps.mixed,
-            &mut ps.logits_r,
-            a.n_embd as u32,
-            n_expert,
-            bt_u,
-        )?;
+        let router_w = w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?;
+        let router_gemm = if use_tc {
+            if let Some(cb) = gpu.cublas() {
+                cb.gemm_f32(
+                    bt,
+                    n_expert as usize,
+                    a.n_embd,
+                    router_w.cu_deviceptr(),
+                    ps.mixed.cu_deviceptr(),
+                    ps.logits_r.cu_deviceptr(),
+                )?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !router_gemm {
+            k.f32_gemm(
+                gpu,
+                router_w,
+                &ps.mixed,
+                &mut ps.logits_r,
+                a.n_embd as u32,
+                n_expert,
+                bt_u,
+            )?;
+        }
         k.softmax_rows(gpu, &mut ps.logits_r, n_expert, bt_u)?;
         k.moe_router_topk_batch(
             gpu,

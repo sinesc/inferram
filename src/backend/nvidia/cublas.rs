@@ -92,6 +92,48 @@ impl Cublas {
         })
     }
 
+    /// Row-major F32 GEMM `out[bt][rows] = x[bt][k] * w[rows][k]^T`,
+    /// enqueued on the compute stream.
+    pub fn gemm_f32(
+        &self,
+        bt: usize,
+        rows: usize,
+        k: usize,
+        w_ptr: CUdeviceptr,
+        x_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+    ) -> R<()> {
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let st = unsafe {
+            (self.gemm_ex)(
+                self.handle,
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                rows as i32,
+                bt as i32,
+                k as i32,
+                &alpha as *const f32,
+                w_ptr as *const c_void,
+                CUDA_R_32F,
+                k as i32,
+                x_ptr as *const c_void,
+                CUDA_R_32F,
+                k as i32,
+                &beta as *const f32,
+                out_ptr as *mut c_void,
+                CUDA_R_32F,
+                rows as i32,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if st != CUBLAS_STATUS_SUCCESS {
+            return Err(ModelError(format!("cuBLAS F32 GEMM failed: status {st}")));
+        }
+        Ok(())
+    }
+
     /// Row-major BF16 GEMM `out[bt][rows] = x[bt][k] * w[rows][k]^T` with F32
     /// output, enqueued on the compute stream.
     pub fn gemm_bf16(

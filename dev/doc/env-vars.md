@@ -24,7 +24,7 @@ which GPU the `nvidia` backend uses, e.g. `CUDA_VISIBLE_DEVICES=1`.
 | `INFERRAM_KV_STAGE=0` | Disable host-backed KV old-block decode staging (read mapped host rows directly; A/B verification aid). |
 | `INFERRAM_PREFILL_PROFILE=1` | Log per-chunk prefill phase timings (`ple`, `gdn`, `attn`, `moe`, ...) and select-regime QSA/attention splits (adds stream syncs; profiling aid). |
 | `INFERRAM_MOE_CPU_DEBUG=1` | Log MoE CPU-share counts and timings. |
-| `INFERRAM_CUBLAS=0` | Disable the dynamically loaded cuBLAS dense BF16 prompt GEMMs and use the custom BF16 tile kernels (A/B and fallback aid). |
+| `INFERRAM_CUBLAS=0` | Disable the dynamically loaded cuBLAS prompt GEMMs (BF16 dense projections and F32 router) and use the custom kernels (A/B and fallback aid). |
 | `INFERRAM_SEED=<N>` | Default RNG seed for `serve` (reproducibility hook; default `0`). A per-request `seed` field still overrides it. There is deliberately no `--seed` CLI flag. |
 | `INFERRAM_NVIDIA_NOWAIT=1` | Skip the MoE wait budget in the expert cache (debug). |
 

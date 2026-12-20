@@ -70,16 +70,84 @@ pub fn cells_from_blocks_into(
     if nb == 0 {
         return;
     }
-    // Every cell of a block inherits the block score, and cells are ordered by
-    // (score desc, cell id asc). That is exactly the block order (score desc,
-    // block id asc): within a block all cells tie and come in increasing index
-    // order, and a whole block sits before a later block on equal score. Only
-    // the last block can be partial, so at most ceil(width/r)+1 blocks can be
-    // needed before the width budget is exhausted.
-    //
-    // Pack (inverted score key, block index) into one u64 so the ordering is
-    // the plain integer ascending order and select_nth/sort avoid random score
-    // loads in the comparator.
+    let m = width.div_ceil(r);
+    if nb > m + 1 {
+        // Fast path for the common long-context case (nb >> width/r). Every
+        // block except the last contributes exactly r cells, and only the
+        // last can be partial. Selecting the boundary block is therefore an
+        // order-statistic problem over blocks, not a sort:
+        //   - top m blocks suffice unless the partial tail block is among
+        //     them and has fewer than `rem` cells;
+        //   - in that case top m+1 blocks suffice.
+        // Order keys are (inverted f32 score key << 32) | block id, so plain
+        // u64 ascending order is the reference (score desc, block id asc).
+        let take_blocks = m + 1;
+        order.reserve(nb);
+        for (b, &s) in scores.iter().enumerate() {
+            let sk = u32::MAX - f32_order_key(s);
+            order.push(((sk as u64) << 32) | b as u64);
+        }
+        order.select_nth_unstable(take_blocks - 1);
+        // order[take_blocks - 1] is the (m+1)-th smallest key.
+        let key_m1 = order[take_blocks - 1];
+        let key_m = order[..take_blocks - 1]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(key_m1);
+        let last = nb - 1;
+        let last_cells = n_cached - last * r;
+        let partial = last_cells < r;
+        let rem = width - (m - 1) * r;
+        let tail_key = ((u32::MAX - f32_order_key(scores[last])) as u64) << 32 | last as u64;
+        let tail_in_top_m = tail_key <= key_m;
+        let need_extra = partial && tail_in_top_m && last_cells < rem;
+        let (k, boundary_key) = if need_extra {
+            (take_blocks, key_m1)
+        } else {
+            (m, key_m)
+        };
+        let boundary_id = (boundary_key & 0xFFFF_FFFF) as usize;
+        let tail_before_boundary = partial && tail_in_top_m && tail_key < boundary_key;
+        let cells_before = if need_extra {
+            m * r - (r - last_cells)
+        } else if tail_before_boundary {
+            (m - 1) * r - (r - last_cells)
+        } else {
+            (m - 1) * r
+        };
+        let boundary_take = width - cells_before;
+        // Keep exactly top k block ids, sorted ascending so cells are emitted
+        // in causal order. Masking to the low 32 bits gives the block id.
+        for key in order.iter_mut().take(k) {
+            *key &= 0xFFFF_FFFF;
+        }
+        order.truncate(k);
+        order.sort_unstable();
+        if cells.capacity() < width {
+            cells.reserve(width);
+        }
+        for &bid in order.iter() {
+            let bi = bid as usize;
+            let count = if bi == last {
+                if bi == boundary_id {
+                    boundary_take
+                } else {
+                    last_cells
+                }
+            } else if bi == boundary_id {
+                boundary_take
+            } else {
+                r
+            };
+            let start = (bi * r) as u32;
+            for q in 0..count {
+                cells.push(start + q as u32);
+            }
+        }
+        return;
+    }
+    // Small-nb fallback (early selection contexts).
     let take_blocks = nb.min(width.div_ceil(r) + 1);
     order.reserve(nb);
     for (b, &s) in scores.iter().enumerate() {
@@ -90,8 +158,6 @@ pub fn cells_from_blocks_into(
         order.select_nth_unstable(take_blocks - 1);
         order.truncate(take_blocks);
     }
-    // Sort the candidate blocks by score to find which one supplies the last
-    // partial cells of the width budget.
     order.sort_unstable();
     let last_cells = n_cached - (nb - 1) * r;
     let mut remaining = width;
@@ -110,8 +176,6 @@ pub fn cells_from_blocks_into(
         remaining -= count;
     }
     order.truncate(used);
-    // Emit the selected cells in ascending order: sort only the ~width/r
-    // selected block ids instead of sorting all `width` cells.
     for key in order.iter_mut() {
         *key &= 0xFFFF_FFFF;
     }
@@ -129,8 +193,8 @@ pub fn cells_from_blocks_into(
             r
         };
         let start = (bi * r) as u32;
-        for k in 0..count {
-            cells.push(start + k as u32);
+        for q in 0..count {
+            cells.push(start + q as u32);
         }
     }
 }
@@ -294,6 +358,37 @@ mod tests {
             select_cells(&cs, 2051)
         };
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fast_path_matches_cell_expansion_for_partial_tails() {
+        fn expand(scores: &[f32], r: usize, n_cached: usize, width: usize) -> Vec<u32> {
+            let mut cell_score = vec![0.0f32; n_cached];
+            for (b, &s) in scores.iter().enumerate() {
+                let lo = (b * r).min(n_cached);
+                let hi = ((b + 1) * r).min(n_cached);
+                cell_score[lo..hi].fill(s);
+            }
+            select_cells(&cell_score, width)
+        }
+        for &n in &[2052usize, 2100, 3001, 4097, 4098, 4099, 8193] {
+            for &seed in &[1u64, 2, 3] {
+                let r = 4usize;
+                let nb = n.div_ceil(r);
+                let mut scores = lcg(seed, nb);
+                // make ties and occasionally a very high partial tail
+                for i in (0..nb).step_by(5) {
+                    scores[i] = 0.25;
+                }
+                if n % r != 0 {
+                    scores[nb - 1] += 1e9;
+                }
+                let width = 2051.min(n);
+                let got = cells_from_blocks(&scores, r, n, width);
+                let want = expand(&scores, r, n, width);
+                assert_eq!(got, want, "n={n} seed={seed}");
+            }
+        }
     }
 
     #[test]

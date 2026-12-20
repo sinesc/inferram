@@ -610,6 +610,34 @@ Validation: clippy default+nvidia; lib 141 passed/1 ignored; nvidia_kernels
 24/24; nvidia_prefill short + long (bt64 rms 8.079e-2, long rms 1.190e-1);
 nvidia_forward 8/8; parity goldens token-exact.
 
+### Phase 5 follow-up 4 (router GEMM and QSA host selection)
+
+- **Router GEMM via cuBLAS F32:** CUDA-event profiling of a warm MoE layer
+  showed the router `f32_gemm` taking ~1.2 ms per layer (~48 ms/chunk), while
+  the shared expert plus D2H wait took ~0.2 ms. The custom warp-per-row f32
+  GEMM rereads the activation matrix for every expert row; cuBLAS F32 SGEMM
+  on the same `2048 x 256 x 2048` shape runs in ~0.11 ms. `Cublas::gemm_f32`
+  now handles the router for `bt >= 32` (the tensor-core prefill regime);
+  otherwise (short scalar prefill and bit-exact tests) the custom `f32_gemm`
+  path is unchanged. MoE phase 560 -> 517 ms/chunk.
+- **QSA host selection order statistic:** in the common long-context case
+  (`nb > width/r + 1`) every block except the last contributes exactly `r`
+  cells, so the boundary block is determined from one `select_nth_unstable`
+  over blocks (top `ceil(width/r)+1`) and the partial-tail count, followed by
+  a single ascending sort of ~514 selected block ids instead of sorting the
+  block keys by score and then sorting ids again. Small-`nb` early-selection
+  contexts keep the previous path. Unit tests check the new path against the
+  cell-level reference for partial tails, ties, and widths; host selection
+  dropped 3.4 -> 1.8 ms/layer near the selection start and 3.0 -> 2.0 ms/layer
+  at pos4096.
+
+Warm 2048-token chunk after this change: `ple=14.4 hcmix_a=34.6 gdn=134.5
+attn=134.2 hccomb=9.2 hcmix_f=34.5 moe=516.8 hccomb2=9.2 sum=887.3 ms`
+(upload 390 ms). Warm REQ ~0.889 s (~2305 tok/s); cold 4096-token REQ ~2.16 s
+(~1893 tok/s). Validation: clippy default+nvidia; lib 142 passed/1 ignored;
+nvidia_kernels 24/24; nvidia_prefill short + long (bt64 rms 6.807e-2, long rms
+1.504e-1); nvidia_forward 8/8; parity goldens token-exact.
+
 Still outstanding from Phase 5: the 4K >=5.5k and 16K/32K >=6k prefill gates
 and the 477k gate are not met yet. Main remaining gaps are attention without
 cross-token KV reuse for arbitrary QSA selections, MoE upload/cache locality
