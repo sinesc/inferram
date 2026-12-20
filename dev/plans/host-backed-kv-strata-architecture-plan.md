@@ -545,6 +545,26 @@ B=1024) exposed three context/prefill issues and their fixes:
   context-proportional cliff; the long-context score-matrix fallback cliff is
   removed.
 
+### Phase 5 follow-up 2 (small-chunk waves and batch default)
+
+Real-session replay (18,060 tokens across user-observed read sizes at
+ctx262144, B=1024, loaded profile) showed two remaining fixed costs:
+
+- Small chunks paid inter-wave serialization even when every selected expert
+  fit in the slab at once (36 tokens: 132 waves per chunk, ~76 ms upload wait,
+  139 ms total). When a chunk's distinct expert groups fit in the layer's
+  batch slots (slots minus routing headroom), pin and upload them as a single
+  wave. 36-token read: 139 ms -> 109 ms, 76 -> 61 ms upload wait, 132 -> 40
+  waves (+27% tok/s). Larger chunks are unchanged.
+- Replaying the session's reads showed `--prefill-batch 1024` pays the expert
+  upload floor several times per long read. `scripts/run.sh` now defaults
+  `PREFILL_BATCH` to 2048: the same 18,060-token read-session drops from
+  14.48 s to 12.38 s (~14.5% faster) while small reads stay ~same speed
+  (36-token read 108 ms vs 110 ms; 132 vs 138 cache slots/layer). B=4096
+  reaches 11.84 s (-18.2%) but loses 17 cache slots/layer and slows
+  500-1000-token reads and the 36-token read by ~10%; B=2048 is the
+  balance.
+
 Still outstanding from Phase 5: the 4K >=5.5k and 16K/32K >=6k prefill gates
 and the 477k gate are not met yet. Main remaining gaps are attention without
 cross-token KV reuse for arbitrary QSA selections, MoE TT32 weight rereads /

@@ -2008,7 +2008,15 @@ fn moe_step_batch(
                 None
             };
 
-            let cap = w.layer_batch_slots(il as u32).clamp(1, 32);
+            let slots = w.layer_batch_slots(il as u32);
+            // A chunk that touches only a small slice of the slab fits in one
+            // wave: pinning all its experts (there is room) posts every missing
+            // upload at once and removes the inter-wave compute waits.
+            let cap = if gpu_groups.len() <= slots.saturating_sub(w.arch.n_expert_used) {
+                gpu_groups.len().max(1)
+            } else {
+                slots.clamp(1, 32)
+            };
             let mut g0 = 0usize;
             while g0 < gpu_groups.len() {
                 let g1 = (g0 + cap).min(gpu_groups.len());
