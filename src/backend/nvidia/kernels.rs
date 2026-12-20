@@ -1793,6 +1793,7 @@ impl NvKernels {
         heads: u32,
         dim: u32,
         stride: u32,
+        tok_start: u32,
     ) -> R<()> {
         if bt == 0 || grid_x == 0 || ratio == 0 || heads == 0 || dim == 0 || stride == 0 {
             return Err(ModelError("indexer_score_batch: empty shape".into()));
@@ -1800,8 +1801,9 @@ impl NvKernels {
         let d = dim as usize;
         let nh = heads as usize;
         let btu = bt as usize;
-        if q_idx.len() < btu * nh * d
-            || tails.len() < btu * d
+        let ts = tok_start as usize;
+        if q_idx.len() < (ts + btu) * nh * d
+            || tails.len() < (ts + btu) * d
             || scores.len() < btu * stride as usize
         {
             return Err(ModelError("indexer_score_batch: bad shapes".into()));
@@ -1823,7 +1825,8 @@ impl NvKernels {
         let mut p_nh = heads;
         let mut p_d = dim;
         let mut p_stride = stride;
-        let mut params: [*mut c_void; 15] = [
+        let mut p_tok_start = tok_start;
+        let mut params: [*mut c_void; 16] = [
             (&mut p_b as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_bl as *mut usize).cast(),
             (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -1839,6 +1842,7 @@ impl NvKernels {
             (&mut p_nh as *mut u32).cast(),
             (&mut p_d as *mut u32).cast(),
             (&mut p_stride as *mut u32).cast(),
+            (&mut p_tok_start as *mut u32).cast(),
         ];
         self.launch(gpu, &self.indexer_score_batch, bt * grid_x, &mut params)
     }

@@ -1008,6 +1008,7 @@ pub fn indexer_score_batch(
     heads: u32,
     dim: u32,
     stride: u32,
+    tok_start: u32,
 ) {
     let r = ratio as usize;
     let d = dim as usize;
@@ -1026,10 +1027,11 @@ pub fn indexer_score_batch(
     if t >= bt as usize {
         return;
     }
-    let n_cached = pos0 as usize + t + 1;
+    let qt = t + tok_start as usize;
+    let n_cached = pos0 as usize + qt + 1;
     let nb = n_cached.div_ceil(r);
     let n_full = n_cached / r;
-    let qbase = t * nh * d;
+    let qbase = qt * nh * d;
     if qbase + nh * d > q_idx.len() {
         return;
     }
@@ -1038,6 +1040,91 @@ pub fn indexer_score_batch(
         return;
     }
     let mut j = cx * 8 + warp;
+    if nh == 4 && d == 128 {
+        // Fast path for the real Qwen geometry: keep the four heads' query
+        // fragments in registers for all blocks this warp scores, and load
+        // each block row once for all four heads.
+        let q0 = q_idx[qbase + lane];
+        let q1 = q_idx[qbase + lane + 32];
+        let q2 = q_idx[qbase + lane + 64];
+        let q3 = q_idx[qbase + lane + 96];
+        let q4 = q_idx[qbase + 128 + lane];
+        let q5 = q_idx[qbase + 128 + lane + 32];
+        let q6 = q_idx[qbase + 128 + lane + 64];
+        let q7 = q_idx[qbase + 128 + lane + 96];
+        let q8 = q_idx[qbase + 256 + lane];
+        let q9 = q_idx[qbase + 256 + lane + 32];
+        let q10 = q_idx[qbase + 256 + lane + 64];
+        let q11 = q_idx[qbase + 256 + lane + 96];
+        let q12 = q_idx[qbase + 384 + lane];
+        let q13 = q_idx[qbase + 384 + lane + 32];
+        let q14 = q_idx[qbase + 384 + lane + 64];
+        let q15 = q_idx[qbase + 384 + lane + 96];
+        while j < nb {
+            let (kb, ok) = if j < n_full {
+                if (j + 1) * d <= blocks.len() {
+                    (j * d, true)
+                } else {
+                    (0, false)
+                }
+            } else if qt * d + d <= tails.len() {
+                (qt * d, true)
+            } else {
+                (0, false)
+            };
+            if ok {
+                let kl = if j < n_full {
+                    blocks[kb + lane]
+                } else {
+                    tails[kb + lane]
+                };
+                let k1 = if j < n_full {
+                    blocks[kb + lane + 32]
+                } else {
+                    tails[kb + lane + 32]
+                };
+                let k2 = if j < n_full {
+                    blocks[kb + lane + 64]
+                } else {
+                    tails[kb + lane + 64]
+                };
+                let k3 = if j < n_full {
+                    blocks[kb + lane + 96]
+                } else {
+                    tails[kb + lane + 96]
+                };
+                let mut s0 = 0.0f32;
+                s0 += q0 * kl;
+                s0 += q1 * k1;
+                s0 += q2 * k2;
+                s0 += q3 * k3;
+                let r0 = warp::reduce_sum_f32(s0).max(0.0);
+                let mut s1 = 0.0f32;
+                s1 += q4 * kl;
+                s1 += q5 * k1;
+                s1 += q6 * k2;
+                s1 += q7 * k3;
+                let r1 = warp::reduce_sum_f32(s1).max(0.0);
+                let mut s2 = 0.0f32;
+                s2 += q8 * kl;
+                s2 += q9 * k1;
+                s2 += q10 * k2;
+                s2 += q11 * k3;
+                let r2 = warp::reduce_sum_f32(s2).max(0.0);
+                let mut s3 = 0.0f32;
+                s3 += q12 * kl;
+                s3 += q13 * k1;
+                s3 += q14 * k2;
+                s3 += q15 * k3;
+                let r3 = warp::reduce_sum_f32(s3).max(0.0);
+                if lane == 0 {
+                    scores[sbase + j] = r0 + r1 + r2 + r3;
+                }
+            }
+            j += gx * 8;
+        }
+        return;
+    }
     while j < nb {
         let (key_base, key_ok) = if j < n_full {
             if (j + 1) * d <= blocks.len() {
@@ -1045,8 +1132,8 @@ pub fn indexer_score_batch(
             } else {
                 (0, false)
             }
-        } else if t * d + d <= tails.len() {
-            (t * d, true)
+        } else if qt * d + d <= tails.len() {
+            (qt * d, true)
         } else {
             (0, false)
         };
@@ -8027,6 +8114,11 @@ pub fn moe_down_q6k_tc(
 // f32 across 128-cell tiles. The KV row lookup supports the device fp16 buffers
 // and the host-backed fp16/int8 ring+stage+mapped layout through `use_host`.
 #[inline]
+#[inline]
+fn int8_lane(word: u32, lane: usize, scale: f32) -> f32 {
+    (((word >> (8 * lane)) as u8) as i8) as f32 * scale
+}
+
 fn tc_k_pair(row: *const u8, elems: usize, elem: usize, format: u32) -> (f32, f32) {
     if format == 1 {
         let q0 = unsafe { *row.add(elem) } as i8 as f32;
@@ -8240,6 +8332,51 @@ pub fn attend_batch_tc(
                     }
                     pid += 256;
                 }
+            } else if format == 1 {
+                // Host-backed int8 K: one scale per 32-dim chunk (aligned in a
+                // 64-value group), 8 contiguous codes per piece, vector loads.
+                let mut pid = tid;
+                while pid < TILE * 4 {
+                    let cell = pid / 4;
+                    let pc = (pid % 4) * 4;
+                    let dst = cell * KST + pc;
+                    if cell < tile_n {
+                        let row = unsafe { KR[cell] } as *const u8;
+                        let e0 = kvh * HD + kd0;
+                        let sc_off = 2 * elems + (e0 / 64) * 2;
+                        let bits = kv_read_u16(row, sc_off) as u32;
+                        let scale = cuda_device::convert::cvt_f32_f16x2_lo(bits);
+                        let p = unsafe { row.add(e0 + pc * 2) };
+                        let v0 = unsafe { *(p as *const u32) };
+                        let v1 = unsafe { *(p.add(4) as *const u32) };
+                        unsafe {
+                            SK[dst] = cuda_device::convert::cvt_f16x2_f32(
+                                int8_lane(v0, 0, scale),
+                                int8_lane(v0, 1, scale),
+                            );
+                            SK[dst + 1] = cuda_device::convert::cvt_f16x2_f32(
+                                int8_lane(v0, 2, scale),
+                                int8_lane(v0, 3, scale),
+                            );
+                            SK[dst + 2] = cuda_device::convert::cvt_f16x2_f32(
+                                int8_lane(v1, 0, scale),
+                                int8_lane(v1, 1, scale),
+                            );
+                            SK[dst + 3] = cuda_device::convert::cvt_f16x2_f32(
+                                int8_lane(v1, 2, scale),
+                                int8_lane(v1, 3, scale),
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            SK[dst] = 0;
+                            SK[dst + 1] = 0;
+                            SK[dst + 2] = 0;
+                            SK[dst + 3] = 0;
+                        }
+                    }
+                    pid += 256;
+                }
             } else {
                 let mut idx = tid;
                 while idx < TILE * KVU {
@@ -8412,6 +8549,56 @@ pub fn attend_batch_tc(
                         SV[(d0 + 2 * k + 1) * VST + pair] = o1;
                     }
                     k += 1;
+                }
+            } else if format == 1 {
+                // Host-backed int8 V: two 4-byte code words per cell for 8 dims,
+                // one scale per 64-value group (8-dim chunks never cross it).
+                let pair = tid / 32;
+                let dchunk = tid % 32;
+                let ca = ck + pair * 2;
+                let cb = ca + 1;
+                let d0 = dchunk * 8;
+                let ebase = elems + kvh * HD + d0;
+                let sc_base = 2 * elems + (elems / 64) * 2 + (kvh * HD + d0) / 64 * 2;
+                let (a0, a1, sa) = if ca < tile_n {
+                    let row = unsafe { KR[ca] } as *const u8;
+                    let sc = cuda_device::convert::cvt_f32_f16x2_lo(
+                        kv_read_u16(row, sc_base) as u32,
+                    );
+                    let p = unsafe { row.add(ebase) };
+                    (
+                        unsafe { *(p as *const u32) },
+                        unsafe { *(p.add(4) as *const u32) },
+                        sc,
+                    )
+                } else {
+                    (0, 0, 0.0)
+                };
+                let (b0, b1, sb) = if cb < tile_n {
+                    let row = unsafe { KR[cb] } as *const u8;
+                    let sc = cuda_device::convert::cvt_f32_f16x2_lo(
+                        kv_read_u16(row, sc_base) as u32,
+                    );
+                    let p = unsafe { row.add(ebase) };
+                    (
+                        unsafe { *(p as *const u32) },
+                        unsafe { *(p.add(4) as *const u32) },
+                        sc,
+                    )
+                } else {
+                    (0, 0, 0.0)
+                };
+                let mut j = 0usize;
+                while j < 8 {
+                    let aw = if j < 4 { a0 } else { a1 };
+                    let bw = if j < 4 { b0 } else { b1 };
+                    let lane = j & 3;
+                    let val = cuda_device::convert::cvt_f16x2_f32(
+                        int8_lane(aw, lane, sa),
+                        int8_lane(bw, lane, sb),
+                    );
+                    unsafe { SV[(d0 + j) * VST + pair] = val };
+                    j += 1;
                 }
             } else {
                 let dim = tid;

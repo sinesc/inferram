@@ -515,6 +515,36 @@ Measured on GPU0, 4096-token probe (synthetic repeating ids):
 B=4096 phase breakdown: `ple=25`, `hcmix=151`, `gdn=412`, `attn=264`,
 `moe=653` (including ~377 ms expert upload wait), `hccomb=37` ms.
 
+### Phase 5 follow-up (this change)
+
+Real-token profiling of an agentic server session (ctx262144, host int8 KV,
+B=1024) exposed three context/prefill issues and their fixes:
+
+- `profile_begin_chunk` decayed the loaded routing profile once per token, so
+  a 1024-token chunk wiped every priority before its first layer; it now
+  decays once per chunk. Combined with capping MoE prefill waves at 32 experts
+  (instead of pinning all cache slots in one wave, which thrashed every chunk),
+  resident hot experts survive and real-prompt expert uploads drop ~35%.
+- Host-backed int8 attention in `attend_batch_tc` used scalar per-element
+  `i8 * scale` loads. K/V now load vectorized code words, load one scale per
+  32/64-dim chunk, and transpose V pairs directly; the attention phase at
+  ctx262144 drops from ~190 ms to ~115-135 ms per 1024-token chunk and grows
+  much less with context.
+- QSA scoring now keeps each head's query fragment in registers and reads each
+  pooled block key once for all heads. When the score matrix exceeds the
+  bounded scratch (long contexts), scoring runs in token groups with one
+  batched score/D2H/selection round per group instead of the old per-token
+  scoring/wait fallback.
+- PLE host row gathers for the file-backed 21 GiB engram table run in parallel
+  across workers per tile, overlapping random page faults.
+- Measured real-text 16384-token prompt, ctx262144, B=1024: chunks take
+  ~0.66-0.80 s (~1280-1540 tok/s; first chunk cold ~0.98 s) versus ~1.0 s
+  (~1000 tok/s) before; expert upload wait ~352 ms/chunk; attention host int8
+  ~48/114 -> 136 ms (dense/selected to 15k context); warm PLE ~7 ms/chunk.
+  Small uncached agentic chunks now pay the same per-chunk floor instead of a
+  context-proportional cliff; the long-context score-matrix fallback cliff is
+  removed.
+
 Still outstanding from Phase 5: the 4K >=5.5k and 16K/32K >=6k prefill gates
 and the 477k gate are not met yet. Main remaining gaps are attention without
 cross-token KV reuse for arbitrary QSA selections, MoE TT32 weight rereads /

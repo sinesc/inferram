@@ -333,12 +333,10 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + a.ple_embd
         + 7 * a.hc_dim
         + a.n_embd
-        + score_slots                               // scores
         + qsa_cap + bt * idx_dim                    // batched QSA scores + partial tails
         + MAX_DENSE_CELLS * 2                       // cells + cells_pinned
         + ratio_max * idx_dim                       // idx_keys_ext prefix rows
-        + a.indexer_n_heads.max(1) * idx_dim        // idx_q_row
-        + (2 * score_slots + qsa_cap + a.ple_embd) / 2; // rough pinned staging
+        + (qsa_cap + a.ple_embd) / 2; // rough pinned staging
     (bt + 1) * f(per_tok) + f(fixed) + (bt * a.n_expert_used * MOE_PREFILL_TILE_TC + 2 * bt) * 4
 }
 
@@ -376,17 +374,13 @@ pub struct PrefillScratch {
     idx_keys_ext: DeviceBuffer<f32>,
     idx_q: DeviceBuffer<f32>,
     idx_qn: DeviceBuffer<f32>,
-    iq_row: DeviceBuffer<f32>,
     cells_rows: DeviceBuffer<u32>,
     cell_counts: DeviceBuffer<u32>,
     cells_rows_pinned: PinnedHostBuffer<u32>,
     cell_counts_pinned: PinnedHostBuffer<u32>,
     cells_empty: DeviceBuffer<u32>,
     counts_empty: DeviceBuffer<u32>,
-    scores: DeviceBuffer<f32>,
-    scores_pinned: PinnedHostBuffer<f32>,
     scores_event: CudaEvent,
-    scores_host: Vec<f32>,
     /// batched QSA score matrix (`bt * stride` f32) and partial-tail rows
     qsa_scores: DeviceBuffer<f32>,
     qsa_scores_pinned: PinnedHostBuffer<f32>,
@@ -481,19 +475,15 @@ impl PrefillScratch {
             idx_keys_ext: alloc_f(gpu, (ratio_max + bt) * idx_dim)?,
             idx_q: alloc_f(gpu, bt * a.indexer_n_heads.max(1) * idx_dim)?,
             idx_qn: alloc_f(gpu, bt * a.indexer_n_heads.max(1) * idx_dim)?,
-            iq_row: alloc_f(gpu, a.indexer_n_heads.max(1) * idx_dim)?,
             cells_rows: alloc_u32(gpu, bt * wmax)?,
             cell_counts: alloc_u32(gpu, bt)?,
             cells_rows_pinned: alloc_pinned_u32(ctx, bt * wmax)?,
             cell_counts_pinned: alloc_pinned_u32(ctx, bt)?,
             cells_empty: alloc_u32(gpu, 0)?,
             counts_empty: alloc_u32(gpu, 0)?,
-            scores: alloc_f(gpu, score_slots)?,
-            scores_pinned: alloc_pinned_f(ctx, score_slots)?,
             scores_event: ctx
                 .new_event()
                 .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
-            scores_host: Vec::with_capacity(score_slots),
             qsa_scores: alloc_f(gpu, qsa_score_cap(bt, score_slots))?,
             qsa_scores_pinned: alloc_pinned_f(ctx, qsa_score_cap(bt, score_slots))?,
             qsa_tails: alloc_f(gpu, bt * idx_dim)?,
@@ -1279,11 +1269,11 @@ fn attn_step_batch(
     if ratio > 0 {
         let k_norm = w.resident_f32(&format!("{b}indexer.k_norm.weight"))?;
         let blocks = &mut sess.indexer[idx_slot].1;
-        let base = pos0 - (pos0 % ratio);
         let keys = &ps.idx_keys_ext;
         if !select_any {
             // dense-only chunk: pool every block completed inside it
-            let completed = (n_cached_last / ratio - pos0 / ratio) as u32;
+            let completed = (n_cached_last.checked_div(ratio).unwrap_or(0)
+                - pos0.checked_div(ratio).unwrap_or(0)) as u32;
             if completed > 0 {
                 k.indexer_pool_complete_batch(
                     gpu,
@@ -1332,46 +1322,46 @@ fn attn_step_batch(
                 bt_u,
             )?;
             let stride = n_cached_last.div_ceil(ratio);
-            let fits = ps.qsa_scores.len() >= bt * stride;
-            if fits {
-                if prof {
-                    gpu.stream
-                        .synchronize()
-                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
-                }
-                let _tq = std::time::Instant::now();
-                let completed = (n_cached_last / ratio - pos0 / ratio) as u32;
-                if completed > 0 {
-                    k.indexer_pool_complete_batch(
-                        gpu,
-                        keys,
-                        k_norm,
-                        blocks,
-                        pos0 as u32,
-                        completed,
-                        ratio as u32,
-                        dim as u32,
-                        a.rms_eps,
-                        w.theta_scale,
-                        n_rot,
-                    )?;
-                }
-                k.indexer_pool_tail_batch(
+            let _tq = std::time::Instant::now();
+            let completed = (n_cached_last / ratio - pos0 / ratio) as u32;
+            if completed > 0 {
+                k.indexer_pool_complete_batch(
                     gpu,
                     keys,
                     k_norm,
-                    &mut ps.qsa_tails,
+                    blocks,
                     pos0 as u32,
-                    (pos0 % ratio) as u32,
-                    bt_u,
+                    completed,
                     ratio as u32,
-                    width as u32,
                     dim as u32,
                     a.rms_eps,
                     w.theta_scale,
                     n_rot,
                 )?;
-                let grid_x = stride.div_ceil(8).clamp(1, 32) as u32;
+            }
+            k.indexer_pool_tail_batch(
+                gpu,
+                keys,
+                k_norm,
+                &mut ps.qsa_tails,
+                pos0 as u32,
+                (pos0 % ratio) as u32,
+                bt_u,
+                ratio as u32,
+                width as u32,
+                dim as u32,
+                a.rms_eps,
+                w.theta_scale,
+                n_rot,
+            )?;
+            let grid_x = stride.div_ceil(8).clamp(1, 32) as u32;
+            // Process token groups whose score rows fit the bounded scratch;
+            // at long contexts this replaces the per-token fallback that used
+            // to score and wait once per token and layer.
+            let group_max = (ps.qsa_scores.len() / stride).max(1).min(bt);
+            let mut g0 = 0usize;
+            while g0 < bt {
+                let gn = (bt - g0).min(group_max);
                 let _t0 = std::time::Instant::now();
                 k.indexer_score_batch(
                     gpu,
@@ -1380,25 +1370,21 @@ fn attn_step_batch(
                     &ps.idx_qn,
                     &mut ps.qsa_scores,
                     pos0 as u32,
-                    bt_u,
+                    gn as u32,
                     grid_x,
                     ratio as u32,
                     a.indexer_n_heads as u32,
                     dim as u32,
                     stride as u32,
+                    g0 as u32,
                 )?;
-                if prof {
-                    gpu.stream
-                        .synchronize()
-                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
-                }
                 ts_score += _t0.elapsed().as_secs_f64() * 1e3;
                 let _t1 = std::time::Instant::now();
                 unsafe {
                     cuda_core::memory::memcpy_dtoh_async(
                         ps.qsa_scores_pinned.as_mut_ptr(),
                         ps.qsa_scores.cu_deviceptr(),
-                        bt * stride * std::mem::size_of::<f32>(),
+                        gn * stride * std::mem::size_of::<f32>(),
                         gpu.stream.cu_stream(),
                     )
                 }
@@ -1407,60 +1393,60 @@ fn attn_step_batch(
                     .record(&gpu.stream)
                     .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
                 wait_event(&ps.scores_event)?;
-                if prof {
-                    gpu.stream
-                        .synchronize()
-                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
-                }
                 ts_d2h += _t1.elapsed().as_secs_f64() * 1e3;
                 let _t2 = std::time::Instant::now();
                 // apply the reference's +1e9 partial-tail bias on the host
-                for p in 0..bt {
-                    let n_cached = pos0 + p + 1;
-                    if n_cached > width && !n_cached.is_multiple_of(ratio) {
-                        let nb = n_cached.div_ceil(ratio);
-                        ps.qsa_scores_pinned.as_mut_slice()[p * stride + nb - 1] += 1e9f32;
+                {
+                    let sp = ps.qsa_scores_pinned.as_mut_slice();
+                    for i in 0..gn {
+                        let p = g0 + i;
+                        let n_cached = pos0 + p + 1;
+                        if n_cached > width && !n_cached.is_multiple_of(ratio) {
+                            let nb = n_cached.div_ceil(ratio);
+                            sp[i * stride + nb - 1] += 1e9f32;
+                        }
                     }
                 }
                 {
                     let scores_all = ps.qsa_scores_pinned.as_slice();
-                    let cells_all = ps.cells_rows_pinned.as_mut_slice();
-                    let counts_all = ps.cell_counts_pinned.as_mut_slice();
+                    let cells_all =
+                        &mut ps.cells_rows_pinned.as_mut_slice()[g0 * width..(g0 + gn) * width];
+                    let counts_all = &mut ps.cell_counts_pinned.as_mut_slice()[g0..g0 + gn];
                     let nthreads = std::thread::available_parallelism()
                         .map(|n| n.get().clamp(1, 16))
                         .unwrap_or(4)
-                        .min(bt.max(1));
-                    let per = bt.div_ceil(nthreads).max(1);
+                        .min(gn.max(1));
+                    let per = gn.div_ceil(nthreads).max(1);
                     let sel_result: R<()> = std::thread::scope(|scope| {
                         let mut handles = Vec::new();
                         let mut rest_cells = cells_all;
                         let mut rest_counts = counts_all;
-                        let mut t0 = 0usize;
-                        while t0 < bt {
-                            let t1 = (t0 + per).min(bt);
-                            let n = t1 - t0;
-                            let (cell_chunk, cells_tail) =
-                                rest_cells.split_at_mut((t1 - t0) * width);
+                        let mut i0 = 0usize;
+                        while i0 < gn {
+                            let i1 = (i0 + per).min(gn);
+                            let n = i1 - i0;
+                            let (cell_chunk, cells_tail) = rest_cells.split_at_mut(n * width);
                             rest_cells = cells_tail;
                             let (count_chunk, counts_tail) = rest_counts.split_at_mut(n);
                             rest_counts = counts_tail;
                             handles.push(scope.spawn(move || -> R<()> {
                                 let mut sel: Vec<u32> = Vec::with_capacity(width);
                                 let mut order: Vec<u64> = Vec::new();
-                                for i in 0..n {
-                                    let p = t0 + i;
+                                for k in 0..n {
+                                    let i = i0 + k;
+                                    let p = g0 + i;
                                     let n_cached = pos0 + p + 1;
-                                    let cell_row = &mut cell_chunk[i * width..(i + 1) * width];
+                                    let cell_row = &mut cell_chunk[k * width..(k + 1) * width];
                                     if n_cached <= width {
                                         for (c, v) in cell_row.iter_mut().take(n_cached).enumerate()
                                         {
                                             *v = c as u32;
                                         }
-                                        count_chunk[i] = n_cached as u32;
+                                        count_chunk[k] = n_cached as u32;
                                         continue;
                                     }
                                     let nb = n_cached.div_ceil(ratio);
-                                    let sc = &scores_all[p * stride..p * stride + nb];
+                                    let sc = &scores_all[i * stride..i * stride + nb];
                                     qsa_select::cells_from_blocks_into(
                                         sc, ratio, n_cached, width, &mut sel, &mut order,
                                     );
@@ -1473,11 +1459,11 @@ fn attn_step_batch(
                                     forward::note_selection(sc, &sel, ratio);
                                     qsa_select::dump_selection(pos0 + p, n_cached, sc, &sel);
                                     cell_row.copy_from_slice(&sel);
-                                    count_chunk[i] = width as u32;
+                                    count_chunk[k] = width as u32;
                                 }
                                 Ok(())
                             }));
-                            t0 = t1;
+                            i0 = i1;
                         }
                         for h in handles {
                             match h.join() {
@@ -1493,114 +1479,14 @@ fn attn_step_batch(
                     });
                     sel_result?;
                 }
-                if prof {
-                    gpu.stream
-                        .synchronize()
-                        .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
-                    ts_host += _t2.elapsed().as_secs_f64() * 1e3;
-                    tqsa += _tq.elapsed().as_secs_f64() * 1e3;
-                }
-            } else {
-                // Fallback when the batched score matrix does not fit scratch:
-                // per-token pooling/scoring rounds (correct for any context).
-                for p in 0..bt {
-                    let n_cached = pos0 + p + 1;
-                    if n_cached.is_multiple_of(ratio) {
-                        let blk = n_cached / ratio - 1;
-                        let s_abs = blk * ratio;
-                        k.indexer_pool(
-                            gpu,
-                            keys,
-                            k_norm,
-                            blocks.cu_deviceptr() + (blk * dim * 4) as u64,
-                            dim,
-                            (s_abs - base) as u32,
-                            (n_cached - base) as u32,
-                            dim as u32,
-                            a.rms_eps,
-                            w.theta_scale,
-                            n_rot,
-                            s_abs as u32,
-                        )?;
-                    }
-                    if n_cached <= width {
-                        for c in 0..n_cached {
-                            ps.cells_rows_pinned.as_mut_slice()[p * width + c] = c as u32;
-                        }
-                        ps.cell_counts_pinned.as_mut_slice()[p] = n_cached as u32;
-                        continue;
-                    }
-                    let n_full = n_cached / ratio;
-                    if !n_cached.is_multiple_of(ratio) {
-                        let s_abs = n_full * ratio;
-                        k.indexer_pool(
-                            gpu,
-                            keys,
-                            k_norm,
-                            blocks.cu_deviceptr() + (n_full * dim * 4) as u64,
-                            dim,
-                            (s_abs - base) as u32,
-                            (n_cached - base) as u32,
-                            dim as u32,
-                            a.rms_eps,
-                            w.theta_scale,
-                            n_rot,
-                            s_abs as u32,
-                        )?;
-                    }
-                    unsafe {
-                        cuda_core::memory::memcpy_dtod_async(
-                            ps.iq_row.cu_deviceptr(),
-                            ps.idx_qn.cu_deviceptr() + (p * rows_q * 4) as u64,
-                            rows_q * std::mem::size_of::<f32>(),
-                            gpu.stream.cu_stream(),
-                        )
-                    }
-                    .map_err(|e| ModelError(format!("indexer q row copy: {e:?}")))?;
-                    let nb_blocks = n_cached.div_ceil(ratio);
-                    k.indexer_score(
-                        gpu,
-                        blocks.cu_deviceptr(),
-                        blocks.len(),
-                        &ps.iq_row,
-                        &mut ps.scores,
-                        nb_blocks as u32,
-                        a.indexer_n_heads as u32,
-                        dim as u32,
-                    )?;
-                    unsafe {
-                        cuda_core::memory::memcpy_dtoh_async(
-                            ps.scores_pinned.as_mut_ptr(),
-                            ps.scores.cu_deviceptr(),
-                            nb_blocks * 4,
-                            gpu.stream.cu_stream(),
-                        )
-                    }
-                    .map_err(|e| ModelError(format!("qsa score d2h: {e:?}")))?;
-                    ps.scores_event
-                        .record(&gpu.stream)
-                        .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
-                    wait_event(&ps.scores_event)?;
-                    let host = &mut ps.scores_host;
-                    host.clear();
-                    host.extend_from_slice(&ps.scores_pinned.as_slice()[..nb_blocks]);
-                    if !n_cached.is_multiple_of(ratio) {
-                        let last = host.len() - 1;
-                        host[last] += 1e9f32;
-                    }
-                    let sel = qsa_select::cells_from_blocks(host, ratio, n_cached, width);
-                    if sel.len() != width {
-                        return Err(ModelError(format!(
-                            "qsa selection returned {} cells, expected {width}",
-                            sel.len()
-                        )));
-                    }
-                    forward::note_selection(host, &sel, ratio);
-                    qsa_select::dump_selection(pos0 + p, n_cached, host, &sel);
-                    ps.cells_rows_pinned.as_mut_slice()[p * width..p * width + width]
-                        .copy_from_slice(&sel);
-                    ps.cell_counts_pinned.as_mut_slice()[p] = width as u32;
-                }
+                ts_host += _t2.elapsed().as_secs_f64() * 1e3;
+                g0 += gn;
+            }
+            if prof {
+                gpu.stream
+                    .synchronize()
+                    .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
+                tqsa += _tq.elapsed().as_secs_f64() * 1e3;
             }
             unsafe {
                 cuda_core::memory::memcpy_htod_async(
@@ -2122,7 +2008,7 @@ fn moe_step_batch(
                 None
             };
 
-            let cap = w.layer_batch_slots(il as u32).max(1);
+            let cap = w.layer_batch_slots(il as u32).clamp(1, 32);
             let mut g0 = 0usize;
             while g0 < gpu_groups.len() {
                 let g1 = (g0 + cap).min(gpu_groups.len());
@@ -2372,18 +2258,67 @@ fn ple_layer_batch(
             wait_event(&ps.ple_emb_events[slot])?;
             ps.ple_emb_pending[slot] = false;
         }
-        // gather the tile's embeddings into the pinned host staging buffer and
-        // advance the PLE token ring exactly once per token, in order
+        // Hash the tile's token ring in order, then gather the scattered
+        // engram rows in parallel (the 21 GiB table is file-backed: serial
+        // gathers serialize random page faults).
+        let mut row_list: Vec<[u32; 16]> = Vec::with_capacity(n);
+        for i in 0..n {
+            let tok = chunk[off + i];
+            row_list.push(forward::ple_rows_hash(a, &sess.ple_toks, tok));
+            sess.ple_toks.push_back(tok);
+            while sess.ple_toks.len() > a.ple_ngram - 1 {
+                sess.ple_toks.pop_front();
+            }
+        }
         {
             let host = ps.ple_emb_host[slot].as_mut_slice();
-            for i in 0..n {
-                let tok = chunk[off + i];
-                let rows = forward::ple_rows_hash(a, &sess.ple_toks, tok);
-                w.ple_rows(&rows, &mut host[i * emb_stride..(i + 1) * emb_stride])?;
-                sess.ple_toks.push_back(tok);
-                while sess.ple_toks.len() > a.ple_ngram - 1 {
-                    sess.ple_toks.pop_front();
+            let threads = std::thread::available_parallelism()
+                .map(|v| v.get().clamp(1, 16))
+                .unwrap_or(4)
+                .min(n.max(1));
+            if threads <= 1 || n < 8 {
+                for i in 0..n {
+                    w.ple_rows(
+                        &row_list[i],
+                        &mut host[i * emb_stride..(i + 1) * emb_stride],
+                    )?;
                 }
+            } else {
+                let per = n.div_ceil(threads);
+                let result: R<()> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    let mut rest = host;
+                    let mut rows_rest = &row_list[..];
+                    let mut i0 = 0usize;
+                    while i0 < n {
+                        let i1 = (i0 + per).min(n);
+                        let take = i1 - i0;
+                        let (buf, tail) = rest.split_at_mut(take * emb_stride);
+                        rest = tail;
+                        let (rows_chunk, rows_tail) = rows_rest.split_at(take);
+                        rows_rest = rows_tail;
+                        handles.push(scope.spawn(move || -> R<()> {
+                            for k in 0..take {
+                                w.ple_rows(
+                                    &rows_chunk[k],
+                                    &mut buf[k * emb_stride..(k + 1) * emb_stride],
+                                )?;
+                            }
+                            Ok(())
+                        }));
+                        i0 = i1;
+                    }
+                    for h in handles {
+                        match h.join() {
+                            Ok(r) => r?,
+                            Err(_) => {
+                                return Err(ModelError("PLE gather worker panicked".into()));
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                result?;
             }
         }
         unsafe {

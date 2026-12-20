@@ -1133,10 +1133,10 @@ impl NvWeights {
         }
         {
             let mut pr = self.profile.lock().unwrap();
-            let mut i = 0;
-            while i < n {
+            // Prefill chunks route many tokens at once; decaying once per
+            // token would wipe the loaded profile within a single chunk.
+            if n > 0 {
                 pr.end_token();
-                i += 1;
             }
         }
         self.refresh_resident_priorities();
