@@ -244,6 +244,10 @@ pub struct Gpu {
     /// measured host-to-device copy bandwidth at startup (GB/s; 0 if the
     /// probe failed). Used to decide whether the prefill CPU share is worth it.
     pub h2d_gbs: f32,
+    /// Lazily loaded cuBLAS handle for prompt dense GEMMs (initialized on the
+    /// first batched forward, after session scratch/cache allocation so its
+    /// internal workspace does not steal expert-cache slots).
+    pub cublas: std::sync::OnceLock<Option<crate::backend::nvidia::cublas::Cublas>>,
 }
 
 /// Measure a small pinned host-to-device copy throughput so prefill can tell
@@ -326,7 +330,6 @@ impl Gpu {
         let reserve = reserve_mib.saturating_mul(1024 * 1024);
         let budget = total.saturating_sub(reserve);
         let h2d_gbs = probe_h2d_gbs(&ctx, &stream);
-
         Ok(Gpu {
             ctx,
             stream,
@@ -337,7 +340,28 @@ impl Gpu {
             budget_bytes: budget,
             reserve_bytes: reserve,
             h2d_gbs,
+            cublas: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Lazy cuBLAS handle for prompt dense GEMMs. The library is loaded with
+    /// `dlopen` and the handle is bound to the compute stream.
+    pub fn cublas(&self) -> Option<&crate::backend::nvidia::cublas::Cublas> {
+        self.cublas
+            .get_or_init(|| {
+                if crate::backend::nvidia::cublas_enabled() {
+                    let c = crate::backend::nvidia::cublas::Cublas::new(
+                        self.stream.cu_stream() as usize
+                    );
+                    if c.is_none() {
+                        eprintln!("nvidia: cuBLAS unavailable; using custom dense GEMM kernels");
+                    }
+                    c
+                } else {
+                    None
+                }
+            })
+            .as_ref()
     }
 
     /// Bytes the driver reports free right now. Measured from inside our own

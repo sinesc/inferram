@@ -1021,29 +1021,29 @@ pub fn indexer_score_batch(
     let tid = gid % 256;
     let warp = (tid / 32) as usize;
     let lane = tid % 32;
-    let gx = grid_x as usize;
-    let t = blk / gx;
-    let cx = blk % gx;
-    if t >= bt as usize {
-        return;
-    }
-    let qt = t + tok_start as usize;
-    let n_cached = pos0 as usize + qt + 1;
-    let nb = n_cached.div_ceil(r);
-    let n_full = n_cached / r;
-    let qbase = qt * nh * d;
-    if qbase + nh * d > q_idx.len() {
-        return;
-    }
-    let sbase = t * stride as usize;
-    if sbase + nb > scores.len() {
-        return;
-    }
-    let mut j = cx * 8 + warp;
     if nh == 4 && d == 128 {
-        // Fast path for the real Qwen geometry: keep the four heads' query
-        // fragments in registers for all blocks this warp scores, and load
-        // each block row once for all four heads.
+        // Fast path for the real Qwen geometry: one warp per token, looping
+        // over all pooled blocks. Warps in a block process different tokens
+        // at the same block row, so the shared key vector is served by L1 and
+        // the launch is ceil(bt/8) blocks instead of bt*grid_x. Each query
+        // fragment stays in registers for the whole loop; arithmetic order
+        // matches the per-token reference exactly.
+        let t = blk * 8 + warp;
+        if t >= bt as usize {
+            return;
+        }
+        let qt = t + tok_start as usize;
+        let n_cached = pos0 as usize + qt + 1;
+        let nb = n_cached.div_ceil(r);
+        let n_full = n_cached / r;
+        let qbase = qt * nh * d;
+        if qbase + nh * d > q_idx.len() {
+            return;
+        }
+        let sbase = t * stride as usize;
+        if sbase + nb > scores.len() {
+            return;
+        }
         let q0 = q_idx[qbase + lane];
         let q1 = q_idx[qbase + lane + 32];
         let q2 = q_idx[qbase + lane + 64];
@@ -1060,6 +1060,7 @@ pub fn indexer_score_batch(
         let q13 = q_idx[qbase + 384 + lane + 32];
         let q14 = q_idx[qbase + 384 + lane + 64];
         let q15 = q_idx[qbase + 384 + lane + 96];
+        let mut j = 0usize;
         while j < nb {
             let (kb, ok) = if j < n_full {
                 if (j + 1) * d <= blocks.len() {
@@ -1121,10 +1122,29 @@ pub fn indexer_score_batch(
                     scores[sbase + j] = r0 + r1 + r2 + r3;
                 }
             }
-            j += gx * 8;
+            j += 1;
         }
         return;
     }
+    let gx = grid_x as usize;
+    let t = blk / gx;
+    let cx = blk % gx;
+    if t >= bt as usize {
+        return;
+    }
+    let qt = t + tok_start as usize;
+    let n_cached = pos0 as usize + qt + 1;
+    let nb = n_cached.div_ceil(r);
+    let n_full = n_cached / r;
+    let qbase = qt * nh * d;
+    if qbase + nh * d > q_idx.len() {
+        return;
+    }
+    let sbase = t * stride as usize;
+    if sbase + nb > scores.len() {
+        return;
+    }
+    let mut j = cx * 8 + warp;
     while j < nb {
         let (key_base, key_ok) = if j < n_full {
             if (j + 1) * d <= blocks.len() {
@@ -4577,6 +4597,18 @@ pub fn q8_gemm(w: &[u8], x: &[f32], out: &mut [f32], nb: u32, rows: u32, bt: u32
     }
 }
 
+/// Convert an f32 row-major buffer to packed BF16 pairs (`u32`, first argument
+/// in the low half). `n` is the number of pairs (element count / 2).
+#[kernel]
+pub fn f32_to_bf16(x: &[f32], out: &mut [u32], n: u32) {
+    let i = thread::index_1d().get();
+    if i < n as usize {
+        let lo = unsafe { x[2 * i] };
+        let hi = unsafe { x[2 * i + 1] };
+        unsafe { out[i] = cvt_bf16x2_f32(lo, hi) };
+    }
+}
+
 /// Dequantize a Q8_0 matrix `[rows][nb*32]` into packed BF16 pairs (`u32`).
 /// Output length is rows*nb*16 u32 (two BF16 values per word).
 #[kernel]
@@ -5487,9 +5519,11 @@ pub fn gdn_beta_g_batch_comb(
     }
 }
 
-/// Batched `gdn_conv`: one thread per channel, loops positions inside with the
-/// `kern-1` history values in registers, writes the final shifted history back.
-/// Same per-position arithmetic as `gdn_conv`.
+/// Batched `gdn_conv`: 32 channels x 32 positions per block, with the
+/// `kern-1` history rows staged into shared memory. The convolution is FIR
+/// over the raw qkv stream, so positions are independent; block `y == 0`
+/// also writes the shifted history for the next chunk. Same per-position
+/// arithmetic/order as `gdn_conv`.
 #[kernel]
 pub fn gdn_conv_batch(
     conv_out: &mut [f32],
@@ -5499,46 +5533,100 @@ pub fn gdn_conv_batch(
     ch: u32,
     kern: u32,
     bt: u32,
+    ch_tiles: u32,
 ) {
-    let c = thread::index_1d().get();
+    const CT: usize = 32;
+    const PT: usize = 32;
+    static mut SQ: SharedArray<f32, 1280> = SharedArray::UNINIT;
+    let gid = thread::index_1d().get();
+    let block = (gid / 256) as usize;
+    let tid = (gid % 256) as usize;
     let ch = ch as usize;
     let kern = kern as usize;
-    if c >= ch || kern == 0 {
+    let bt = bt as usize;
+    let ct = ch_tiles.max(1) as usize;
+    if ch == 0 || kern == 0 || kern > 8 || bt == 0 {
         return;
     }
-    let mut hv = [0.0f32; 8];
-    let mut k = 0;
-    while k < kern - 1 {
-        hv[k] = unsafe { hist[k * ch + c] };
-        k += 1;
+    let bx = block % ct;
+    let by = block / ct;
+    let c0 = bx * CT;
+    let p0 = by * PT;
+    if c0 >= ch || p0 >= bt {
+        return;
     }
-    let mut p = 0;
-    while p < bt as usize {
-        let qv = unsafe { qkv[p * ch + c] };
-        let mut acc = 0.0f32;
-        k = 0;
-        while k < kern {
-            let v = if k + 1 < kern { hv[k] } else { qv };
-            acc += unsafe { w[k * ch + c] } * v;
-            k += 1;
-        }
-        let x = acc;
-        unsafe { conv_out[p * ch + c] = x * (1.0 / (1.0 + (-x).exp())) };
-        k = 0;
-        while k < kern - 1 {
-            if k + 1 < kern - 1 {
-                hv[k] = hv[k + 1];
+    let rows = PT + kern - 1;
+    let mut idx = tid;
+    while idx < rows * CT {
+        let r = idx / CT;
+        let cl = idx % CT;
+        let cg = c0 + cl;
+        let pos = p0 as isize + r as isize - (kern as isize - 1);
+        let v = if cg < ch {
+            if pos >= 0 {
+                let p = pos as usize;
+                if p < bt {
+                    unsafe { qkv[p * ch + cg] }
+                } else {
+                    0.0
+                }
             } else {
-                hv[k] = qv;
+                let hj = (pos + kern as isize - 1) as usize;
+                if hj < kern - 1 {
+                    unsafe { hist[hj * ch + cg] }
+                } else {
+                    0.0
+                }
             }
-            k += 1;
-        }
-        p += 1;
+        } else {
+            0.0
+        };
+        unsafe { SQ[idx] = v };
+        idx += 256;
     }
-    k = 0;
-    while k < kern - 1 {
-        unsafe { hist[k * ch + c] = hv[k] };
+    thread::sync_threads();
+    let cl = tid % CT;
+    let pl = tid / CT;
+    let c = c0 + cl;
+    if by == 0 && tid < CT && c < ch {
+        let mut j = 0usize;
+        while j < kern - 1 {
+            let pos = bt as isize - (kern as isize - 1) + j as isize;
+            let v = if pos >= 0 {
+                unsafe { qkv[pos as usize * ch + c] }
+            } else {
+                let hj = (pos + kern as isize - 1) as usize;
+                unsafe { hist[hj * ch + c] }
+            };
+            unsafe { hist[j * ch + c] = v };
+            j += 1;
+        }
+    }
+    if c >= ch {
+        return;
+    }
+    let mut wv = [0.0f32; 8];
+    let mut k = 0usize;
+    while k < kern {
+        wv[k] = unsafe { w[k * ch + c] };
         k += 1;
+    }
+    let mut rep = 0usize;
+    while rep < PT / 8 {
+        let local = pl + rep * 8;
+        let p = p0 + local;
+        if p < bt {
+            let mut acc = 0.0f32;
+            k = 0;
+            while k < kern {
+                let v = unsafe { SQ[(local + k) * CT + cl] };
+                acc += wv[k] * v;
+                k += 1;
+            }
+            let x = acc;
+            unsafe { conv_out[p * ch + c] = x * (1.0 / (1.0 + (-x).exp())) };
+        }
+        rep += 1;
     }
 }
 
@@ -6275,20 +6363,23 @@ pub fn kv_append_host_q8_batch(
     ring_mask: u32,
     bt: u32,
 ) {
+    const WARPS: usize = 8;
     let elems = (n_kv * head_dim) as usize;
-    if elems == 0 || head_dim == 0 || head_dim % 64 != 0 {
+    if elems == 0 || head_dim == 0 || head_dim % 64 != 0 || bt == 0 {
         return;
     }
     let gph = (head_dim / 64) as usize;
     let groups_per_tok = n_kv as usize * gph;
     let row_bytes = elems * 2 + (elems / 64) * 4;
     let gid = thread::index_1d().get();
-    let total = bt as usize * groups_per_tok;
-    if gid >= total {
+    let blk = (gid / 256) as usize;
+    let tid = gid % 256;
+    let warp = tid / 32;
+    let lane = tid % 32;
+    let t = blk;
+    if t >= bt as usize {
         return;
     }
-    let t = gid / groups_per_tok;
-    let gidx = gid % groups_per_tok;
     let pos = pos0 as usize + t;
     if (pos + 1) * row_bytes > host_kv.len() {
         return;
@@ -6299,44 +6390,64 @@ pub fn kv_append_host_q8_batch(
     } else {
         pos0 as usize
     };
-    let kvh = gidx / gph;
-    let g = gidx % gph;
-    let elem0 = kvh * head_dim as usize + g * 64;
-    let tok_off = t * elems;
-    let (invk, sk) = kv_quant_group(unsafe { kn.as_ptr().add(tok_off + elem0) }, 64);
-    let (invv, sv) = kv_quant_group(unsafe { vv.as_ptr().add(tok_off + elem0) }, 64);
+    let slot = pos & ring_mask as usize;
+    let ring_ok = (slot + 1) * row_bytes <= ring_kv.len();
+    let write_ring = ring_ok && pos >= keep_from;
     let hp = host_kv.as_mut_ptr();
     let hrow = hp.wrapping_add(pos * row_bytes);
-    let slot = pos & ring_mask as usize;
     let rrow = ring_kv.as_mut_ptr().wrapping_add(slot * row_bytes);
-    let ksc_off = 2 * elems + gidx * 2;
-    let vsc_off = 2 * elems + (elems / 64) * 2 + gidx * 2;
-    unsafe {
-        kv_write_u16(hrow, ksc_off, sk as u16);
-        kv_write_u16(hrow, vsc_off, sv as u16);
-    }
-    let write_ring = pos >= keep_from && (slot + 1) * row_bytes <= ring_kv.len();
-    let mut j = 0;
-    while j < 64 {
-        let kq = kv_quant_val(unsafe { kn[tok_off + elem0 + j] }, invk);
-        let vq = kv_quant_val(unsafe { vv[tok_off + elem0 + j] }, invv);
+    let tok_off = t * elems;
+    let mut gi = warp;
+    while gi < groups_per_tok {
+        let kvh = gi / gph;
+        let g = gi % gph;
+        let elem0 = kvh * head_dim as usize + g * 64;
+        let off = tok_off + elem0;
+        let k0 = unsafe { kn[off + lane] };
+        let k1 = unsafe { kn[off + lane + 32] };
+        let v0 = unsafe { vv[off + lane] };
+        let v1 = unsafe { vv[off + lane + 32] };
+        let ak0 = if k0 < 0.0 { -k0 } else { k0 };
+        let ak1 = if k1 < 0.0 { -k1 } else { k1 };
+        let av0 = if v0 < 0.0 { -v0 } else { v0 };
+        let av1 = if v1 < 0.0 { -v1 } else { v1 };
+        let local_k = if ak0 > ak1 { ak0 } else { ak1 };
+        let local_v = if av0 > av1 { av0 } else { av1 };
+        let amax_k = warp::reduce_max_f32(local_k);
+        let amax_v = warp::reduce_max_f32(local_v);
+        let scale_k = if amax_k > 0.0 { amax_k / 127.0 } else { 0.0 };
+        let scale_v = if amax_v > 0.0 { amax_v / 127.0 } else { 0.0 };
+        let inv_k = if scale_k > 0.0 { 1.0 / scale_k } else { 0.0 };
+        let inv_v = if scale_v > 0.0 { 1.0 / scale_v } else { 0.0 };
+        let sk = cuda_device::convert::cvt_f16x2_f32(scale_k, 0.0) as u16;
+        let sv = cuda_device::convert::cvt_f16x2_f32(scale_v, 0.0) as u16;
+        let kq0 = kv_quant_val(k0, inv_k) as u8;
+        let kq1 = kv_quant_val(k1, inv_k) as u8;
+        let vq0 = kv_quant_val(v0, inv_v) as u8;
+        let vq1 = kv_quant_val(v1, inv_v) as u8;
+        let ksc_off = 2 * elems + gi * 2;
+        let vsc_off = 2 * elems + (elems / 64) * 2 + gi * 2;
         unsafe {
-            *hrow.add(elem0 + j) = kq as u8;
-            *hrow.add(elems + elem0 + j) = vq as u8;
-        }
-        if write_ring {
-            unsafe {
-                *rrow.add(elem0 + j) = kq as u8;
-                *rrow.add(elems + elem0 + j) = vq as u8;
+            *hrow.add(elem0 + lane) = kq0;
+            *hrow.add(elem0 + lane + 32) = kq1;
+            *hrow.add(elems + elem0 + lane) = vq0;
+            *hrow.add(elems + elem0 + lane + 32) = vq1;
+            if lane == 0 {
+                kv_write_u16(hrow, ksc_off, sk);
+                kv_write_u16(hrow, vsc_off, sv);
+            }
+            if write_ring {
+                *rrow.add(elem0 + lane) = kq0;
+                *rrow.add(elem0 + lane + 32) = kq1;
+                *rrow.add(elems + elem0 + lane) = vq0;
+                *rrow.add(elems + elem0 + lane + 32) = vq1;
+                if lane == 0 {
+                    kv_write_u16(rrow, ksc_off, sk);
+                    kv_write_u16(rrow, vsc_off, sv);
+                }
             }
         }
-        j += 1;
-    }
-    if write_ring {
-        unsafe {
-            kv_write_u16(rrow, ksc_off, sk as u16);
-            kv_write_u16(rrow, vsc_off, sv as u16);
-        }
+        gi += WARPS;
     }
 }
 

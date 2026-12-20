@@ -565,12 +565,57 @@ ctx262144, B=1024, loaded profile) showed two remaining fixed costs:
   500-1000-token reads and the 36-token read by ~10%; B=2048 is the
   balance.
 
+### Phase 5 follow-up 3 (dense GEMM, GDN conv, QSA host, KV append)
+
+Real-text 2048-token chunks (ctx262144, host int8 KV) exposed four
+non-MoE bottlenecks; fixing them cuts the warm chunk from ~1135 ms (~1800
+tok/s) to ~948 ms (~2160 tok/s):
+
+- **Dense Q8 projections via cuBLAS:** prompt dense GEMMs dequantize Q8_0
+  weights and f32 activations to BF16 in the existing `ps.contribs` scratch
+  and run `cublasGemmEx` (BF16 in, f32 out) on the compute stream. cuBLAS is
+  loaded with `dlopen` (`libloading`, optional dependency) and the handle is
+  created lazily on the first batched forward so its internal workspace does
+  not shrink the expert cache; if the library is unavailable the custom BF16
+  tile kernels are used unchanged. `INFERRAM_CUBLAS=0` disables it for A/B.
+  GDN projections 205 -> 134 ms/chunk (with the conv fix below), hcmix
+  96 -> 69 ms, attention projections ~10 ms. Custom wmma kernels reach
+  ~25-30 TFLOPS on these shapes; cuBLAS reaches ~85-90 TFLOPS.
+- **GDN conv batch:** the old kernel launched one thread per channel (8192
+  threads, 32 blocks) looping over all tokens sequentially. The new kernel
+  uses one block per 32 channels x 32 positions, stages the FIR window
+  (including the 3 history rows) in shared memory with coalesced loads, and
+  updates history from block y=0; same arithmetic order. 1.2 -> ~0.2 ms per
+  GDN layer (~30 ms/chunk).
+- **QSA selection host + score kernel:** `cells_from_blocks_into` now finds
+  the partial boundary block in score order, then sorts only the ~width/r
+  selected block ids and expands them ascending instead of sorting all
+  `width` cells (host selection 5.3 -> 2.7 ms/layer at pos2048; 9.3 -> 3.9 ms
+  at pos4096). `indexer_score_batch` fast path now uses one warp per token
+  looping over blocks (ceil(bt/8) blocks instead of bt*grid_x), keeping query
+  fragments in registers and letting warps share key rows through L1; same
+  f32 arithmetic order.
+- **Host int8 KV batch append:** `kv_append_host_q8_batch` previously used one
+  thread per (token, 64-element group) writing 64 scattered bytes into mapped
+  host and ring rows, taking ~5 ms per attention layer. It now uses one block
+  per token with one warp per group: lane-paired 2-byte elements, warp
+  `reduce_max_f32` for the group amax, and coalesced 32-byte host/ring writes.
+  Attention phase 180 -> 141 ms/chunk (~40 ms saved); bit-identical
+  quantization.
+
+Warm 2048-token chunk breakdown after this change: `ple=13.5 hcmix_a=34.6
+gdn=134.3 attn=140.8 hccomb=9.2 hcmix_f=34.6 moe=571.7 hccomb2=9.1
+upload=401 ms` (`moe` non-upload ~170 ms, upload is the x16 link floor).
+Validation: clippy default+nvidia; lib 141 passed/1 ignored; nvidia_kernels
+24/24; nvidia_prefill short + long (bt64 rms 8.079e-2, long rms 1.190e-1);
+nvidia_forward 8/8; parity goldens token-exact.
+
 Still outstanding from Phase 5: the 4K >=5.5k and 16K/32K >=6k prefill gates
 and the 477k gate are not met yet. Main remaining gaps are attention without
-cross-token KV reuse for arbitrary QSA selections, MoE TT32 weight rereads /
-profile warm-up overlap, GDN tensor-core WY recurrence, and host-backed KV
-attention path vectorization. Phase 6 non-MTP decode tuning and the separate
-MTP follow-up remain open.
+cross-token KV reuse for arbitrary QSA selections, MoE upload/cache locality
+(link floor + profile coverage), GDN tensor-core WY recurrence, and
+host-backed KV attention path vectorization. Phase 6 non-MTP decode tuning and
+the separate MTP follow-up remain open.
 
 ## Key files
 

@@ -90,26 +90,49 @@ pub fn cells_from_blocks_into(
         order.select_nth_unstable(take_blocks - 1);
         order.truncate(take_blocks);
     }
+    // Sort the candidate blocks by score to find which one supplies the last
+    // partial cells of the width budget.
     order.sort_unstable();
     let last_cells = n_cached - (nb - 1) * r;
+    let mut remaining = width;
+    let mut boundary_bi = usize::MAX;
+    let mut boundary_take = 0usize;
+    let mut used = order.len();
+    for (idx, &key) in order.iter().enumerate() {
+        let bi = (key & 0xFFFF_FFFF) as usize;
+        let count = if bi == nb - 1 { last_cells } else { r };
+        if count >= remaining {
+            boundary_bi = bi;
+            boundary_take = remaining;
+            used = idx + 1;
+            break;
+        }
+        remaining -= count;
+    }
+    order.truncate(used);
+    // Emit the selected cells in ascending order: sort only the ~width/r
+    // selected block ids instead of sorting all `width` cells.
+    for key in order.iter_mut() {
+        *key &= 0xFFFF_FFFF;
+    }
+    order.sort_unstable();
     if cells.capacity() < width {
         cells.reserve(width - cells.len());
     }
-    let mut remaining = width;
     for &key in order.iter() {
-        let bi = (key & 0xFFFF_FFFF) as usize;
-        let count = if bi == nb - 1 { last_cells } else { r };
-        let take = count.min(remaining);
+        let bi = key as usize;
+        let count = if bi == boundary_bi {
+            boundary_take
+        } else if bi == nb - 1 {
+            last_cells
+        } else {
+            r
+        };
         let start = (bi * r) as u32;
-        for k in 0..take {
+        for k in 0..count {
             cells.push(start + k as u32);
         }
-        remaining -= take;
-        if remaining == 0 {
-            break;
-        }
     }
-    cells.sort_unstable();
 }
 
 /// Optional per-selection trace to the file named by INFERRAM_QSA_DUMP: one line per

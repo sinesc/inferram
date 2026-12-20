@@ -29,6 +29,18 @@ pub use cuda_core as cuda;
 pub mod expert_cache;
 pub mod profile;
 
+/// cuBLAS prompt GEMMs are on by default; `INFERRAM_CUBLAS=0|off|false`
+/// disables them for A/B measurements and fallback debugging.
+#[cfg(feature = "nvidia")]
+pub fn cublas_enabled() -> bool {
+    !matches!(
+        std::env::var("INFERRAM_CUBLAS").ok().as_deref(),
+        Some("0" | "off" | "false" | "FALSE")
+    )
+}
+
+#[cfg(feature = "nvidia")]
+pub mod cublas;
 #[cfg(feature = "nvidia")]
 pub mod device;
 #[cfg(feature = "nvidia")]

@@ -119,6 +119,7 @@ pub struct NvKernels {
     q8_gemm: Function,
     q8_gemm_tc: Function,
     q8_dequant_bf16: Function,
+    f32_to_bf16: Function,
     quant_act_rows: Function,
     quant_act_tiles: Function,
     moe_gateup_silu_q4k_batch: Function,
@@ -280,6 +281,7 @@ impl NvKernels {
             q8_gemm: resolve("q8_gemm")?,
             q8_gemm_tc: resolve("q8_gemm_tc")?,
             q8_dequant_bf16: resolve("q8_dequant_bf16")?,
+            f32_to_bf16: resolve("f32_to_bf16")?,
             quant_act_rows: resolve("quant_act_rows")?,
             quant_act_tiles: resolve("quant_act_tiles")?,
             moe_gateup_silu_q4k_batch: resolve("moe_gateup_silu_q4k_batch")?,
@@ -1303,8 +1305,7 @@ impl NvKernels {
         {
             return Err(ModelError("kv_append_host_q8_batch: bad shapes".into()));
         }
-        let groups = n_kv as usize * (head_dim / 64) as usize;
-        let blocks = (bt as usize * groups).div_ceil(256) as u32;
+        let blocks = bt;
         let mut p_kn = kn.cu_deviceptr();
         let mut p_knl = kn.len();
         let mut p_vv = vv.cu_deviceptr();
@@ -1844,7 +1845,12 @@ impl NvKernels {
             (&mut p_stride as *mut u32).cast(),
             (&mut p_tok_start as *mut u32).cast(),
         ];
-        self.launch(gpu, &self.indexer_score_batch, bt * grid_x, &mut params)
+        let blocks = if heads == 4 && dim == 128 {
+            bt.div_ceil(8)
+        } else {
+            bt * grid_x
+        };
+        self.launch(gpu, &self.indexer_score_batch, blocks, &mut params)
     }
 
     /// Score `n_blocks` pooled indexer blocks against the [n_heads][dim] query.
@@ -3879,7 +3885,8 @@ impl NvKernels {
         {
             return Err(ModelError("gdn_conv_batch: bad shapes".into()));
         }
-        let blocks = ch.div_ceil(256);
+        let ch_tiles = ch_u.div_ceil(32) as u32;
+        let blocks = ch_tiles * bt_u.div_ceil(32) as u32;
         let mut p_conv_out = conv_out.cu_deviceptr();
         let mut p_conv_out_l = conv_out.len();
         let mut p_hist = hist.cu_deviceptr();
@@ -3891,7 +3898,8 @@ impl NvKernels {
         let mut p_ch = ch;
         let mut p_kern = kern;
         let mut p_bt = bt;
-        let mut params: [*mut c_void; 11] = [
+        let mut p_ct = ch_tiles;
+        let mut params: [*mut c_void; 12] = [
             (&mut p_conv_out as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_conv_out_l as *mut usize).cast(),
             (&mut p_hist as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -3903,6 +3911,7 @@ impl NvKernels {
             (&mut p_ch as *mut u32).cast(),
             (&mut p_kern as *mut u32).cast(),
             (&mut p_bt as *mut u32).cast(),
+            (&mut p_ct as *mut u32).cast(),
         ];
         self.launch(gpu, &self.gdn_conv_batch, blocks, &mut params)
     }
@@ -4888,6 +4897,35 @@ impl NvKernels {
             (&mut p_r as *mut u32).cast(),
         ];
         self.launch(gpu, &self.q8_dequant_bf16, blocks, &mut params)
+    }
+
+    /// Convert `x` (row-major f32) into packed BF16 pairs at `out_ptr`.
+    pub fn f32_to_bf16_raw(
+        &self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        out_ptr: cuda_core::sys::CUdeviceptr,
+        out_cap_u32: usize,
+        pairs: u32,
+    ) -> R<()> {
+        let n = pairs as usize;
+        if x.len() < 2 * n || out_cap_u32 < n {
+            return Err(ModelError("f32_to_bf16_raw: bad shapes".into()));
+        }
+        let blocks = pairs.div_ceil(BLOCK);
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_o = out_ptr;
+        let mut p_ol = out_cap_u32;
+        let mut p_n = pairs;
+        let mut params: [*mut c_void; 5] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.f32_to_bf16, blocks, &mut params)
     }
 
     /// Raw-pointer variant of `q8_dequant_bf16` (out is a u32-capacity view of

@@ -11,9 +11,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # build stays free of bindgen/libclang; building with this feature requires
 # libclang (apt libclang-dev). Device kernels use cuda-oxide separately.
 cuda-core = { version = "0.5", optional = true }
+libloading = { version = "0.8", optional = true }
 
 [features]
-nvidia = ["dep:cuda-core"]
+nvidia = ["dep:cuda-core", "dep:libloading"]
 
 [profile.release]
 codegen-units = 1

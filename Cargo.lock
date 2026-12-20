@@ -222,6 +222,7 @@ name = "inferram"
 version = "0.1.0"
 dependencies = [
  "cuda-core",
+ "libloading",
  "memmap2",
  "serde_json",
 ]

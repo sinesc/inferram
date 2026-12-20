@@ -210,6 +210,37 @@ fn q8_gemm_deq(
     let nbu = nb as usize;
     let btu = bt as usize;
     let need_u32 = ru * nbu * 16;
+    // Dense prompt GEMMs: dequantize the Q8_0 weights and activations to BF16
+    // in the existing f32 scratch, then run cuBLAS (~85-90 TFLOPS vs ~25-30
+    // for the custom BF16 tile kernel). Keep bt < 32 on the exact scalar path.
+    let act_u32 = btu * nbu * 16;
+    if let Some(cb) = gpu.cublas() {
+        if btu >= 32
+            && x.len() >= btu * nbu * 32
+            && out.len() >= btu * ru
+            && need_u32 + act_u32 <= scratch.len()
+        {
+            k.q8_dequant_bf16_raw(
+                gpu,
+                w_ptr,
+                w_len,
+                nb,
+                rows,
+                scratch.cu_deviceptr(),
+                need_u32,
+            )?;
+            let act_ptr = scratch.cu_deviceptr() + (need_u32 * 4) as u64;
+            k.f32_to_bf16_raw(gpu, x, act_ptr, act_u32, act_u32 as u32)?;
+            return cb.gemm_bf16(
+                btu,
+                ru,
+                nbu * 32,
+                scratch.cu_deviceptr(),
+                act_ptr,
+                out.cu_deviceptr(),
+            );
+        }
+    }
     let tc_blocks = btu.div_ceil(64) * ru.div_ceil(64);
     let direct_tc = ru >= 1024 && btu >= 32 && tc_blocks >= 64;
     if !direct_tc && btu >= 32 && ru >= 64 && tc_blocks >= 16 && need_u32 <= scratch.len() {
