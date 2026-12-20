@@ -1701,6 +1701,7 @@ fn attend_batch_dispatch(
                     counts,
                     out,
                     pos0,
+                    state,
                     width,
                     n_head,
                     n_kv,

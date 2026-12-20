@@ -5312,6 +5312,7 @@ impl NvKernels {
         counts: &DeviceBuffer<u32>,
         out: &mut DeviceBuffer<f32>,
         pos0: u32,
+        state: &DeviceBuffer<u32>,
         width: u32,
         n_head: u32,
         n_kv: u32,
@@ -5373,7 +5374,8 @@ impl NvKernels {
         let mut p_cntl = counts.len();
         let mut p_o = out.cu_deviceptr();
         let mut p_ol = out.len();
-        let mut p_pos = pos0;
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
         let mut p_w = width;
         let mut p_nh = n_head;
         let mut p_nkv = n_kv;
@@ -5384,7 +5386,7 @@ impl NvKernels {
         let mut p_re = ring_end;
         let mut p_fmt = format;
         let mut p_host = 1u32;
-        let mut params: [*mut c_void; 31] = [
+        let mut params: [*mut c_void; 32] = [
             (&mut p_qg as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_qgl as *mut usize).cast(),
             (&mut p_dk as *mut cuda_core::sys::CUdeviceptr).cast(),
@@ -5405,7 +5407,8 @@ impl NvKernels {
             (&mut p_cntl as *mut usize).cast(),
             (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
             (&mut p_ol as *mut usize).cast(),
-            (&mut p_pos as *mut u32).cast(),
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
             (&mut p_w as *mut u32).cast(),
             (&mut p_nh as *mut u32).cast(),
             (&mut p_nkv as *mut u32).cast(),

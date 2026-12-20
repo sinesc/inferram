@@ -5011,3 +5011,60 @@ fn q8_gemv_multi_is_bit_exact_with_single_token() {
 fn fp32_to_f16_test(v: f32) -> u16 {
     inferram::dequant::fp32_to_fp16(v)
 }
+
+#[test]
+fn attend_batch_host_tc_launches() {
+    if skip_msg() {
+        return;
+    }
+    let _guard = gpu_test_lock();
+    use inferram::backend::nvidia::device::MappedBytes;
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let bt = 32usize;
+    let (n_head, n_kv, hd) = (16usize, 2usize, 256usize);
+    let elems = n_kv * hd;
+    let format = 1u32; // host int8 KV
+    let row_bytes = elems * 2 + (elems / 64) * 4;
+    let host_kv = MappedBytes::alloc(&gpu.ctx, bt * row_bytes).expect("host kv");
+    unsafe { std::ptr::write_bytes(host_kv.host_ptr(), 0, host_kv.len()) };
+    let ring = DeviceBuffer::<u8>::zeroed(&gpu.stream, row_bytes).expect("ring");
+    let stage = DeviceBuffer::<u8>::zeroed(&gpu.stream, 0).expect("stage");
+    let stage_table = DeviceBuffer::<u32>::zeroed(&gpu.stream, 0).expect("stage table");
+    let cells = DeviceBuffer::<u32>::zeroed(&gpu.stream, 0).expect("cells");
+    let counts = DeviceBuffer::<u32>::zeroed(&gpu.stream, 0).expect("counts");
+    let qg = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * n_head * 2 * hd).expect("qg");
+    let mut out = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * n_head * hd).expect("out");
+    let state = state_dev(&gpu, 0, 0, 0);
+    kernels
+        .attend_batch_host_tc(
+            &gpu,
+            &qg,
+            &host_kv,
+            &ring,
+            &stage,
+            &stage_table,
+            &cells,
+            &counts,
+            &mut out,
+            0,
+            &state,
+            0,
+            n_head as u32,
+            n_kv as u32,
+            (n_head / n_kv) as u32,
+            bt as u32,
+            0,
+            0,
+            0,
+            format,
+        )
+        .expect("attend_batch_host_tc launch");
+    gpu.stream.synchronize().expect("sync");
+    let got = out.to_host_vec(&gpu.stream).expect("d2h");
+    assert!(
+        got.iter().all(|v| *v == 0.0),
+        "zero KV must give zero output"
+    );
+    eprintln!("PASS attend_batch_host_tc_launches");
+}
