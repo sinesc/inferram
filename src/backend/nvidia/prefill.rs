@@ -403,8 +403,10 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         crate::backend::nvidia::mtp::MAX_SPEC_T,
         score_slots,
     ));
+    let gdn_wy_floats = bt.div_ceil(32) * a.ssm_v_heads * (32 + 2 * 1024);
     let fixed = PLE_TILE * (2 * a.ple_embd + 2 * a.n_embd + 6 * a.hc_dim)
         + a.ple_embd
+        + gdn_wy_floats
         + 7 * a.hc_dim
         + a.n_embd
         + qsa_cap + bt * idx_dim                    // batched QSA scores + partial tails
@@ -447,6 +449,9 @@ pub struct PrefillScratch {
     kn: DeviceBuffer<f32>,
     o: DeviceBuffer<f32>,
     g_gn: DeviceBuffer<f32>,
+    gdn_wy_gamma: DeviceBuffer<f32>,
+    gdn_wy_t: DeviceBuffer<f32>,
+    gdn_wy_p: DeviceBuffer<f32>,
     // attention
     qg: DeviceBuffer<f32>,
     kk: DeviceBuffer<f32>,
@@ -573,6 +578,9 @@ impl PrefillScratch {
             kn: alloc_f(gpu, bt * a.ssm_state * a.ssm_k_heads)?,
             o: alloc_f(gpu, bt * a.ssm_inner)?,
             g_gn: alloc_f(gpu, bt * a.ssm_inner)?,
+            gdn_wy_gamma: alloc_f(gpu, bt.div_ceil(32) * a.ssm_v_heads * 32)?,
+            gdn_wy_t: alloc_f(gpu, bt.div_ceil(32) * a.ssm_v_heads * 32 * 32)?,
+            gdn_wy_p: alloc_f(gpu, bt.div_ceil(32) * a.ssm_v_heads * 32 * 32)?,
             qg: alloc_f(gpu, bt * 2 * a.head_dim * a.n_head)?,
             kk: alloc_f(gpu, bt * a.head_dim * a.n_head_kv)?,
             vv_a: alloc_f(gpu, bt * a.head_dim * a.n_head_kv)?,
@@ -2090,6 +2098,11 @@ fn hc_combine_batch(
     )
 }
 
+fn gdn_wy_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INFERRAM_GDN_WY").ok().as_deref() != Some("0"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gdn_step_batch(
     gpu: &Gpu,
@@ -2208,7 +2221,39 @@ fn gdn_step_batch(
         eps,
         bt_u,
     )?;
-    {
+    if bt >= 32 && gdn_wy_enabled() {
+        k.gdn_wy_prep_batch(
+            gpu,
+            &ps.qn,
+            &ps.kn,
+            &ps.beta,
+            &ps.g,
+            &mut ps.gdn_wy_gamma,
+            &mut ps.gdn_wy_t,
+            &mut ps.gdn_wy_p,
+            bt_u,
+            kh as u32,
+            vh as u32,
+        )?;
+        let (state, _) = &mut sess.ssm[ssm_slot];
+        k.gdn_wy_scan_batch(
+            gpu,
+            state,
+            &ps.qn,
+            &ps.kn,
+            &ps.g_conv,
+            &ps.beta,
+            &ps.gdn_wy_gamma,
+            &ps.gdn_wy_t,
+            &ps.gdn_wy_p,
+            &mut ps.o,
+            (2 * q_elems) as u32,
+            a.ssm_conv_channels as u32,
+            bt_u,
+            kh as u32,
+            vh as u32,
+        )?;
+    } else {
         let (state, _) = &mut sess.ssm[ssm_slot];
         k.gdn_recurrence_batch(
             gpu,

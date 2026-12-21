@@ -3851,6 +3851,129 @@ mod batched_prefill {
         }
     }
 
+    #[test]
+    fn batched_gdn_wy_matches_recurrence() {
+        if skip_msg() {
+            return;
+        }
+        let _serial = gpu_test_lock();
+        let gpu = Gpu::new(0, 512).expect("gpu");
+        let kernels = NvKernels::load(&gpu).expect("load kernels");
+        let (st, kh, vh) = (128usize, 2usize, 4usize);
+        for &bt in &[32usize, 37, 64] {
+            let ch_stride = 2 * kh * st + vh * st;
+            let v_off = 2 * kh * st;
+            let state0 = b_rand(vh * st * st, 9);
+            let qscale_unit = 1.0 / (st as f32).sqrt();
+            let qn: Vec<f32> = b_rand(bt * kh * st, 10)
+                .into_iter()
+                .map(|v| v * qscale_unit)
+                .collect();
+            let kn: Vec<f32> = b_rand(bt * kh * st, 11)
+                .into_iter()
+                .map(|v| v * qscale_unit)
+                .collect();
+            let g_conv = b_rand(bt * ch_stride, 12);
+            let beta: Vec<f32> = b_rand(bt * vh, 13)
+                .into_iter()
+                .map(|v| 0.5 * (v + 1.0))
+                .collect();
+            let g: Vec<f32> = b_rand(bt * vh, 14)
+                .into_iter()
+                .map(|v| -0.05 * (v.abs() + 0.1))
+                .collect();
+            // recurrence reference
+            let qn_d = h2d(&gpu, &qn);
+            let kn_d = h2d(&gpu, &kn);
+            let gc_d = h2d(&gpu, &g_conv);
+            let beta_d = h2d(&gpu, &beta);
+            let g_d = h2d(&gpu, &g);
+            let state_ref_d = h2d(&gpu, &state0);
+            let mut state_ref_d = state_ref_d;
+            let mut out_ref_d = zeros(&gpu, bt * vh * st);
+            kernels
+                .gdn_recurrence_batch(
+                    &gpu,
+                    &mut state_ref_d,
+                    &qn_d,
+                    &kn_d,
+                    &gc_d,
+                    v_off as u32,
+                    ch_stride as u32,
+                    &beta_d,
+                    &g_d,
+                    &mut out_ref_d,
+                    st as u32,
+                    kh as u32,
+                    vh as u32,
+                    bt as u32,
+                )
+                .unwrap();
+            let out_ref = out_ref_d.to_host_vec(&gpu.stream).unwrap();
+            let state_ref = state_ref_d.to_host_vec(&gpu.stream).unwrap();
+            // WY
+            let n_sub = bt.div_ceil(32);
+            let mut gamma_d = zeros(&gpu, n_sub * vh * 32);
+            let mut t_d = zeros(&gpu, n_sub * vh * 32 * 32);
+            let mut p_d = zeros(&gpu, n_sub * vh * 32 * 32);
+            kernels
+                .gdn_wy_prep_batch(
+                    &gpu,
+                    &qn_d,
+                    &kn_d,
+                    &beta_d,
+                    &g_d,
+                    &mut gamma_d,
+                    &mut t_d,
+                    &mut p_d,
+                    bt as u32,
+                    kh as u32,
+                    vh as u32,
+                )
+                .unwrap();
+            let mut state_wy_d = h2d(&gpu, &state0);
+            let mut out_wy_d = zeros(&gpu, bt * vh * st);
+            kernels
+                .gdn_wy_scan_batch(
+                    &gpu,
+                    &mut state_wy_d,
+                    &qn_d,
+                    &kn_d,
+                    &gc_d,
+                    &beta_d,
+                    &gamma_d,
+                    &t_d,
+                    &p_d,
+                    &mut out_wy_d,
+                    v_off as u32,
+                    ch_stride as u32,
+                    bt as u32,
+                    kh as u32,
+                    vh as u32,
+                )
+                .unwrap();
+            let out_wy = out_wy_d.to_host_vec(&gpu.stream).unwrap();
+            let state_wy = state_wy_d.to_host_vec(&gpu.stream).unwrap();
+            let mut max_out = 0.0f32;
+            let mut max_st = 0.0f32;
+            for (&a, &b) in out_wy.iter().zip(&out_ref) {
+                let d = (a - b).abs();
+                if d > max_out {
+                    max_out = d;
+                }
+            }
+            for (&a, &b) in state_wy.iter().zip(&state_ref) {
+                let d = (a - b).abs();
+                if d > max_st {
+                    max_st = d;
+                }
+            }
+            eprintln!("bt={bt}: max_out={max_out:.3e} max_state={max_st:.3e}");
+            assert!(max_out < 1e-3, "bt={bt} WY out mismatch {max_out}");
+            assert!(max_st < 1e-3, "bt={bt} WY state mismatch {max_st}");
+        }
+    }
+
     fn finite_f16(seed: u32) -> u16 {
         let m = (seed % 1024) as u16;
         let e = 13 + ((seed / 1024) % 3) as u16;

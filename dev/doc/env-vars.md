@@ -31,6 +31,7 @@ which GPU the `nvidia` backend uses, e.g. `CUDA_VISIBLE_DEVICES=1`.
 | `INFERRAM_ARENA_HEADROOM_MIB=<N>` | Host-RAM headroom kept free by the expert host arena preflight (default 4096). Lower it to force the arena onto a roomy machine for A/B measurements; the user-facing knob is `--expert-host-arena`. |
 | `INFERRAM_UPLOAD_WORKERS=<N>` | Expert upload worker threads (default 8, clamp 1..16). With the host arena the workers only issue pinned copies, so the ideal count depends on the PCIe link; A/B it here (GPU0 x16: waits 79 ms at 4 vs 37 ms at 8, identical at 16). |
 | `INFERRAM_MOE_TILE_WIDTH=<32\|64\|128>` | Forces the device-planned prefill MoE TC tile width (debug/A-B override of the default rule avg = bt*n_used/n_expert: 128 when >=112, 64 when >=24, else 32). |
+| `INFERRAM_GDN_WY=<0\|1>` | Sets the batched GDN prefill path: 0 forces the per-token recurrence kernel, default (unset/1) uses the WY prep + F16-tensor-core scan for chunks >=32 tokens (debug/A-B switch; short/verify windows always use the recurrence). |
 
 ## Performance tuning (advanced, nvidia backend)
 

@@ -385,7 +385,7 @@ Exit gates (GPU0, real prompts, profile loaded, chunk 4096):
   other dense <= 100 ms, upload wait <= 150 ms (or fully hidden).
 - Quality gates pass on 4K/16K/32K prompts and needle test.
 
-### Phase 2 implementation follow-up (partial: 2.1 + 2.2 shipped)
+### Phase 2 implementation follow-up (2.1 + 2.2 + 2.3 shipped)
 
 2.1 chunk size:
 
@@ -444,6 +444,32 @@ protected/scratch partition, `INFERRAM_MOE_CPU_SHARE=0`):
   min f32 instruction count (or move MoE to BF16 MMA, which the microbench
   puts at 102 TFLOPS and which needs no per-K-block rescale), GDN WY,
   device QSA selection, and dense warmup/fusions.
+
+2.3 GPU GDN WY recurrence (partial: implemented, target not met yet):
+
+- Two kernels added: `gdn_wy_prep_batch` (one block per sub-chunk x k-head:
+  transposed K shared, KK/QK dot products, gamma cumsum, A/T=(I+A)^-1/P
+  per v-head; T/P stored column-major for coalesced scan loads) and
+  `gdn_wy_scan_batch` (one block per v-head x 16 value rows, C=32 sub-chunks
+  in order; state tile in shared memory).
+- The scan runs `S K^T`, `S Q^T` and the state update `WD^T K` on FP16
+  m16n8k16 tensor cores (FP32 accumulate) with bank-conflict-free packed f16
+  shared layouts; `T Y`, `P D` and the WY epilogue stay scalar f32 per
+  sub-chunk. Chunk >= 32 and `INFERRAM_GDN_WY != 0` selects WY; shorter/verify
+  windows keep the old recurrence (batch 7/16 tests remain bit-equal).
+- `PrefillScratch` adds gamma/T/P buffers (~33 MiB at B=4096) and
+  `batch_scratch_bytes` includes them. Precision: synthetic WY vs recurrence
+  max out/state diff ~3e-5/1.4e-4 over C=32..64 (FP16 rounding); model
+  `nvidia_prefill` batch=64 rms_rel 0.075 prompt / 0.098 decode-after
+  (recurrence path: 0.068 / 0.085); gate threshold 0.2 unchanged.
+- Measured GPU0 (4K prompt, B=4096): `gdn_wy_scan_batch` dropped from 166 ms
+  (first scalar-shared version) to 85 ms total across the two chunks after
+  moving the three matmuls to FP16 tensor cores; `gdn_wy_prep_batch` 18 ms;
+  GDN phase 263 -> 237 ms. Still above the <=90 ms exit target: the remaining
+  time is ~70 ms tensor-core scan, ~18 ms prep, ~26 ms conv/L2 and ~107 ms
+  Q8 projections (the same BF16-cuBLAS dequant path as the dense mixers).
+  Next levers: fuse prep into scan or widen C, and attack dense projection
+  weight dequant/GEMM cost (Phase 2.5 + packed S8).
 
 ## Phase 3 - Small-batch decode and verify engine parity
 

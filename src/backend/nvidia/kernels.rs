@@ -128,6 +128,8 @@ pub struct NvKernels {
     gdn_conv_batch: Function,
     gdn_l2_norm_qk_batch: Function,
     gdn_recurrence_batch: Function,
+    gdn_wy_prep_batch: Function,
+    gdn_wy_scan_batch: Function,
     qk_prep_batch: Function,
     kv_append_batch: Function,
     attend_batch: Function,
@@ -321,6 +323,8 @@ impl NvKernels {
             gdn_conv_batch: resolve("gdn_conv_batch")?,
             gdn_l2_norm_qk_batch: resolve("gdn_l2_norm_qk_batch")?,
             gdn_recurrence_batch: resolve("gdn_recurrence_batch")?,
+            gdn_wy_prep_batch: resolve("gdn_wy_prep_batch")?,
+            gdn_wy_scan_batch: resolve("gdn_wy_scan_batch")?,
             qk_prep_batch: resolve("qk_prep_batch")?,
             kv_append_batch: resolve("kv_append_batch")?,
             attend_batch: resolve("attend_batch")?,
@@ -4869,6 +4873,171 @@ impl NvKernels {
             (&mut p_bt as *mut u32).cast(),
         ];
         self.launch(gpu, &self.gdn_recurrence_batch, blocks, &mut params)
+    }
+
+    /// WY-form GDN prep: one block per (sub-chunk, k-head), C=32, st=128.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_wy_prep_batch(
+        &self,
+        gpu: &Gpu,
+        qn: &DeviceBuffer<f32>,
+        kn: &DeviceBuffer<f32>,
+        beta: &DeviceBuffer<f32>,
+        g: &DeviceBuffer<f32>,
+        gamma: &mut DeviceBuffer<f32>,
+        tinv: &mut DeviceBuffer<f32>,
+        pmat: &mut DeviceBuffer<f32>,
+        bt: u32,
+        kh: u32,
+        vh: u32,
+    ) -> R<()> {
+        let (bt_u, kh_u, vh_u) = (bt as usize, kh as usize, vh as usize);
+        if bt == 0 || kh == 0 || vh == 0 {
+            return Err(ModelError("gdn_wy_prep_batch: empty shape".into()));
+        }
+        let n_sub = bt_u.div_ceil(32);
+        let gamma_n = n_sub * vh_u * 32;
+        let mat_n = n_sub * vh_u * 32 * 32;
+        if qn.len() < bt_u * kh_u * 128
+            || kn.len() < bt_u * kh_u * 128
+            || beta.len() < bt_u * vh_u
+            || g.len() < bt_u * vh_u
+            || gamma.len() < gamma_n
+            || tinv.len() < mat_n
+            || pmat.len() < mat_n
+        {
+            return Err(ModelError("gdn_wy_prep_batch: bad shapes".into()));
+        }
+        let blocks = (n_sub * kh_u) as u32;
+        let mut p_qn = qn.cu_deviceptr();
+        let mut p_qn_l = qn.len();
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_kn_l = kn.len();
+        let mut p_beta = beta.cu_deviceptr();
+        let mut p_beta_l = beta.len();
+        let mut p_g = g.cu_deviceptr();
+        let mut p_g_l = g.len();
+        let mut p_gamma = gamma.cu_deviceptr();
+        let mut p_gamma_l = gamma.len();
+        let mut p_tinv = tinv.cu_deviceptr();
+        let mut p_tinv_l = tinv.len();
+        let mut p_pmat = pmat.cu_deviceptr();
+        let mut p_pmat_l = pmat.len();
+        let mut p_bt = bt;
+        let mut p_kh = kh;
+        let mut p_vh = vh;
+        let mut params: [*mut c_void; 17] = [
+            (&mut p_qn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qn_l as *mut usize).cast(),
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kn_l as *mut usize).cast(),
+            (&mut p_beta as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_beta_l as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_g_l as *mut usize).cast(),
+            (&mut p_gamma as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gamma_l as *mut usize).cast(),
+            (&mut p_tinv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tinv_l as *mut usize).cast(),
+            (&mut p_pmat as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_pmat_l as *mut usize).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_kh as *mut u32).cast(),
+            (&mut p_vh as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_wy_prep_batch, blocks, &mut params[..17])
+    }
+
+    /// WY-form GDN scan: one block per (v-head, 16 value rows), C=32, st=128.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_wy_scan_batch(
+        &self,
+        gpu: &Gpu,
+        state: &mut DeviceBuffer<f32>,
+        qn: &DeviceBuffer<f32>,
+        kn: &DeviceBuffer<f32>,
+        g_conv: &DeviceBuffer<f32>,
+        beta: &DeviceBuffer<f32>,
+        gamma: &DeviceBuffer<f32>,
+        tinv: &DeviceBuffer<f32>,
+        pmat: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        v_off: u32,
+        ch_stride: u32,
+        bt: u32,
+        kh: u32,
+        vh: u32,
+    ) -> R<()> {
+        let (st_u, bt_u, kh_u, vh_u) = (128usize, bt as usize, kh as usize, vh as usize);
+        if bt == 0 || kh == 0 || vh == 0 {
+            return Err(ModelError("gdn_wy_scan_batch: empty shape".into()));
+        }
+        let n_sub = bt_u.div_ceil(32);
+        let gamma_n = n_sub * vh_u * 32;
+        let mat_n = n_sub * vh_u * 32 * 32;
+        if state.len() < vh_u * st_u * st_u
+            || qn.len() < bt_u * kh_u * st_u
+            || kn.len() < bt_u * kh_u * st_u
+            || g_conv.len() < bt_u * ch_stride as usize
+            || (v_off as usize) + vh_u * st_u > ch_stride as usize
+            || beta.len() < bt_u * vh_u
+            || gamma.len() < gamma_n
+            || tinv.len() < mat_n
+            || pmat.len() < mat_n
+            || out.len() < bt_u * vh_u * st_u
+        {
+            return Err(ModelError("gdn_wy_scan_batch: bad shapes".into()));
+        }
+        let blocks = (vh_u * 8) as u32;
+        let mut p_state = state.cu_deviceptr();
+        let mut p_state_l = state.len();
+        let mut p_qn = qn.cu_deviceptr();
+        let mut p_qn_l = qn.len();
+        let mut p_kn = kn.cu_deviceptr();
+        let mut p_kn_l = kn.len();
+        let mut p_g_conv = g_conv.cu_deviceptr();
+        let mut p_g_conv_l = g_conv.len();
+        let mut p_beta = beta.cu_deviceptr();
+        let mut p_beta_l = beta.len();
+        let mut p_gamma = gamma.cu_deviceptr();
+        let mut p_gamma_l = gamma.len();
+        let mut p_tinv = tinv.cu_deviceptr();
+        let mut p_tinv_l = tinv.len();
+        let mut p_pmat = pmat.cu_deviceptr();
+        let mut p_pmat_l = pmat.len();
+        let mut p_out = out.cu_deviceptr();
+        let mut p_out_l = out.len();
+        let mut p_v_off = v_off;
+        let mut p_ch_stride = ch_stride;
+        let mut p_bt = bt;
+        let mut p_kh = kh;
+        let mut p_vh = vh;
+        let mut params: [*mut c_void; 23] = [
+            (&mut p_state as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_state_l as *mut usize).cast(),
+            (&mut p_qn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_qn_l as *mut usize).cast(),
+            (&mut p_kn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_kn_l as *mut usize).cast(),
+            (&mut p_g_conv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_g_conv_l as *mut usize).cast(),
+            (&mut p_beta as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_beta_l as *mut usize).cast(),
+            (&mut p_gamma as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gamma_l as *mut usize).cast(),
+            (&mut p_tinv as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tinv_l as *mut usize).cast(),
+            (&mut p_pmat as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_pmat_l as *mut usize).cast(),
+            (&mut p_out as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_out_l as *mut usize).cast(),
+            (&mut p_v_off as *mut u32).cast(),
+            (&mut p_ch_stride as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_kh as *mut u32).cast(),
+            (&mut p_vh as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.gdn_wy_scan_batch, blocks, &mut params[..23])
     }
 
     /// Batched prefill launcher (`qk_prep_batch`).
