@@ -2029,6 +2029,7 @@ pub fn forward_chunk(
     let mut ssm_slot = 0usize;
     let mut kv_slot = 0usize;
     let mut idx_slot = 0usize;
+    let mut pending_combine = false;
     for il in 0..a.n_layer {
         if prof {
             gpu.stream
@@ -2041,6 +2042,12 @@ pub fn forward_chunk(
             }
         }
         if a.ple_layers.contains(&il) {
+            if pending_combine {
+                // PLE reads and overwrites res, so the previous layer's combine
+                // cannot be deferred past it.
+                hc_combine_batch(gpu, k, w, ps, bt)?;
+                pending_combine = false;
+            }
             if bt < 32 {
                 for (p, &tok) in chunk.iter().enumerate() {
                     ple_step_row(gpu, k, w, ps, sess, tok, p)?;
@@ -2057,7 +2064,8 @@ pub fn forward_chunk(
             pt[0] += n.duration_since(pc).as_secs_f64() * 1e3;
             pc = n;
         }
-        hc_mix_batch(gpu, k, w, ps, il, "attn", bt)?;
+        hc_mix_batch_inner(gpu, k, w, ps, il, "attn", bt, pending_combine)?;
+        pending_combine = false;
         if prof {
             gpu.stream
                 .synchronize()
@@ -2094,16 +2102,12 @@ pub fn forward_chunk(
                 idx_slot += 1;
             }
         }
-        hc_combine_batch(gpu, k, w, ps, bt)?;
         if prof {
-            gpu.stream
-                .synchronize()
-                .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
             let n = std::time::Instant::now();
             pt[4] += n.duration_since(pc).as_secs_f64() * 1e3;
             pc = n;
         }
-        hc_mix_batch(gpu, k, w, ps, il, "ffn", bt)?;
+        hc_mix_batch_inner(gpu, k, w, ps, il, "ffn", bt, true)?;
         if prof {
             gpu.stream
                 .synchronize()
@@ -2121,7 +2125,11 @@ pub fn forward_chunk(
             pt[6] += n.duration_since(pc).as_secs_f64() * 1e3;
             pc = n;
         }
-        hc_combine_batch(gpu, k, w, ps, bt)?;
+        if il + 1 < a.n_layer {
+            pending_combine = true;
+        } else {
+            hc_combine_batch(gpu, k, w, ps, bt)?;
+        }
         if prof {
             gpu.stream
                 .synchronize()
@@ -2168,21 +2176,55 @@ fn hc_mix_batch(
     side: &str,
     bt: usize,
 ) -> R<()> {
+    hc_mix_batch_inner(gpu, k, w, ps, il, side, bt, false)
+}
+
+/// `combine` fuses the pending `hc_combine_batch` (res += block_out * inject)
+/// into the leading grouped norm, so the updated residual is normalized in the
+/// same pass instead of being read back by a separate kernel.
+#[allow(clippy::too_many_arguments)]
+fn hc_mix_batch_inner(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &NvWeights,
+    ps: &mut PrefillScratch,
+    il: usize,
+    side: &str,
+    bt: usize,
+    combine: bool,
+) -> R<()> {
     let a = &w.arch;
     let eps = a.rms_eps;
     let inv_hc = 1.0 / a.hc_count as f32;
     let b = format!("blk.{il}.hc_{side}_");
     let bt_u = bt as u32;
-    k.hc_grouped_norm_batch(
-        gpu,
-        &ps.res,
-        w.resident_f32(&format!("{b}norm.weight"))?,
-        &mut ps.xn,
-        a.n_embd as u32,
-        a.hc_count as u32,
-        eps,
-        bt_u,
-    )?;
+    let gamma = w.resident_f32(&format!("{b}norm.weight"))?;
+    if combine {
+        k.hc_combine_norm_batch(
+            gpu,
+            &mut ps.res,
+            &ps.block_out,
+            &ps.inject,
+            gamma,
+            &mut ps.xn,
+            a.n_embd as u32,
+            a.hc_count as u32,
+            eps,
+            inv_hc,
+            bt_u,
+        )?;
+    } else {
+        k.hc_grouped_norm_batch(
+            gpu,
+            &ps.res,
+            gamma,
+            &mut ps.xn,
+            a.n_embd as u32,
+            a.hc_count as u32,
+            eps,
+            bt_u,
+        )?;
+    }
     let col_bytes = a.hc_dim / 32 * 34;
     let dn = w.resident(&format!("{b}down_inject.weight"))?;
     // Convert xn once and reuse it for both HC down and inject projections;

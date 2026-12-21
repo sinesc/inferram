@@ -6621,6 +6621,55 @@ pub fn hc_mix_mean_batch(
     }
 }
 
+/// Fused `hc_combine` + `hc_grouped_norm`: updates the residual streams with
+/// the block output and immediately RMS-normalizes the updated rows into `xn`.
+/// Saves a full residual read and one launch between every mixer and the next
+/// HC mix.
+#[kernel]
+pub fn hc_combine_norm_batch(
+    res: &mut [f32],
+    block_out: &[f32],
+    inject: &[f32],
+    gamma: &[f32],
+    xn: &mut [f32],
+    n: u32,
+    hc_count: u32,
+    eps: f32,
+    inv_hc: f32,
+    bt: u32,
+) {
+    let gid = thread::index_1d().get();
+    let blk = gid / 256;
+    let tid = gid % 256;
+    let hc = hc_count as usize;
+    let t = blk / hc;
+    let c = blk % hc;
+    if t >= bt as usize {
+        return;
+    }
+    let n = n as usize;
+    let base = (t * hc + c) * n;
+    let gbase = c * n;
+    let w = 2.0 * (1.0 / (1.0 + (-unsafe { inject[t * hc + c] } * inv_hc).exp()));
+    let mut acc = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = unsafe { res[base + i] + block_out[t * n + i] * w };
+        unsafe { res[base + i] = v };
+        acc += v * v;
+        i += 256;
+    }
+    let sum = block_sum_256(acc);
+    let scale = 1.0 / ((sum / n as f32) + eps).sqrt();
+    i = tid;
+    while i < n {
+        unsafe {
+            xn[base + i] = res[base + i] * scale * gamma[gbase + i];
+        }
+        i += 256;
+    }
+}
+
 /// Batched `hc_combine`.
 #[kernel]
 pub fn hc_combine_batch(

@@ -117,6 +117,7 @@ pub struct NvKernels {
     hc_grouped_norm_batch: Function,
     hc_mix_mean_batch: Function,
     hc_combine_batch: Function,
+    hc_combine_norm_batch: Function,
     weighted_add_batch: Function,
     shared_add_batch: Function,
     softmax_rows: Function,
@@ -313,6 +314,7 @@ impl NvKernels {
             hc_grouped_norm_batch: resolve("hc_grouped_norm_batch")?,
             hc_mix_mean_batch: resolve("hc_mix_mean_batch")?,
             hc_combine_batch: resolve("hc_combine_batch")?,
+            hc_combine_norm_batch: resolve("hc_combine_norm_batch")?,
             weighted_add_batch: resolve("weighted_add_batch")?,
             shared_add_batch: resolve("shared_add_batch")?,
             softmax_rows: resolve("softmax_rows")?,
@@ -4368,6 +4370,71 @@ impl NvKernels {
             (&mut p_bt as *mut u32).cast(),
         ];
         self.launch(gpu, &self.hc_combine_batch, blocks, &mut params)
+    }
+
+    /// Batched prefill launcher (`hc_combine_norm_batch`): combine residual
+    /// streams and immediately RMS-normalize the updated rows into `xn`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm_batch(
+        &self,
+        gpu: &Gpu,
+        res: &mut DeviceBuffer<f32>,
+        block_out: &DeviceBuffer<f32>,
+        inject: &DeviceBuffer<f32>,
+        gamma: &DeviceBuffer<f32>,
+        xn: &mut DeviceBuffer<f32>,
+        n: u32,
+        hc_count: u32,
+        eps: f32,
+        inv_hc: f32,
+        bt: u32,
+    ) -> R<()> {
+        let (n_u, hc_u, bt_u) = (n as usize, hc_count as usize, bt as usize);
+        if bt == 0 || n == 0 || hc_count == 0 {
+            return Err(ModelError("hc_combine_norm_batch: empty shape".into()));
+        }
+        if res.len() < bt_u * hc_u * n_u
+            || block_out.len() < bt_u * n_u
+            || inject.len() < bt_u * hc_u
+            || gamma.len() < hc_u * n_u
+            || xn.len() < bt_u * hc_u * n_u
+        {
+            return Err(ModelError("hc_combine_norm_batch: bad shapes".into()));
+        }
+        let blocks = (bt_u * hc_u) as u32;
+        let mut p_res = res.cu_deviceptr();
+        let mut p_res_l = res.len();
+        let mut p_bo = block_out.cu_deviceptr();
+        let mut p_bo_l = block_out.len();
+        let mut p_inj = inject.cu_deviceptr();
+        let mut p_inj_l = inject.len();
+        let mut p_g = gamma.cu_deviceptr();
+        let mut p_gl = gamma.len();
+        let mut p_xn = xn.cu_deviceptr();
+        let mut p_xnl = xn.len();
+        let mut p_n = n;
+        let mut p_hc = hc_count;
+        let mut p_eps = eps;
+        let mut p_invhc = inv_hc;
+        let mut p_bt = bt;
+        let mut params: [*mut c_void; 15] = [
+            (&mut p_res as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_res_l as *mut usize).cast(),
+            (&mut p_bo as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_bo_l as *mut usize).cast(),
+            (&mut p_inj as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_inj_l as *mut usize).cast(),
+            (&mut p_g as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_gl as *mut usize).cast(),
+            (&mut p_xn as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xnl as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_hc as *mut u32).cast(),
+            (&mut p_eps as *mut f32).cast(),
+            (&mut p_invhc as *mut f32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.hc_combine_norm_batch, blocks, &mut params)
     }
 
     /// Batched prefill launcher (`weighted_add_batch`).

@@ -515,8 +515,15 @@ protected/scratch partition, `INFERRAM_MOE_CPU_SHARE=0`):
   prompt: hcmix_a/hcmix_f 70 -> 60.7 ms each, gdn 237 -> 233.8, moe
   415 -> ~389, chunk sum 1000 -> 949 ms, 4027 tok/s. Greedy output is
   unchanged (same GEMM math, only the conversion buffer moved).
-- Still open: fuse HC down+inject (one GEMM), HC/combine elementwise fusions,
-  and PLE overlap.
+- Fused HC combine+norm (shipped): `hc_combine_norm_batch` updates the
+  residual streams from the mixer/MoE block output and RMS-normalizes the
+  updated rows into `xn` in one CTA per residual row. Prefill defers the combine
+  into the next `hc_mix_batch_inner` (attn/ffn), except before PLE (which
+  overwrites `res`) and after the last layer. GPU0 4K prompt: hcmix_a/hcmix_f
+  become ~70 ms each including the combine, hccomb ~0 -> sum 949 -> 932 ms,
+  4087 tok/s; greedy ids match the separate-kernel path.
+- Still open: fuse HC down+inject (one GEMM), PLE overlap, and larger dense
+  fusions.
 
 ## Phase 3 - Small-batch decode and verify engine parity
 
