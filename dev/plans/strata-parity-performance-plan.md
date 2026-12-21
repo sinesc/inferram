@@ -506,8 +506,17 @@ protected/scratch partition, `INFERRAM_MOE_CPU_SHARE=0`):
   kernel/workspace setup before the first timed prompt. First-chunk
   `hcmix_a` on GPU0 dropped from 139-143 ms to 70.3 ms (steady-state cost);
   4K prompt 3378 -> 3559 tok/s before the MoE vector tuning (3665 tok/s after).
-- Still open: fuse HC down+inject (one GEMM/one activation conversion),
-  HC/combine elementwise fusions, and PLE overlap.
+- Cached BF16 activations (shipped): `PrefillScratch` has a reusable
+  `act_bf16` buffer (HC `xn` plus low-rank `lo` slices, reused on the stream by
+  later layers). `prepare_bf16_act` converts shared GEMM inputs once and
+  `q8_gemm_deq_cached` skips the duplicate f32->bf16 pass in cuBLAS paths:
+  HC down+inject share `xn`, HC up uses `lo`, GDN qkv/z/ba share `mixed`,
+  attention q/k/v share `mixed`, shared-expert gate/up share `mixed`. GPU0 4K
+  prompt: hcmix_a/hcmix_f 70 -> 60.7 ms each, gdn 237 -> 233.8, moe
+  415 -> ~389, chunk sum 1000 -> 949 ms, 4027 tok/s. Greedy output is
+  unchanged (same GEMM math, only the conversion buffer moved).
+- Still open: fuse HC down+inject (one GEMM), HC/combine elementwise fusions,
+  and PLE overlap.
 
 ## Phase 3 - Small-batch decode and verify engine parity
 

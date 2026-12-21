@@ -309,6 +309,99 @@ fn q8_gemm_deq(
     }
 }
 
+/// Dense Q8 GEMM with the activation already converted to BF16 in a separate
+/// buffer (`x_bf16_ptr`). When the cuBLAS fast path is available, only the
+/// weights need dequantizing: the duplicate f32->bf16 pass for the same input
+/// (e.g. HC down + inject) is skipped. Falls back to the regular path.
+#[allow(clippy::too_many_arguments)]
+fn q8_gemm_deq_cached(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w_ptr: cuda_core::sys::CUdeviceptr,
+    w_len: usize,
+    scratch: &mut DeviceBuffer<f32>,
+    x_bf16_ptr: cuda_core::sys::CUdeviceptr,
+    x: &DeviceBuffer<f32>,
+    out: &mut DeviceBuffer<f32>,
+    nb: u32,
+    rows: u32,
+    bt: u32,
+) -> R<()> {
+    let ru = rows as usize;
+    let nbu = nb as usize;
+    let btu = bt as usize;
+    let need_u32 = ru * nbu * 16;
+    if let Some(cb) = gpu.cublas() {
+        if btu >= 32
+            && x.len() >= btu * nbu * 32
+            && out.len() >= btu * ru
+            && need_u32 <= scratch.len()
+        {
+            k.q8_dequant_bf16_raw(
+                gpu,
+                w_ptr,
+                w_len,
+                nb,
+                rows,
+                scratch.cu_deviceptr(),
+                need_u32,
+            )?;
+            return cb.gemm_bf16(
+                btu,
+                ru,
+                nbu * 32,
+                scratch.cu_deviceptr(),
+                x_bf16_ptr,
+                out.cu_deviceptr(),
+            );
+        }
+    }
+    q8_gemm_deq(gpu, k, w_ptr, w_len, scratch, x, out, nb, rows, bt)
+}
+
+/// Convert `x` to BF16 into the reusable activation cache when enabled and the
+/// buffer bounds allow it. Returns true when `x_bf16` holds the converted input.
+fn prepare_bf16_act(
+    gpu: &Gpu,
+    k: &NvKernels,
+    ps: &PrefillScratch,
+    x: &DeviceBuffer<f32>,
+    elems: usize,
+    enabled: bool,
+) -> R<bool> {
+    if !enabled
+        || !elems.is_multiple_of(2)
+        || x.len() < elems
+        || ps.act_bf16.len() < elems / 2
+        || gpu.cublas().is_none()
+    {
+        return Ok(false);
+    }
+    let pairs = elems / 2;
+    k.f32_to_bf16_raw(gpu, x, ps.act_bf16.cu_deviceptr(), pairs, pairs as u32)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q8_gemm_deq_maybe_cached(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w_ptr: cuda_core::sys::CUdeviceptr,
+    w_len: usize,
+    scratch: &mut DeviceBuffer<f32>,
+    x: &DeviceBuffer<f32>,
+    cached_bf16: Option<cuda_core::sys::CUdeviceptr>,
+    out: &mut DeviceBuffer<f32>,
+    nb: u32,
+    rows: u32,
+    bt: u32,
+) -> R<()> {
+    match cached_bf16 {
+        Some(ptr) => q8_gemm_deq_cached(gpu, k, w_ptr, w_len, scratch, ptr, x, out, nb, rows, bt),
+        None => q8_gemm_deq(gpu, k, w_ptr, w_len, scratch, x, out, nb, rows, bt),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn q8_gemm_deq_w(
     gpu: &Gpu,
@@ -370,6 +463,7 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + a.hc_dim                                  // res
         + a.hc_dim                                  // xn
         + a.n_embd                                  // mixed
+        + (a.hc_dim + a.hc_low_rank) / 2            // act_bf16 (u32 pairs)
         + a.hc_low_rank                             // lo
         + a.hc_dim                                  // gate
         + a.hc_count                                // inject
@@ -434,6 +528,8 @@ pub struct PrefillScratch {
     pub(crate) res: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
     mixed: DeviceBuffer<f32>,
+    /// BF16 activation cache for dense prompt GEMMs (reused on the stream).
+    act_bf16: DeviceBuffer<u32>,
     lo: DeviceBuffer<f32>,
     gate: DeviceBuffer<f32>,
     inject: DeviceBuffer<f32>,
@@ -564,6 +660,7 @@ impl PrefillScratch {
             res: alloc_f(gpu, bt * a.hc_dim)?,
             xn: alloc_f(gpu, bt * a.hc_dim)?,
             mixed: alloc_f(gpu, bt * a.n_embd)?,
+            act_bf16: alloc_u32(gpu, bt * (a.hc_dim / 2 + a.hc_low_rank / 2))?,
             lo: alloc_f(gpu, bt * a.hc_low_rank)?,
             gate: alloc_f(gpu, bt * a.hc_dim)?,
             inject: alloc_f(gpu, bt * a.hc_count)?,
@@ -1249,34 +1346,49 @@ fn verify_attn_pre(
     )?;
 
     // projections + q/k prep + KV append
-    q8_gemm_deq_w(
+    let cache_mixed = prepare_bf16_act(gpu, k, ps, &ps.mixed, bt * a.n_embd, bt >= 32)?;
+    let mixed_cached = if cache_mixed {
+        Some(ps.act_bf16.cu_deviceptr())
+    } else {
+        None
+    };
+    let wq = w.resident(&format!("{b}attn_q.weight"))?;
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
-        w.resident(&format!("{b}attn_q.weight"))?,
+        wq.cu_deviceptr(),
+        wq.len(),
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.qg,
         nb,
         (2 * a.head_dim * a.n_head) as u32,
         bt_u,
     )?;
-    q8_gemm_deq_w(
+    let wk = w.resident(&format!("{b}attn_k.weight"))?;
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
-        w.resident(&format!("{b}attn_k.weight"))?,
+        wk.cu_deviceptr(),
+        wk.len(),
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.kk,
         nb,
         (a.head_dim * a.n_head_kv) as u32,
         bt_u,
     )?;
-    q8_gemm_deq_w(
+    let wv = w.resident(&format!("{b}attn_v.weight"))?;
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
-        w.resident(&format!("{b}attn_v.weight"))?,
+        wv.cu_deviceptr(),
+        wv.len(),
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.vv_a,
         nb,
         (a.head_dim * a.n_head_kv) as u32,
@@ -2073,31 +2185,83 @@ fn hc_mix_batch(
     )?;
     let col_bytes = a.hc_dim / 32 * 34;
     let dn = w.resident(&format!("{b}down_inject.weight"))?;
-    q8_gemm_deq(
-        gpu,
-        k,
-        dn.cu_deviceptr(),
-        a.hc_low_rank * col_bytes,
-        &mut ps.contribs,
-        &ps.xn,
-        &mut ps.lo,
-        (a.hc_dim / 32) as u32,
-        a.hc_low_rank as u32,
-        bt_u,
-    )?;
+    // Convert xn once and reuse it for both HC down and inject projections;
+    // the low-rank activation gets its own slice after silu_scaled.
+    let xn_bf16_len = bt * (a.hc_dim / 2);
+    let lo_bf16_len = bt * (a.hc_low_rank / 2);
+    let cache_bf16 = bt >= 32
+        && a.hc_dim.is_multiple_of(2)
+        && a.hc_low_rank.is_multiple_of(2)
+        && ps.act_bf16.len() >= xn_bf16_len + lo_bf16_len
+        && gpu.cublas().is_some();
+    if cache_bf16 {
+        k.f32_to_bf16_raw(
+            gpu,
+            &ps.xn,
+            ps.act_bf16.cu_deviceptr(),
+            xn_bf16_len,
+            xn_bf16_len as u32,
+        )?;
+    }
+    if cache_bf16 {
+        q8_gemm_deq_cached(
+            gpu,
+            k,
+            dn.cu_deviceptr(),
+            a.hc_low_rank * col_bytes,
+            &mut ps.contribs,
+            ps.act_bf16.cu_deviceptr(),
+            &ps.xn,
+            &mut ps.lo,
+            (a.hc_dim / 32) as u32,
+            a.hc_low_rank as u32,
+            bt_u,
+        )?;
+    } else {
+        q8_gemm_deq(
+            gpu,
+            k,
+            dn.cu_deviceptr(),
+            a.hc_low_rank * col_bytes,
+            &mut ps.contribs,
+            &ps.xn,
+            &mut ps.lo,
+            (a.hc_dim / 32) as u32,
+            a.hc_low_rank as u32,
+            bt_u,
+        )?;
+    }
     k.silu_scaled_rows(gpu, &mut ps.lo, inv_hc, a.hc_low_rank as u32, bt_u)?;
     let up = w.resident(&format!("{b}up.weight"))?;
-    q8_gemm_deq_w(
-        gpu,
-        k,
-        up,
-        &mut ps.contribs,
-        &ps.lo,
-        &mut ps.gate,
-        (a.hc_low_rank / 32) as u32,
-        a.hc_dim as u32,
-        bt_u,
-    )?;
+    if cache_bf16 {
+        let lo_bf16_ptr = ps.act_bf16.cu_deviceptr() + (xn_bf16_len * 4) as u64;
+        k.f32_to_bf16_raw(gpu, &ps.lo, lo_bf16_ptr, lo_bf16_len, lo_bf16_len as u32)?;
+        q8_gemm_deq_cached(
+            gpu,
+            k,
+            up.cu_deviceptr(),
+            up.len(),
+            &mut ps.contribs,
+            lo_bf16_ptr,
+            &ps.lo,
+            &mut ps.gate,
+            (a.hc_low_rank / 32) as u32,
+            a.hc_dim as u32,
+            bt_u,
+        )?;
+    } else {
+        q8_gemm_deq_w(
+            gpu,
+            k,
+            up,
+            &mut ps.contribs,
+            &ps.lo,
+            &mut ps.gate,
+            (a.hc_low_rank / 32) as u32,
+            a.hc_dim as u32,
+            bt_u,
+        )?;
+    }
     k.hc_mix_mean_batch(
         gpu,
         &ps.xn,
@@ -2108,18 +2272,34 @@ fn hc_mix_batch(
         inv_hc,
         bt_u,
     )?;
-    q8_gemm_deq(
-        gpu,
-        k,
-        dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
-        a.hc_count * col_bytes,
-        &mut ps.contribs,
-        &ps.xn,
-        &mut ps.inject,
-        (a.hc_dim / 32) as u32,
-        a.hc_count as u32,
-        bt_u,
-    )?;
+    if cache_bf16 {
+        q8_gemm_deq_cached(
+            gpu,
+            k,
+            dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
+            a.hc_count * col_bytes,
+            &mut ps.contribs,
+            ps.act_bf16.cu_deviceptr(),
+            &ps.xn,
+            &mut ps.inject,
+            (a.hc_dim / 32) as u32,
+            a.hc_count as u32,
+            bt_u,
+        )?;
+    } else {
+        q8_gemm_deq(
+            gpu,
+            k,
+            dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
+            a.hc_count * col_bytes,
+            &mut ps.contribs,
+            &ps.xn,
+            &mut ps.inject,
+            (a.hc_dim / 32) as u32,
+            a.hc_count as u32,
+            bt_u,
+        )?;
+    }
     Ok(())
 }
 
@@ -2168,38 +2348,47 @@ fn gdn_step_batch(
     let bt_u = bt as u32;
     let qkv_cols = 2 * a.ssm_state * a.ssm_k_heads + a.ssm_inner;
     let qkvg = w.resident(&format!("{b}attn_qkv_gate.weight"))?;
-    q8_gemm_deq(
+    let cache_mixed = prepare_bf16_act(gpu, k, ps, &ps.mixed, bt * a.n_embd, bt >= 32)?;
+    let mixed_cached = if cache_mixed {
+        Some(ps.act_bf16.cu_deviceptr())
+    } else {
+        None
+    };
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
         qkvg.cu_deviceptr(),
         qkv_cols * col_bytes,
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.qkv,
         nb,
         qkv_cols as u32,
         bt_u,
     )?;
-    q8_gemm_deq(
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
         qkvg.cu_deviceptr() + (qkv_cols as u64) * col_bytes as u64,
         a.ssm_inner * col_bytes,
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.z,
         nb,
         a.ssm_inner as u32,
         bt_u,
     )?;
     let ba = w.resident(&format!("{b}ssm_beta_alpha.weight"))?;
-    q8_gemm_deq(
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
         ba.cu_deviceptr(),
         2 * a.ssm_v_heads * col_bytes,
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.ba_raw,
         nb,
         (2 * a.ssm_v_heads) as u32,
@@ -3711,23 +3900,35 @@ fn moe_step_batch_dev(
     )?;
 
     // shared expert (overlaps the counts D2H)
-    q8_gemm_deq_w(
+    let cache_mixed = prepare_bf16_act(gpu, k, ps, &ps.mixed, bt * a.n_embd, bt >= 32)?;
+    let mixed_cached = if cache_mixed {
+        Some(ps.act_bf16.cu_deviceptr())
+    } else {
+        None
+    };
+    let wg = w.resident(&format!("{b}ffn_gate_shexp.weight"))?;
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
-        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
+        wg.cu_deviceptr(),
+        wg.len(),
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.g_sh,
         (a.n_embd / 32) as u32,
         a.n_ff_shexp as u32,
         bt_u,
     )?;
-    q8_gemm_deq_w(
+    let wu = w.resident(&format!("{b}ffn_up_shexp.weight"))?;
+    q8_gemm_deq_maybe_cached(
         gpu,
         k,
-        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
+        wu.cu_deviceptr(),
+        wu.len(),
         &mut ps.contribs,
         &ps.mixed,
+        mixed_cached,
         &mut ps.u_sh,
         (a.n_embd / 32) as u32,
         a.n_ff_shexp as u32,
