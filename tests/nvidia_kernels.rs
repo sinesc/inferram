@@ -2300,6 +2300,91 @@ fn qsa_indexer_matches_cpu() {
     eprintln!("PASS qsa_indexer_matches_cpu");
 }
 
+/// Device QSA selection vs the CPU block selector: identity prefixes, the
+/// partial-tail bias, ties, the small-nb fallback and fast-path rows, and the
+/// maximum 4096-key shared sort all must produce the exact same cell lists.
+#[test]
+fn qsa_select_batch_matches_cpu() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::qsa_select::cells_from_blocks_into;
+
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let rand = |i: usize, seed: u32| -> f32 {
+        let h = (i as u32)
+            .wrapping_mul(1103515245)
+            .wrapping_add(seed.wrapping_mul(2654435761))
+            .wrapping_add(0x9e3779b9);
+        ((h >> 8) % 2000) as f32 / 1000.0 - 1.0
+    };
+    // (width, ratio, pos0, gn, stride)
+    let cases = [
+        (20usize, 4usize, 0usize, 40usize, 10usize),
+        (2051, 4, 4096, 6, 1027),
+        (2051, 4, 16380, 2, 4096),
+    ];
+    for &(width, ratio, pos0, gn, stride) in &cases {
+        let mut scores = vec![0.0f32; gn * stride];
+        for i in 0..gn {
+            let n_cached = pos0 + i + 1;
+            let nb = n_cached.div_ceil(ratio);
+            for b in 0..nb {
+                let v = rand(i * stride + b, 7);
+                scores[i * stride + b] = if b % 7 == 3 { 0.25 } else { v };
+            }
+        }
+        let scores_dev = DeviceBuffer::from_host(&gpu.stream, &scores).expect("scores");
+        let mut cells_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, gn * width).expect("cells");
+        let mut counts_dev = DeviceBuffer::<u32>::zeroed(&gpu.stream, gn).expect("counts");
+        kernels
+            .qsa_select_batch(
+                &gpu,
+                &scores_dev,
+                &mut cells_dev,
+                &mut counts_dev,
+                pos0 as u32,
+                0,
+                gn as u32,
+                ratio as u32,
+                width as u32,
+                stride as u32,
+            )
+            .expect("qsa_select_batch");
+        let cells_gpu = cells_dev.to_host_vec(&gpu.stream).expect("cells d2h");
+        let counts_gpu = counts_dev.to_host_vec(&gpu.stream).expect("counts d2h");
+        for i in 0..gn {
+            let n_cached = pos0 + i + 1;
+            let (want_cells, want_count) = if n_cached <= width {
+                ((0..n_cached as u32).collect::<Vec<u32>>(), n_cached as u32)
+            } else {
+                let nb = n_cached.div_ceil(ratio);
+                let mut sc = scores[i * stride..i * stride + nb].to_vec();
+                if n_cached > width && n_cached % ratio != 0 {
+                    sc[nb - 1] += 1e9f32;
+                }
+                let mut sel = Vec::new();
+                let mut order = Vec::new();
+                cells_from_blocks_into(&sc, ratio, n_cached, width, &mut sel, &mut order);
+                (sel, width as u32)
+            };
+            assert_eq!(
+                counts_gpu[i], want_count,
+                "case {width}/{ratio}/{pos0} token {i} count"
+            );
+            assert_eq!(
+                &cells_gpu[i * width..i * width + want_count as usize],
+                &want_cells[..],
+                "case {width}/{ratio}/{pos0} token {i} cells"
+            );
+        }
+    }
+    eprintln!("PASS qsa_select_batch_matches_cpu");
+}
+
 /// Indices sorted by (value desc, index asc): the order selection consumes.
 fn order_desc(v: &[f32]) -> Vec<usize> {
     let mut o: Vec<usize> = (0..v.len()).collect();

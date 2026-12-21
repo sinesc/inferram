@@ -2851,149 +2851,188 @@ fn attn_step_batch(
             // at long contexts this replaces the per-token fallback that used
             // to score and wait once per token and layer.
             let group_max = (ps.qsa_scores.len() / stride).max(1).min(bt);
+            let device_select = stride <= 4096
+                && std::env::var("INFERRAM_STATS").ok().as_deref() != Some("1")
+                && std::env::var_os("INFERRAM_QSA_DUMP").is_none();
             let mut g0 = 0usize;
             while g0 < bt {
                 let gn = (bt - g0).min(group_max);
-                let _t0 = std::time::Instant::now();
-                k.indexer_score_batch(
-                    gpu,
-                    blocks,
-                    &ps.qsa_tails,
-                    &ps.idx_qn,
-                    &mut ps.qsa_scores,
-                    pos0 as u32,
-                    &ps.route_state,
-                    gn as u32,
-                    grid_x,
-                    ratio as u32,
-                    a.indexer_n_heads as u32,
-                    dim as u32,
-                    stride as u32,
-                    g0 as u32,
-                )?;
-                ts_score += _t0.elapsed().as_secs_f64() * 1e3;
-                let _t1 = std::time::Instant::now();
-                unsafe {
-                    cuda_core::memory::memcpy_dtoh_async(
-                        ps.qsa_scores_pinned.as_mut_ptr(),
-                        ps.qsa_scores.cu_deviceptr(),
-                        gn * stride * std::mem::size_of::<f32>(),
-                        gpu.stream.cu_stream(),
-                    )
-                }
-                .map_err(|e| ModelError(format!("qsa batch score d2h: {e:?}")))?;
-                ps.scores_event
-                    .record(&gpu.stream)
-                    .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
-                if async_moe {
-                    loop {
-                        if ps
-                            .scores_event
-                            .query()
-                            .map_err(|e| ModelError(format!("qsa event query: {e:?}")))?
-                        {
-                            break;
-                        }
-                        w.service_demand()?;
-                        std::hint::spin_loop();
-                    }
+                if device_select {
+                    let _t0 = std::time::Instant::now();
+                    k.indexer_score_batch(
+                        gpu,
+                        blocks,
+                        &ps.qsa_tails,
+                        &ps.idx_qn,
+                        &mut ps.qsa_scores,
+                        pos0 as u32,
+                        &ps.route_state,
+                        gn as u32,
+                        grid_x,
+                        ratio as u32,
+                        a.indexer_n_heads as u32,
+                        dim as u32,
+                        stride as u32,
+                        g0 as u32,
+                    )?;
+                    ts_score += _t0.elapsed().as_secs_f64() * 1e3;
+                    let _tsel = std::time::Instant::now();
+                    k.qsa_select_batch(
+                        gpu,
+                        &ps.qsa_scores,
+                        &mut ps.cells_rows,
+                        &mut ps.cell_counts,
+                        pos0 as u32,
+                        g0 as u32,
+                        gn as u32,
+                        ratio as u32,
+                        width as u32,
+                        stride as u32,
+                    )?;
+                    ts_host += _tsel.elapsed().as_secs_f64() * 1e3;
                 } else {
-                    wait_event(&ps.scores_event)?;
-                }
-                ts_d2h += _t1.elapsed().as_secs_f64() * 1e3;
-                let _t2 = std::time::Instant::now();
-                // apply the reference's +1e9 partial-tail bias on the host
-                {
-                    let sp = ps.qsa_scores_pinned.as_mut_slice();
-                    for i in 0..gn {
-                        let p = g0 + i;
-                        let n_cached = pos0 + p + 1;
-                        if n_cached > width && !n_cached.is_multiple_of(ratio) {
-                            let nb = n_cached.div_ceil(ratio);
-                            sp[i * stride + nb - 1] += 1e9f32;
-                        }
+                    let _t0 = std::time::Instant::now();
+                    k.indexer_score_batch(
+                        gpu,
+                        blocks,
+                        &ps.qsa_tails,
+                        &ps.idx_qn,
+                        &mut ps.qsa_scores,
+                        pos0 as u32,
+                        &ps.route_state,
+                        gn as u32,
+                        grid_x,
+                        ratio as u32,
+                        a.indexer_n_heads as u32,
+                        dim as u32,
+                        stride as u32,
+                        g0 as u32,
+                    )?;
+                    ts_score += _t0.elapsed().as_secs_f64() * 1e3;
+                    let _t1 = std::time::Instant::now();
+                    unsafe {
+                        cuda_core::memory::memcpy_dtoh_async(
+                            ps.qsa_scores_pinned.as_mut_ptr(),
+                            ps.qsa_scores.cu_deviceptr(),
+                            gn * stride * std::mem::size_of::<f32>(),
+                            gpu.stream.cu_stream(),
+                        )
                     }
-                }
-                {
-                    let scores_all = ps.qsa_scores_pinned.as_slice();
-                    let cells_all =
-                        &mut ps.cells_rows_pinned.as_mut_slice()[g0 * width..(g0 + gn) * width];
-                    let counts_all = &mut ps.cell_counts_pinned.as_mut_slice()[g0..g0 + gn];
-                    // Thread spawn costs more than the scan for small score
-                    // rows; only parallelise when there is enough work.
-                    let work = gn.saturating_mul(stride);
-                    let nthreads = if work >= 32 * 1024 {
-                        std::thread::available_parallelism()
-                            .map(|n| n.get().clamp(1, 16))
-                            .unwrap_or(4)
-                            .min(gn.max(1))
-                    } else {
-                        1
-                    };
-                    let per = gn.div_ceil(nthreads).max(1);
-                    let sel_result: R<()> = std::thread::scope(|scope| {
-                        let mut handles = Vec::new();
-                        let mut rest_cells = cells_all;
-                        let mut rest_counts = counts_all;
-                        let mut i0 = 0usize;
-                        while i0 < gn {
-                            let i1 = (i0 + per).min(gn);
-                            let n = i1 - i0;
-                            let (cell_chunk, cells_tail) = rest_cells.split_at_mut(n * width);
-                            rest_cells = cells_tail;
-                            let (count_chunk, counts_tail) = rest_counts.split_at_mut(n);
-                            rest_counts = counts_tail;
-                            handles.push(scope.spawn(move || -> R<()> {
-                                let mut sel: Vec<u32> = Vec::with_capacity(width);
-                                let mut order: Vec<u64> = Vec::new();
-                                for k in 0..n {
-                                    let i = i0 + k;
-                                    let p = g0 + i;
-                                    let n_cached = pos0 + p + 1;
-                                    let cell_row = &mut cell_chunk[k * width..(k + 1) * width];
-                                    if n_cached <= width {
-                                        for (c, v) in cell_row.iter_mut().take(n_cached).enumerate()
-                                        {
-                                            *v = c as u32;
-                                        }
-                                        count_chunk[k] = n_cached as u32;
-                                        continue;
-                                    }
-                                    let nb = n_cached.div_ceil(ratio);
-                                    let sc = &scores_all[i * stride..i * stride + nb];
-                                    qsa_select::cells_from_blocks_into(
-                                        sc, ratio, n_cached, width, &mut sel, &mut order,
-                                    );
-                                    if sel.len() != width {
-                                        return Err(ModelError(format!(
-                                            "qsa selection returned {} cells, expected {width}",
-                                            sel.len()
-                                        )));
-                                    }
-                                    forward::note_selection(sc, &sel, ratio);
-                                    qsa_select::dump_selection(pos0 + p, n_cached, sc, &sel);
-                                    cell_row.copy_from_slice(&sel);
-                                    count_chunk[k] = width as u32;
-                                }
-                                Ok(())
-                            }));
-                            i0 = i1;
+                    .map_err(|e| ModelError(format!("qsa batch score d2h: {e:?}")))?;
+                    ps.scores_event
+                        .record(&gpu.stream)
+                        .map_err(|e| ModelError(format!("qsa event record: {e:?}")))?;
+                    if async_moe {
+                        loop {
+                            if ps
+                                .scores_event
+                                .query()
+                                .map_err(|e| ModelError(format!("qsa event query: {e:?}")))?
+                            {
+                                break;
+                            }
+                            w.service_demand()?;
+                            std::hint::spin_loop();
                         }
-                        for h in handles {
-                            match h.join() {
-                                Ok(r) => r?,
-                                Err(_) => {
-                                    return Err(ModelError(
-                                        "qsa host selection thread panicked".into(),
-                                    ));
-                                }
+                    } else {
+                        wait_event(&ps.scores_event)?;
+                    }
+                    ts_d2h += _t1.elapsed().as_secs_f64() * 1e3;
+                    let _t2 = std::time::Instant::now();
+                    // apply the reference's +1e9 partial-tail bias on the host
+                    {
+                        let sp = ps.qsa_scores_pinned.as_mut_slice();
+                        for i in 0..gn {
+                            let p = g0 + i;
+                            let n_cached = pos0 + p + 1;
+                            if n_cached > width && !n_cached.is_multiple_of(ratio) {
+                                let nb = n_cached.div_ceil(ratio);
+                                sp[i * stride + nb - 1] += 1e9f32;
                             }
                         }
-                        Ok(())
-                    });
-                    sel_result?;
+                    }
+                    {
+                        let scores_all = ps.qsa_scores_pinned.as_slice();
+                        let cells_all =
+                            &mut ps.cells_rows_pinned.as_mut_slice()[g0 * width..(g0 + gn) * width];
+                        let counts_all = &mut ps.cell_counts_pinned.as_mut_slice()[g0..g0 + gn];
+                        // Thread spawn costs more than the scan for small score
+                        // rows; only parallelise when there is enough work.
+                        let work = gn.saturating_mul(stride);
+                        let nthreads = if work >= 32 * 1024 {
+                            std::thread::available_parallelism()
+                                .map(|n| n.get().clamp(1, 16))
+                                .unwrap_or(4)
+                                .min(gn.max(1))
+                        } else {
+                            1
+                        };
+                        let per = gn.div_ceil(nthreads).max(1);
+                        let sel_result: R<()> = std::thread::scope(|scope| {
+                            let mut handles = Vec::new();
+                            let mut rest_cells = cells_all;
+                            let mut rest_counts = counts_all;
+                            let mut i0 = 0usize;
+                            while i0 < gn {
+                                let i1 = (i0 + per).min(gn);
+                                let n = i1 - i0;
+                                let (cell_chunk, cells_tail) = rest_cells.split_at_mut(n * width);
+                                rest_cells = cells_tail;
+                                let (count_chunk, counts_tail) = rest_counts.split_at_mut(n);
+                                rest_counts = counts_tail;
+                                handles.push(scope.spawn(move || -> R<()> {
+                                    let mut sel: Vec<u32> = Vec::with_capacity(width);
+                                    let mut order: Vec<u64> = Vec::new();
+                                    for k in 0..n {
+                                        let i = i0 + k;
+                                        let p = g0 + i;
+                                        let n_cached = pos0 + p + 1;
+                                        let cell_row = &mut cell_chunk[k * width..(k + 1) * width];
+                                        if n_cached <= width {
+                                            for (c, v) in
+                                                cell_row.iter_mut().take(n_cached).enumerate()
+                                            {
+                                                *v = c as u32;
+                                            }
+                                            count_chunk[k] = n_cached as u32;
+                                            continue;
+                                        }
+                                        let nb = n_cached.div_ceil(ratio);
+                                        let sc = &scores_all[i * stride..i * stride + nb];
+                                        qsa_select::cells_from_blocks_into(
+                                            sc, ratio, n_cached, width, &mut sel, &mut order,
+                                        );
+                                        if sel.len() != width {
+                                            return Err(ModelError(format!(
+                                                "qsa selection returned {} cells, expected {width}",
+                                                sel.len()
+                                            )));
+                                        }
+                                        forward::note_selection(sc, &sel, ratio);
+                                        qsa_select::dump_selection(pos0 + p, n_cached, sc, &sel);
+                                        cell_row.copy_from_slice(&sel);
+                                        count_chunk[k] = width as u32;
+                                    }
+                                    Ok(())
+                                }));
+                                i0 = i1;
+                            }
+                            for h in handles {
+                                match h.join() {
+                                    Ok(r) => r?,
+                                    Err(_) => {
+                                        return Err(ModelError(
+                                            "qsa host selection thread panicked".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(())
+                        });
+                        sel_result?;
+                    }
+                    ts_host += _t2.elapsed().as_secs_f64() * 1e3;
                 }
-                ts_host += _t2.elapsed().as_secs_f64() * 1e3;
                 g0 += gn;
             }
             if prof {
@@ -3002,24 +3041,26 @@ fn attn_step_batch(
                     .map_err(|e| ModelError(format!("prof sync: {e:?}")))?;
                 tqsa += _tq.elapsed().as_secs_f64() * 1e3;
             }
-            unsafe {
-                cuda_core::memory::memcpy_htod_async(
-                    ps.cells_rows.cu_deviceptr(),
-                    ps.cells_rows_pinned.as_ptr(),
-                    bt * width * std::mem::size_of::<u32>(),
-                    gpu.stream.cu_stream(),
-                )
+            if !device_select {
+                unsafe {
+                    cuda_core::memory::memcpy_htod_async(
+                        ps.cells_rows.cu_deviceptr(),
+                        ps.cells_rows_pinned.as_ptr(),
+                        bt * width * std::mem::size_of::<u32>(),
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("qsa cells h2d: {e:?}")))?;
+                unsafe {
+                    cuda_core::memory::memcpy_htod_async(
+                        ps.cell_counts.cu_deviceptr(),
+                        ps.cell_counts_pinned.as_ptr(),
+                        bt * std::mem::size_of::<u32>(),
+                        gpu.stream.cu_stream(),
+                    )
+                }
+                .map_err(|e| ModelError(format!("qsa counts h2d: {e:?}")))?;
             }
-            .map_err(|e| ModelError(format!("qsa cells h2d: {e:?}")))?;
-            unsafe {
-                cuda_core::memory::memcpy_htod_async(
-                    ps.cell_counts.cu_deviceptr(),
-                    ps.cell_counts_pinned.as_ptr(),
-                    bt * std::mem::size_of::<u32>(),
-                    gpu.stream.cu_stream(),
-                )
-            }
-            .map_err(|e| ModelError(format!("qsa counts h2d: {e:?}")))?;
             if prof {
                 gpu.stream
                     .synchronize()

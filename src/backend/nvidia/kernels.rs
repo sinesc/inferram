@@ -76,6 +76,7 @@ pub struct NvKernels {
     indexer_ring_save_batch_state: Function,
     indexer_pool_tail_batch: Function,
     indexer_score_batch: Function,
+    qsa_select_batch: Function,
     gdn_conv: Function,
     gdn_beta_g: Function,
     gdn_recurrence: Function,
@@ -271,6 +272,7 @@ impl NvKernels {
             indexer_ring_save_batch_state: resolve("indexer_ring_save_batch_state")?,
             indexer_pool_tail_batch: resolve("indexer_pool_tail_batch")?,
             indexer_score_batch: resolve("indexer_score_batch")?,
+            qsa_select_batch: resolve("qsa_select_batch")?,
             gdn_conv: resolve("gdn_conv")?,
             gdn_beta_g: resolve("gdn_beta_g")?,
             gdn_recurrence: resolve("gdn_recurrence")?,
@@ -2662,6 +2664,73 @@ impl NvKernels {
             bt * grid_x
         };
         self.launch(gpu, &self.indexer_score_batch, blocks, &mut params)
+    }
+
+    /// Device-side QSA selection: scores rows `[gn][stride]` (already on device)
+    /// become fixed-width ascending cell rows and per-token cell counts, with
+    /// the reference partial-tail bias and exact tie ordering applied on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_select_batch(
+        &self,
+        gpu: &Gpu,
+        scores: &DeviceBuffer<f32>,
+        cells: &mut DeviceBuffer<u32>,
+        counts: &mut DeviceBuffer<u32>,
+        pos0: u32,
+        tok_start: u32,
+        gn: u32,
+        ratio: u32,
+        width: u32,
+        stride: u32,
+    ) -> R<()> {
+        if gn == 0 || ratio == 0 || width == 0 || stride == 0 {
+            return Err(ModelError("qsa_select_batch: empty shape".into()));
+        }
+        if stride as usize > 4096 {
+            return Err(ModelError(
+                "qsa_select_batch: stride exceeds shared key bound".into(),
+            ));
+        }
+        let gnu = gn as usize;
+        let tsu = tok_start as usize;
+        let w = width as usize;
+        let total = tsu
+            .checked_add(gnu)
+            .ok_or_else(|| ModelError("qsa_select_batch: token bound overflow".into()))?;
+        let cells_need = total
+            .checked_mul(w)
+            .ok_or_else(|| ModelError("qsa_select_batch: cells bound overflow".into()))?;
+        if scores.len() < gnu * stride as usize || cells.len() < cells_need || counts.len() < total
+        {
+            return Err(ModelError("qsa_select_batch: bad shapes".into()));
+        }
+        let mut p_s = scores.cu_deviceptr();
+        let mut p_sl = scores.len();
+        let mut p_c = cells.cu_deviceptr();
+        let mut p_cl = cells.len();
+        let mut p_n = counts.cu_deviceptr();
+        let mut p_nl = counts.len();
+        let mut p_pos0 = pos0;
+        let mut p_tok_start = tok_start;
+        let mut p_gn = gn;
+        let mut p_ratio = ratio;
+        let mut p_width = width;
+        let mut p_stride = stride;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_s as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sl as *mut usize).cast(),
+            (&mut p_c as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_cl as *mut usize).cast(),
+            (&mut p_n as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_nl as *mut usize).cast(),
+            (&mut p_pos0 as *mut u32).cast(),
+            (&mut p_tok_start as *mut u32).cast(),
+            (&mut p_gn as *mut u32).cast(),
+            (&mut p_ratio as *mut u32).cast(),
+            (&mut p_width as *mut u32).cast(),
+            (&mut p_stride as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.qsa_select_batch, gn, &mut params)
     }
 
     /// Score `n_blocks` pooled indexer blocks against the [n_heads][dim] query.

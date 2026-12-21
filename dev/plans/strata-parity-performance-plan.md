@@ -368,6 +368,23 @@ Target: attention + QSA <= 110 ms for a 4096-token chunk at 4K context
 (profile baseline was ~460 ms combined at 4096; ~140 ms attention at 1024 plus
 QSA host cost).
 
+Shipped: `qsa_select_batch` (phase 2.4 first step, prefill path). One CTA per
+token sorts a padded `(score_key, block_id)` u64 array in shared memory (bitonic
+over `next_pow2(nb)`, up to 4096 keys = 32 KiB) with the reference's `+1e9`
+partial-tail bias, expands the winning blocks into ascending cell ids with a
+warp-prefix-sum pass over blocks, and writes `cells_rows`/`cell_counts` directly
+on device. Identity prefixes (`n_cached <= width`) and ties match the CPU
+selector; a kernel test checks all regimes plus max 4096-key rows. Prefill no
+longer does score D2H, host top-k, or cells H2D and the attention dispatch runs
+asynchronously with no per-layer sync. When `INFERRAM_STATS=1`,
+`INFERRAM_QSA_DUMP` is set, or stride > 4096, the old host path is used (debug
+parity/traces). GPU0 4K prompt: attn+QSA 179 -> 140 ms, profile total
+1035 -> 1000 ms, greedy ids identical to the host path; nsys shows
+`qsa_select_batch` ~0.24 ms/layer, `indexer_score_batch` ~0.42 ms/layer,
+`attend_batch_tc` ~93 ms (10 layers). Still open in 2.4: multi-query attention
+tile reuse, block-id sparse cells (no expanded matrix), int8 host KV attention
+TC path.
+
 ### 2.5 Dense prompt fusions
 
 - Fuse HC down+inject+silu and gate/up+silu where still separate.
