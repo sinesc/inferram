@@ -9701,6 +9701,15 @@ fn tc_sw(row: usize, kw: usize) -> usize {
 }
 
 /// Round to nearest (ties away from zero), clamp to signed int8 range.
+const TC_MAGIC_I: i32 = 0x4B40_0000; // 1.5 * 2^23: integer dot + magic is exact float bits
+const TC_MAGIC_F: f32 = 12582912.0;
+
+/// Convert an MMA int32 dot accumulated on top of TC_MAGIC_I back to f32.
+#[device]
+fn tc_dotf(d: i32) -> f32 {
+    f32::from_bits(d as u32) - TC_MAGIC_F
+}
+
 #[device]
 fn tc_round_clamp(v: f32) -> i32 {
     let mut r = v as i32;
@@ -12185,6 +12194,7 @@ pub fn moe_gateup_silu_tc128(
     static mut SM: SharedArray<f32, 512> = SharedArray::UNINIT;
     let swg_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWG) };
     let swu_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWU) };
+    let swb_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWB) };
     let gid = thread::index_1d().get();
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
@@ -12264,10 +12274,9 @@ pub fn moe_gateup_silu_tc128(
         };
         let kw = sub * 8 + 2 * q4;
         unsafe {
-            SWG[sw32(local_row, kw)] = glo;
-            SWG[sw32(local_row, kw + 1)] = ghi;
-            SWU[sw32(local_row, kw)] = ulo;
-            SWU[sw32(local_row, kw + 1)] = uhi;
+            let pg = sw32(local_row, kw);
+            *(swg_p.add(pg) as *mut u64) = (glo as u64) | ((ghi as u64) << 32);
+            *(swu_p.add(pg) as *mut u64) = (ulo as u64) | ((uhi as u64) << 32);
             if q4 == 0 {
                 let si = sub * RPB + local_row;
                 SWSG[si] = gws;
@@ -12291,21 +12300,20 @@ pub fn moe_gateup_silu_tc128(
                 let qrow = tok * 64 + kb0 + hh;
                 let qb = qrow * 8;
                 unsafe {
-                    let mut wv = 0usize;
-                    while wv < 8 {
-                        SWB[out + wv] = q[qb + wv];
-                        wv += 1;
-                    }
-                    SX[slot * KB_STEP + hh] = qsc[qrow];
-                    SM[slot * KB_STEP + hh] = qsum[qrow];
+                    let src = q.as_ptr().add(qb) as *const U32x4;
+                    let dst = swb_p.add(out) as *mut U32x4;
+                    *dst = *src;
+                    *dst.add(1) = *src.add(1);
+                    let sx = qsc[qrow];
+                    SX[slot * KB_STEP + hh] = sx;
+                    SM[slot * KB_STEP + hh] = sx * qsum[qrow];
                 }
             } else {
                 unsafe {
-                    let mut wv = 0usize;
-                    while wv < 8 {
-                        SWB[out + wv] = 0;
-                        wv += 1;
-                    }
+                    let z = U32x4::splat(0);
+                    let dst = swb_p.add(out) as *mut U32x4;
+                    *dst = z;
+                    *dst.add(1) = z;
                     SX[slot * KB_STEP + hh] = 0.0;
                     SM[slot * KB_STEP + hh] = 0.0;
                 }
@@ -12334,60 +12342,74 @@ pub fn moe_gateup_silu_tc128(
             {
                 let so = sGA * (KB_STEP * 8) + h * 8;
                 let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
-                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
-                let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([TC_MAGIC_I; 4], ag, b) };
+                let du = unsafe { wmma::mma_m16n8k32_s32_s8([TC_MAGIC_I; 4], au, b) };
                 let sx0 = unsafe { SX[sC0A * KB_STEP + h] };
                 let sx1 = unsafe { SX[sC1A * KB_STEP + h] };
-                if is_iq {
-                    agA[0] += (dg[0] as f32) * (sw0 * sx0);
-                    agA[1] += (dg[1] as f32) * (sw0 * sx1);
-                    agA[2] += (dg[2] as f32) * (sw1 * sx0);
-                    agA[3] += (dg[3] as f32) * (sw1 * sx1);
-                    auA[0] += (du[0] as f32) * (su0 * sx0);
-                    auA[1] += (du[1] as f32) * (su0 * sx1);
-                    auA[2] += (du[2] as f32) * (su1 * sx0);
-                    auA[3] += (du[3] as f32) * (su1 * sx1);
-                } else {
+                let g00 = sw0 * sx0;
+                let g01 = sw0 * sx1;
+                let g10 = sw1 * sx0;
+                let g11 = sw1 * sx1;
+                let u00 = su0 * sx0;
+                let u01 = su0 * sx1;
+                let u10 = su1 * sx0;
+                let u11 = su1 * sx1;
+                agA[0] += g00 * tc_dotf(dg[0]);
+                agA[1] += g01 * tc_dotf(dg[1]);
+                agA[2] += g10 * tc_dotf(dg[2]);
+                agA[3] += g11 * tc_dotf(dg[3]);
+                auA[0] += u00 * tc_dotf(du[0]);
+                auA[1] += u01 * tc_dotf(du[1]);
+                auA[2] += u10 * tc_dotf(du[2]);
+                auA[3] += u11 * tc_dotf(du[3]);
+                if !is_iq {
                     let sm0 = unsafe { SM[sC0A * KB_STEP + h] };
                     let sm1 = unsafe { SM[sC1A * KB_STEP + h] };
-                    agA[0] += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
-                    agA[1] += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
-                    agA[2] += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
-                    agA[3] += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
-                    auA[0] += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
-                    auA[1] += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
-                    auA[2] += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
-                    auA[3] += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+                    agA[0] -= mg0 * sm0;
+                    agA[1] -= mg0 * sm1;
+                    agA[2] -= mg1 * sm0;
+                    agA[3] -= mg1 * sm1;
+                    auA[0] -= mu0 * sm0;
+                    auA[1] -= mu0 * sm1;
+                    auA[2] -= mu1 * sm0;
+                    auA[3] -= mu1 * sm1;
                 }
             }
             // group B
             {
                 let so = sGB * (KB_STEP * 8) + h * 8;
                 let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
-                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], ag, b) };
-                let du = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], au, b) };
+                let dg = unsafe { wmma::mma_m16n8k32_s32_s8([TC_MAGIC_I; 4], ag, b) };
+                let du = unsafe { wmma::mma_m16n8k32_s32_s8([TC_MAGIC_I; 4], au, b) };
                 let sx0 = unsafe { SX[sC0B * KB_STEP + h] };
                 let sx1 = unsafe { SX[sC1B * KB_STEP + h] };
-                if is_iq {
-                    agB[0] += (dg[0] as f32) * (sw0 * sx0);
-                    agB[1] += (dg[1] as f32) * (sw0 * sx1);
-                    agB[2] += (dg[2] as f32) * (sw1 * sx0);
-                    agB[3] += (dg[3] as f32) * (sw1 * sx1);
-                    auB[0] += (du[0] as f32) * (su0 * sx0);
-                    auB[1] += (du[1] as f32) * (su0 * sx1);
-                    auB[2] += (du[2] as f32) * (su1 * sx0);
-                    auB[3] += (du[3] as f32) * (su1 * sx1);
-                } else {
+                let g00 = sw0 * sx0;
+                let g01 = sw0 * sx1;
+                let g10 = sw1 * sx0;
+                let g11 = sw1 * sx1;
+                let u00 = su0 * sx0;
+                let u01 = su0 * sx1;
+                let u10 = su1 * sx0;
+                let u11 = su1 * sx1;
+                agB[0] += g00 * tc_dotf(dg[0]);
+                agB[1] += g01 * tc_dotf(dg[1]);
+                agB[2] += g10 * tc_dotf(dg[2]);
+                agB[3] += g11 * tc_dotf(dg[3]);
+                auB[0] += u00 * tc_dotf(du[0]);
+                auB[1] += u01 * tc_dotf(du[1]);
+                auB[2] += u10 * tc_dotf(du[2]);
+                auB[3] += u11 * tc_dotf(du[3]);
+                if !is_iq {
                     let sm0 = unsafe { SM[sC0B * KB_STEP + h] };
                     let sm1 = unsafe { SM[sC1B * KB_STEP + h] };
-                    agB[0] += sx0 * (sw0 * dg[0] as f32 - mg0 * sm0);
-                    agB[1] += sx1 * (sw0 * dg[1] as f32 - mg0 * sm1);
-                    agB[2] += sx0 * (sw1 * dg[2] as f32 - mg1 * sm0);
-                    agB[3] += sx1 * (sw1 * dg[3] as f32 - mg1 * sm1);
-                    auB[0] += sx0 * (su0 * du[0] as f32 - mu0 * sm0);
-                    auB[1] += sx1 * (su0 * du[1] as f32 - mu0 * sm1);
-                    auB[2] += sx0 * (su1 * du[2] as f32 - mu1 * sm0);
-                    auB[3] += sx1 * (su1 * du[3] as f32 - mu1 * sm1);
+                    agB[0] -= mg0 * sm0;
+                    agB[1] -= mg0 * sm1;
+                    agB[2] -= mg1 * sm0;
+                    agB[3] -= mg1 * sm1;
+                    auB[0] -= mu0 * sm0;
+                    auB[1] -= mu0 * sm1;
+                    auB[2] -= mu1 * sm0;
+                    auB[3] -= mu1 * sm1;
                 }
             }
             h += 1;
@@ -12694,6 +12716,7 @@ pub fn moe_down_tc128(
     static mut SX: SharedArray<f32, 512> = SharedArray::UNINIT;
     static mut SM: SharedArray<f32, 512> = SharedArray::UNINIT;
     let swd_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWD) };
+    let swb_p = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SWB) };
     let gid = thread::index_1d().get();
     let blk = (gid / 256) as usize;
     let tid = (gid % 256) as usize;
@@ -12756,8 +12779,8 @@ pub fn moe_down_tc128(
             let (lo, hi, ws0, ws1) = tc_decode_q6k(w, row_off, kb_row, q4);
             let kw = sub * 8 + 2 * q4;
             unsafe {
-                SWD[sw32(local_row, kw)] = lo;
-                SWD[sw32(local_row, kw + 1)] = hi;
+                let pd = sw32(local_row, kw);
+                *(swd_p.add(pd) as *mut u64) = (lo as u64) | ((hi as u64) << 32);
                 if q4 == 0 {
                     let si = sub * RPB + local_row;
                     SWS0[si] = ws0;
@@ -12768,8 +12791,8 @@ pub fn moe_down_tc128(
             let (lo, hi, ws, wm_v) = tc_decode_q5k(w, row_off, kb_row, q4);
             let kw = sub * 8 + 2 * q4;
             unsafe {
-                SWD[sw32(local_row, kw)] = lo;
-                SWD[sw32(local_row, kw + 1)] = hi;
+                let pd = sw32(local_row, kw);
+                *(swd_p.add(pd) as *mut u64) = (lo as u64) | ((hi as u64) << 32);
                 if q4 == 0 {
                     let si = sub * RPB + local_row;
                     SWS0[si] = ws;
@@ -12790,21 +12813,20 @@ pub fn moe_down_tc128(
                 let qrow = eu * 16 + kb0 + hh;
                 let qb = qrow * 8;
                 unsafe {
-                    let mut wv = 0usize;
-                    while wv < 8 {
-                        SWB[out + wv] = q[qb + wv];
-                        wv += 1;
-                    }
-                    SX[slot * KB_STEP + hh] = qsc[qrow];
-                    SM[slot * KB_STEP + hh] = qsum[qrow];
+                    let src = q.as_ptr().add(qb) as *const U32x4;
+                    let dst = swb_p.add(out) as *mut U32x4;
+                    *dst = *src;
+                    *dst.add(1) = *src.add(1);
+                    let sx = qsc[qrow];
+                    SX[slot * KB_STEP + hh] = sx;
+                    SM[slot * KB_STEP + hh] = sx * qsum[qrow];
                 }
             } else {
                 unsafe {
-                    let mut wv = 0usize;
-                    while wv < 8 {
-                        SWB[out + wv] = 0;
-                        wv += 1;
-                    }
+                    let z = U32x4::splat(0);
+                    let dst = swb_p.add(out) as *mut U32x4;
+                    *dst = z;
+                    *dst.add(1) = z;
                     SX[slot * KB_STEP + hh] = 0.0;
                     SM[slot * KB_STEP + hh] = 0.0;
                 }
@@ -12859,28 +12881,28 @@ pub fn moe_down_tc128(
                 {
                     let so = sGA * (KB_STEP * 8) + h * 8;
                     let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
-                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], a, b) };
+                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([TC_MAGIC_I; 4], a, b) };
                     let sx0 = unsafe { SX[sC0A * KB_STEP + h] };
                     let sx1 = unsafe { SX[sC1A * KB_STEP + h] };
                     let sm0 = unsafe { SM[sC0A * KB_STEP + h] };
                     let sm1 = unsafe { SM[sC1A * KB_STEP + h] };
-                    aA[0] += sx0 * (sw0 * d[0] as f32 - mg0 * sm0);
-                    aA[1] += sx1 * (sw0 * d[1] as f32 - mg0 * sm1);
-                    aA[2] += sx0 * (sw1 * d[2] as f32 - mg1 * sm0);
-                    aA[3] += sx1 * (sw1 * d[3] as f32 - mg1 * sm1);
+                    aA[0] += (sw0 * sx0) * tc_dotf(d[0]) - mg0 * sm0;
+                    aA[1] += (sw0 * sx1) * tc_dotf(d[1]) - mg0 * sm1;
+                    aA[2] += (sw1 * sx0) * tc_dotf(d[2]) - mg1 * sm0;
+                    aA[3] += (sw1 * sx1) * tc_dotf(d[3]) - mg1 * sm1;
                 }
                 {
                     let so = sGB * (KB_STEP * 8) + h * 8;
                     let b = unsafe { [SWB[so + tig], SWB[so + tig + 4]] };
-                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([0; 4], a, b) };
+                    let d = unsafe { wmma::mma_m16n8k32_s32_s8([TC_MAGIC_I; 4], a, b) };
                     let sx0 = unsafe { SX[sC0B * KB_STEP + h] };
                     let sx1 = unsafe { SX[sC1B * KB_STEP + h] };
                     let sm0 = unsafe { SM[sC0B * KB_STEP + h] };
                     let sm1 = unsafe { SM[sC1B * KB_STEP + h] };
-                    aB[0] += sx0 * (sw0 * d[0] as f32 - mg0 * sm0);
-                    aB[1] += sx1 * (sw0 * d[1] as f32 - mg0 * sm1);
-                    aB[2] += sx0 * (sw1 * d[2] as f32 - mg1 * sm0);
-                    aB[3] += sx1 * (sw1 * d[3] as f32 - mg1 * sm1);
+                    aB[0] += (sw0 * sx0) * tc_dotf(d[0]) - mg0 * sm0;
+                    aB[1] += (sw0 * sx1) * tc_dotf(d[1]) - mg0 * sm1;
+                    aB[2] += (sw1 * sx0) * tc_dotf(d[2]) - mg1 * sm0;
+                    aB[3] += (sw1 * sx1) * tc_dotf(d[3]) - mg1 * sm1;
                 }
             }
             h += 1;

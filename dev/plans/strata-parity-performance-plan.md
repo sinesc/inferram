@@ -434,6 +434,14 @@ protected/scratch partition, `INFERRAM_MOE_CPU_SHARE=0`):
 - Upload waits stay small (63 ms over 161 waves on the 4K chunk); protected
   slots stay 100% resident. Kernel correctness: planner + tc64/tc128 vs
   scalar differential tests pass (`rms_rel <= 5e-2`).
+- Follow-up tuning on the same kernels (GPU0, 4K prompt): the int32 MMA
+  accumulator now starts at the exact-float magic `0x4B400000` so each dot
+  converts with one FADD instead of I2F, and scale products are factored
+  (`p = sw*sx`, scaled activation sums staged in `SM`); activation staging
+  uses two `U32x4` copies and weight shared stores are paired 64-bit writes.
+  Registers dropped to 72 (gateup) / 64 (down); all 6 MoE kernel tests pass.
+  MoE phase 450 -> 413 ms (gateup 152.7 -> 138.8 ms + down 121.5 -> 104.4 ms
+  total across the two chunks).
 - **Not yet at the Phase 2 exit gate**: 4K is ~3.1k tok/s vs 5.5k target.
   The 503 ms MoE (target <= 300) is still instruction-issue bound: each
   tc128 K step executes ~174 instructions around 4 MMA instructions for
@@ -470,6 +478,19 @@ protected/scratch partition, `INFERRAM_MOE_CPU_SHARE=0`):
   Q8 projections (the same BF16-cuBLAS dequant path as the dense mixers).
   Next levers: fuse prep into scan or widen C, and attack dense projection
   weight dequant/GEMM cost (Phase 2.5 + packed S8).
+
+2.5 Dense warmup (shipped early; fusions still open):
+
+- `PrefillScratch::new` calls `warm_cublas` at session creation for batches
+  >= 512: runs each of the 12 distinct dense Q8-projection shapes (HC
+  down/up/inject, GDN qkv/z/ba/out, attention q/k/v/o, shared expert
+  gate/up/down) through `gemm_bf16` once using the already-zeroed scratch
+  buffers as dummy operands and synchronizes. This pays cuBLAS's first-call
+  kernel/workspace setup before the first timed prompt. First-chunk
+  `hcmix_a` on GPU0 dropped from 139-143 ms to 70.3 ms (steady-state cost);
+  4K prompt 3378 -> 3559 tok/s before the MoE vector tuning (3665 tok/s after).
+- Still open: fuse HC down+inject (one GEMM/one activation conversion),
+  HC/combine elementwise fusions, and PLE overlap.
 
 ## Phase 3 - Small-batch decode and verify engine parity
 

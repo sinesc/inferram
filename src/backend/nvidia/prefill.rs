@@ -558,7 +558,7 @@ impl PrefillScratch {
         let host_bt = bt.min(MOE_CPU_SHARE_MAX_BT);
         let host_tile_elems = host_bt * a.n_expert_used * MOE_PREFILL_TILE_TC;
         let tiles_elems = host_tile_elems.max(planner_elems).max(1);
-        Ok(PrefillScratch {
+        let ps = PrefillScratch {
             bt,
             x: alloc_f(gpu, bt * a.n_embd)?,
             res: alloc_f(gpu, bt * a.hc_dim)?,
@@ -679,7 +679,52 @@ impl PrefillScratch {
                     .map_err(|e| ModelError(format!("prefill event: {e:?}")))?,
                 pending: false,
             }),
-        })
+        };
+        ps.warm_cublas(a, gpu)?;
+        Ok(ps)
+    }
+
+    /// Pay cuBLAS's first-call kernel/workspace setup before the first timed
+    /// prompt (phase 2.5). The dense prompt GEMMs all go through gemm_bf16;
+    /// running each distinct (rows, k) shape once at this session's batch
+    /// size removes the ~70 ms first-chunk cliff. Uses the already-zeroed
+    /// bf16/f32 scratch buffers as dummy operands; skipped for small batches
+    /// whose scratch is smaller than the weight bf16 tile.
+    fn warm_cublas(&self, a: &Arch, gpu: &Gpu) -> R<()> {
+        let bt = self.bt;
+        if bt < 512 {
+            return Ok(());
+        }
+        let Some(cb) = gpu.cublas() else {
+            return Ok(());
+        };
+        let wptr = self.contribs.cu_deviceptr();
+        let xptr = self.xn.cu_deviceptr();
+        let optr = self.res.cu_deviceptr();
+        let qkv_cols = 2 * a.ssm_state * a.ssm_k_heads + a.ssm_inner;
+        let shapes = [
+            (a.hc_low_rank, a.hc_dim),
+            (a.hc_dim, a.hc_low_rank),
+            (a.hc_count, a.hc_dim),
+            (qkv_cols, a.n_embd),
+            (a.ssm_inner, a.n_embd),
+            (2 * a.ssm_v_heads, a.n_embd),
+            (a.n_embd, a.ssm_inner),
+            (2 * a.head_dim * a.n_head, a.n_embd),
+            (a.head_dim * a.n_head_kv, a.n_embd),
+            (a.n_embd, a.head_dim * a.n_head),
+            (a.n_ff_shexp, a.n_embd),
+            (a.n_embd, a.n_ff_shexp),
+        ];
+        for (rows, k) in shapes {
+            if rows == 0 || k == 0 || k % 32 != 0 {
+                continue;
+            }
+            cb.gemm_bf16(bt, rows, k, wptr, xptr, optr)?;
+        }
+        gpu.stream
+            .synchronize()
+            .map_err(|e| ModelError(format!("warm cublas sync: {e:?}")))
     }
 }
 
