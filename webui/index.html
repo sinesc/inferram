@@ -49,6 +49,8 @@
   #sidebar input[type="file"] { display: none; }
   #sidebar textarea { resize: vertical; min-height: 72px; }
   #sidebar button { width: 100%; }
+  #sidebar .btn-row { display: flex; gap: 8px; }
+  #sidebar .btn-row button { width: 50%; }
   .msg { max-width: 85%; padding: 8px 12px; border-radius: 10px; white-space: pre-wrap; word-wrap: break-word; }
   .msg.user { align-self: flex-end; background: var(--user); }
   .msg.assistant { align-self: flex-start; background: var(--assistant); border: 1px solid var(--border); }
@@ -85,7 +87,7 @@
     padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer;
   }
   button:disabled { opacity: 0.5; cursor: default; }
-  button.stop { background: #f7768e; }
+  button.stop, button.danger { background: #f7768e; }
   /* Confirmation dialog for destructive actions (Clear files). */
   #clear-overlay {
     position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
@@ -99,7 +101,6 @@
   #clear-dialog h3 { margin: 0 0 8px; font-size: 15px; }
   #clear-dialog p { margin: 0 0 16px; font-size: 13px; color: var(--dim); }
   #clear-dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
-  #clear-dialog button.danger { background: #f7768e; }
   #clear-dialog button.ghost { background: var(--border); color: var(--fg); }
 </style>
 </head>
@@ -123,17 +124,20 @@
     <label class="inline"><input id="thinking" type="checkbox" checked> thinking</label>
     <label>tool rounds<input id="max-tool-rounds" type="number" step="1" min="1" value="64"></label>
     <h2>Files</h2>
+    <div class="btn-row">
+      <button id="clear-files-btn" class="danger" type="button">Clear files</button>
+      <button id="clear-context-btn" class="danger" type="button">Clear context</button>
+    </div>
     <div id="dropzone">
       <button id="upload-btn" type="button">Upload</button>
       <input id="upload-input" type="file" multiple hidden>
       <span class="hint">or drop files here</span>
     </div>
-    <button id="download-btn" type="button">Download</button>
     <div id="file-status" class="hint"></div>
     <div id="file-tree"></div>
     </div>
     <div id="sidebar-footer">
-      <button id="clear-files-btn" type="button">Clear files</button>
+      <button id="download-btn" type="button">Download</button>
     </div>
   </aside>
 </main>
@@ -479,7 +483,8 @@ function setBusy(busy) {
   sendBtn.disabled = busy;
   stopBtn.style.display = busy ? "" : "none";
   promptEl.disabled = busy;
-  clearFilesBtn.disabled = busy; // mid-turn: the agent may write files any moment
+  clearFilesBtn.disabled = busy;   // mid-turn: the agent may write files or
+  clearContextBtn.disabled = busy; // rely on history at any moment
 }
 
 // ---------------------------------------------------------------------------
@@ -875,9 +880,11 @@ async function downloadAll() {
 downloadBtn.addEventListener("click", () => downloadAll());
 
 // ---------------------------------------------------------------------------
-// Sidebar: Clear files (pinned to the bottom, behind a confirmation dialog)
+// Sidebar: destructive clears. 'Clear files' opens a confirmation dialog;
+// 'Clear context' drops the conversation (transcript + history) immediately.
 // ---------------------------------------------------------------------------
 const clearFilesBtn = document.getElementById("clear-files-btn");
+const clearContextBtn = document.getElementById("clear-context-btn");
 const clearOverlay = document.getElementById("clear-overlay");
 
 function clearVfs() {
@@ -890,6 +897,10 @@ function openClearDialog() { clearOverlay.classList.add("open"); }
 function closeClearDialog() { clearOverlay.classList.remove("open"); }
 
 clearFilesBtn.addEventListener("click", openClearDialog);
+clearContextBtn.addEventListener("click", () => {
+  history = [];
+  transcript.textContent = "";
+});
 document.getElementById("clear-cancel").addEventListener("click", closeClearDialog);
 clearOverlay.addEventListener("click", (e) => { if (e.target === clearOverlay) closeClearDialog(); });
 document.getElementById("clear-confirm").addEventListener("click", () => {
