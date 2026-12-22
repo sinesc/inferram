@@ -558,17 +558,29 @@ async function send() {
         errorBlock(bodyEl, "tool round limit reached");
         break; // keep what we have, no further requests
       }
+      const parsedCalls = r.calls.map(c => {
+        try { return { c, args: JSON.parse(c.args || "{}"), ok: true, err: null }; }
+        catch (e) { return { c, args: null, ok: false, err: e.message }; }
+      });
       const am = { role: "assistant", content: r.content || null };
       if (r.reasoning) am.reasoning_content = r.reasoning;
-      am.tool_calls = r.calls.map(c => ({ id: c.id, type: "function",
-        function: { name: c.name, arguments: c.args } }));
+      // The server re-parses echoed tool_call arguments and rejects invalid
+      // JSON with a 400, which would end the whole turn. Calls whose
+      // arguments failed to parse are echoed as "{}"; the model still sees
+      // the failure through the tool result and can retry.
+      am.tool_calls = parsedCalls.map(p => ({ id: p.c.id, type: "function",
+        function: { name: p.c.name, arguments: p.ok ? p.c.args : "{}" } }));
       messages.push(am);
-      for (const c of r.calls) {
+      for (const p of parsedCalls) {
         let out;
-        try { out = execTool(c.name, JSON.parse(c.args || "{}")); }
-        catch (e) { out = "error: " + e.message; }
-        renderToolCall(c.name, c.args, out);
-        messages.push({ role: "tool", tool_call_id: c.id, content: out });
+        if (p.ok) {
+          try { out = execTool(p.c.name, p.args); }
+          catch (e) { out = "error: " + e.message; }
+        } else {
+          out = "error: invalid tool arguments (" + p.err + "); the call was not executed";
+        }
+        renderToolCall(p.c.name, p.c.args, out);
+        messages.push({ role: "tool", tool_call_id: p.c.id, content: out });
       }
       saveVfs();
       renderTree();
