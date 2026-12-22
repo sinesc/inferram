@@ -489,6 +489,29 @@ function renderToolCall(name, args, out) {
   transcript.scrollTop = transcript.scrollHeight;
 }
 
+// A tool block that grows while the call streams in (see streamRequest).
+function liveToolBlock(name) {
+  const d = document.createElement("div");
+  d.className = "tool";
+  d.dataset.streaming = "1";
+  d.textContent = "tool " + name + " ...";
+  transcript.appendChild(d);
+  transcript.scrollTop = transcript.scrollHeight;
+  return d;
+}
+function updateToolArgs(el, name, args) {
+  el.textContent = "tool " + name + " " + args;
+  transcript.scrollTop = transcript.scrollHeight;
+}
+// Complete a streamed block with the tool output; calls that never streamed
+// (e.g. replayed) get a fresh block via renderToolCall().
+function finishTool(slot, out) {
+  if (!slot.el) { renderToolCall(slot.name, slot.args, out); return; }
+  delete slot.el.dataset.streaming;
+  const shown = out.length > 400 ? out.slice(0, 400) + "..." : out;
+  slot.el.textContent = "tool " + slot.name + " " + slot.args + "\n-> " + shown;
+}
+
 // Rebuild the transcript from persisted history on page load. Tool results
 // are labelled with the call they answer (name + args from the preceding
 // assistant message), mirroring the live rendering; pure tool-call assistant
@@ -560,7 +583,7 @@ async function streamRequest(bodyEl, messages) {
   let reasoning = "";
   let finish = null;
   let error = null;
-  const calls = new Map(); // index -> {id, name, args}
+  const calls = new Map(); // index -> {id, name, args, el}
 
   const res = await fetch("/v1/chat/completions", {
     method: "POST",
@@ -596,10 +619,16 @@ async function streamRequest(bodyEl, messages) {
         const tc = choice?.delta?.tool_calls;
         if (Array.isArray(tc)) for (const c of tc) {
           let slot = calls.get(c.index);
-          if (!slot) { slot = { id: "", name: "", args: "" }; calls.set(c.index, slot); }
+          if (!slot) { slot = { id: "", name: "", args: "", el: null }; calls.set(c.index, slot); }
           if (c.id) slot.id = c.id;
-          if (c.function?.name) slot.name = c.function.name;
-          if (c.function?.arguments) slot.args += c.function.arguments;
+          if (c.function?.name) {
+            slot.name = c.function.name;
+            if (!slot.el) slot.el = liveToolBlock(slot.name);
+          }
+          if (c.function?.arguments) {
+            slot.args += c.function.arguments;
+            if (slot.el) updateToolArgs(slot.el, slot.name, slot.args);
+          }
         }
         const delta = choice?.delta?.content || "";
         const think = choice?.delta?.reasoning_content || "";
@@ -617,6 +646,10 @@ async function streamRequest(bodyEl, messages) {
     }
   }
   const sorted = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
+  // Non-tool_calls finish: the calls are discarded (truncated argument
+  // fragments may be unparseable), so their streamed blocks must not stay.
+  if (finish !== "tool_calls")
+    for (const s of calls.values()) s.el?.remove();
   return {
     content: full, reasoning, finish, error,
     calls: finish === "tool_calls" ? sorted : [],
@@ -676,7 +709,7 @@ async function send() {
         } else {
           out = "error: invalid tool arguments (" + p.err + "); the call was not executed";
         }
-        renderToolCall(p.c.name, p.c.args, out);
+        finishTool(p.c, out);
         messages.push({ role: "tool", tool_call_id: p.c.id, content: out });
       }
       saveVfs();
@@ -695,6 +728,8 @@ async function send() {
   } finally {
     setBusy(false);
     controller = null;
+    // Abort/error path: drop tool blocks that never got finalized.
+    for (const el of transcript.querySelectorAll(".tool[data-streaming]")) el.remove();
     renderTree();
   }
 }
