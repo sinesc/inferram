@@ -92,6 +92,7 @@
     <label>top-k<input id="top-k" type="number" step="1" min="0" value="20"></label>
     <label>max tokens<input id="max-tokens" type="number" step="8" min="1" max="131072" value="32768"></label>
     <label class="inline"><input id="thinking" type="checkbox" checked> thinking</label>
+    <label>tool rounds<input id="max-tool-rounds" type="number" step="1" min="1" value="64"></label>
     <h2>Files</h2>
     <div id="dropzone">
       <button id="upload-btn" type="button">Upload</button>
@@ -526,7 +527,11 @@ async function streamRequest(bodyEl, messages) {
   };
 }
 
-const MAX_TOOL_ROUNDS = 8;
+// Per-user-message cap on agent tool rounds, user-configurable in the sidebar.
+function toolRoundLimit() {
+  const n = parseInt(document.getElementById("max-tool-rounds").value, 10);
+  return Number.isFinite(n) && n >= 1 ? n : 64;
+}
 
 async function send() {
   const text = promptEl.value.trim();
@@ -535,6 +540,7 @@ async function send() {
   addMsg("user", text);
   history.push({ role: "user", content: text });
   const messages = buildMessages();
+  const maxRounds = toolRoundLimit();
   let bodyEl = addMsg("assistant", "");
   setBusy(true);
   controller = new AbortController();
@@ -548,7 +554,7 @@ async function send() {
         messages.push(am);
         break;
       }
-      if (round >= MAX_TOOL_ROUNDS) {
+      if (round >= maxRounds) {
         errorBlock(bodyEl, "tool round limit reached");
         break; // keep what we have, no further requests
       }
