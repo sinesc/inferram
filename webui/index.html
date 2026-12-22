@@ -374,7 +374,7 @@ const TOOLS = [
     description: "Read a text file's content. Binary files return an error.",
     parameters: { type: "object", properties: { path: PATH_ARG }, required: ["path"] } } },
   { type: "function", function: { name: "write",
-    description: "Write (create/overwrite) a text file. Missing parent directories are created. uploads/ is read-only for you; use tmp/ for scratch.",
+    description: "Write (create/overwrite) a text file. Missing parent directories are created. uploads/ is read-only for you; use tmp/ for scratch. Prefer emitting " + "\"path\" before \"content\" so the file name appears in the UI while content streams (argument order is not enforced).",
     parameters: { type: "object", properties: { path: PATH_ARG, content: { type: "string" } }, required: ["path", "content"] } } },
   { type: "function", function: { name: "edit",
     description: "Replace text in a file. old_text must occur exactly once.",
@@ -479,12 +479,116 @@ function errorBlock(el, msg) {
   el.appendChild(d);
 }
 
+// ---------------------------------------------------------------------------
+// Human-readable rendering of (possibly partial) tool-call arguments.
+// Arguments stream as partial JSON, so a tolerant scanner decodes top-level
+// string fields as far as the text allows; keys are matched structurally
+// (top-level, in order), so a "path" literal inside streamed content cannot
+// be mistaken for the path field.
+// ---------------------------------------------------------------------------
+
+// Scan a JSON string body starting after the opening quote.
+// Returns { raw, done, next }; done=false when the closing quote has not
+// arrived yet.
+function scanStr(s, from) {
+  let k = from;
+  while (k < s.length) {
+    if (s[k] === "\\") { k += 2; continue; }
+    if (s[k] === '"') return { raw: s.slice(from, k), done: true, next: k + 1 };
+    k++;
+  }
+  return { raw: s.slice(from, k), done: false, next: s.length };
+}
+
+// Decode JSON escape sequences; a trailing incomplete escape is dropped.
+function unescStr(s) {
+  let out = "";
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k];
+    if (c !== "\\") { out += c; continue; }
+    const n = s[k + 1];
+    if (n === "n") { out += "\n"; k++; }
+    else if (n === "t") { out += "\t"; k++; }
+    else if (n === "r") { out += "\r"; k++; }
+    else if (n === '"' || n === "\\" || n === "/") { out += n; k++; }
+    else if (n === "u" && k + 6 <= s.length) {
+      out += String.fromCharCode(parseInt(s.slice(k + 2, k + 6), 16)); k += 5;
+    } else break; // incomplete escape at the end
+  }
+  return out;
+}
+
+// Tolerant parse of a partial top-level JSON object with string values.
+// Returns { key: { value, done } }; stops at the first field that cannot be
+// parsed yet (never throws).
+function parsePartialArgs(s) {
+  const f = {};
+  let i = s.indexOf("{");
+  if (i < 0) return f;
+  i++;
+  while (i < s.length) {
+    while (i < s.length && /[\s,]/.test(s[i])) i++;
+    if (i >= s.length || s[i] === "}") return f;
+    if (s[i] !== '"') return f;                 // non-string value: stop
+    const key = scanStr(s, i + 1);
+    if (!key.done) return f;
+    i = key.next;
+    while (i < s.length && /[\s:]/.test(s[i])) i++;
+    if (i >= s.length || s[i] !== '"') return f; // value not started yet
+    const val = scanStr(s, i + 1);
+    f[key.raw] = { value: unescStr(val.raw), done: val.done };
+    if (!val.done) return f;
+    i = val.next;
+  }
+  return f;
+}
+
+// Bodies longer than this show only the tail (freshest content of a
+// streaming write).
+const BODY_CAP = 1200;
+function capBody(b) { return b.length > BODY_CAP ? "..." + b.slice(-BODY_CAP) : b; }
+
+// Pretty header; null for unknown tools (raw-JSON fallback). Trailing "..."
+// marks a field that is still streaming.
+function toolHeader(name, f) {
+  const p = (k) => f[k] ? f[k].value + (f[k].done ? "" : "...") : "...";
+  switch (name) {
+    case "ls":    return "Listing " + (f.path ? p("path") : "(root)");
+    case "mkdir": return "Creating directory " + p("path");
+    case "rmdir": return "Removing directory " + p("path");
+    case "rm":    return "Deleting " + p("path");
+    case "mv":    return "Moving " + p("source") + " to " + p("destination");
+    case "read":  return "Reading " + p("path");
+    case "write": return "Writing " + p("path");
+    case "edit":  return "Editing " + p("path");
+  }
+  return null;
+}
+
+// Body text shown under the header: file content for write, replacement text
+// for edit (old_text is not shown).
+function toolBody(name, f) {
+  if (name === "write" && f.content) return f.content.value + (f.content.done ? "" : "...");
+  if (name === "edit" && f.new_text) return f.new_text.value + (f.new_text.done ? "" : "...");
+  return "";
+}
+
+// Pretty text for a finished tool block: header + capped body + result.
+// Unknown tools or unparsable args fall back to the raw JSON line.
+function formatToolBlock(name, args, out) {
+  const shown = out.length > 400 ? out.slice(0, 400) + "..." : out;
+  const f = parsePartialArgs(args);
+  const header = toolHeader(name, f);
+  if (header === null) return "tool " + name + " " + args + "\n-> " + shown;
+  const body = capBody(toolBody(name, f));
+  return header + (body ? "\n" + body : "") + "\n-> " + shown;
+}
+
 // Dimmed transcript block showing one tool call and its (truncated) result.
 function renderToolCall(name, args, out) {
   const d = document.createElement("div");
   d.className = "tool";
-  const shown = out.length > 400 ? out.slice(0, 400) + "..." : out;
-  d.textContent = "tool " + name + " " + args + "\n-> " + shown;
+  d.textContent = formatToolBlock(name, args, out);
   transcript.appendChild(d);
   transcript.scrollTop = transcript.scrollHeight;
 }
@@ -494,13 +598,20 @@ function liveToolBlock(name) {
   const d = document.createElement("div");
   d.className = "tool";
   d.dataset.streaming = "1";
-  d.textContent = "tool " + name + " ...";
+  d.textContent = name + "...";
   transcript.appendChild(d);
   transcript.scrollTop = transcript.scrollHeight;
   return d;
 }
 function updateToolArgs(el, name, args) {
-  el.textContent = "tool " + name + " " + args;
+  const f = parsePartialArgs(args);
+  const header = toolHeader(name, f);
+  if (header === null) {
+    el.textContent = "tool " + name + " " + args; // unknown tool: raw fallback
+  } else {
+    const body = capBody(toolBody(name, f));
+    el.textContent = header + (body ? "\n" + body : "");
+  }
   transcript.scrollTop = transcript.scrollHeight;
 }
 // Complete a streamed block with the tool output; calls that never streamed
@@ -508,8 +619,7 @@ function updateToolArgs(el, name, args) {
 function finishTool(slot, out) {
   if (!slot.el) { renderToolCall(slot.name, slot.args, out); return; }
   delete slot.el.dataset.streaming;
-  const shown = out.length > 400 ? out.slice(0, 400) + "..." : out;
-  slot.el.textContent = "tool " + slot.name + " " + slot.args + "\n-> " + shown;
+  slot.el.textContent = formatToolBlock(slot.name, slot.args, out);
 }
 
 // Rebuild the transcript from persisted history on page load. Tool results
