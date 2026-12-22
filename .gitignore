@@ -1,3 +1,4 @@
+/.pi/
 /target
 # nv-kernels build intermediates (the artifact/ PTX is committed; these are not)
 nv-kernels/target/
