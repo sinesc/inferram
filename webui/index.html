@@ -38,13 +38,30 @@
     border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 13px; width: 100%;
   }
   #sidebar input[type="checkbox"] { width: auto; }
+  #sidebar input[type="file"] { display: none; }
   #sidebar textarea { resize: vertical; min-height: 72px; }
+  #sidebar button { width: 100%; }
   .msg { max-width: 85%; padding: 8px 12px; border-radius: 10px; white-space: pre-wrap; word-wrap: break-word; }
   .msg.user { align-self: flex-end; background: var(--user); }
   .msg.assistant { align-self: flex-start; background: var(--assistant); border: 1px solid var(--border); }
   .msg .role { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
   .msg .think { color: var(--dim); font-style: italic; border-left: 2px solid var(--border); padding-left: 8px; margin: 4px 0; }
   .msg .err { color: #f7768e; border-left: 2px solid #f7768e; padding-left: 8px; margin: 4px 0; white-space: pre-wrap; }
+  .tool {
+    align-self: flex-start; max-width: 85%;
+    color: var(--dim); font: 12px/1.5 ui-monospace, "Cascadia Mono", monospace;
+    border-left: 2px solid var(--border); padding-left: 8px;
+    white-space: pre-wrap; word-wrap: break-word;
+  }
+  #dropzone {
+    border: 1px dashed var(--border); border-radius: 8px; padding: 8px;
+    display: flex; flex-direction: column; gap: 8px; align-items: stretch;
+  }
+  #dropzone.dragover { border-color: var(--accent); background: rgba(122, 162, 247, 0.08); }
+  .hint { color: var(--dim); font-size: 12px; }
+  #file-status.error { color: #f7768e; }
+  #file-tree { font: 12px/1.6 ui-monospace, "Cascadia Mono", monospace; }
+  #file-tree div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #controls { border-top: 1px solid var(--border); padding: 10px 16px; display: flex; gap: 8px; align-items: flex-end; }
   #prompt {
     flex: 1; background: var(--panel); color: var(--fg); border: 1px solid var(--border);
@@ -75,6 +92,15 @@
     <label>top-k<input id="top-k" type="number" step="1" min="0" value="20"></label>
     <label>max tokens<input id="max-tokens" type="number" step="8" min="1" max="131072" value="32768"></label>
     <label class="inline"><input id="thinking" type="checkbox" checked> thinking</label>
+    <h2>Files</h2>
+    <div id="dropzone">
+      <button id="upload-btn" type="button">Upload</button>
+      <input id="upload-input" type="file" multiple hidden>
+      <span class="hint">or drop files here</span>
+    </div>
+    <button id="download-btn" type="button">Download</button>
+    <div id="file-status" class="hint"></div>
+    <div id="file-tree"></div>
   </aside>
 </main>
 
@@ -98,6 +124,220 @@ let history = [];          // [{role, content}] excluding system
 let controller = null;     // AbortController for the active stream
 let generating = false;
 
+// ---------------------------------------------------------------------------
+// VFS core: a flat path -> node map persisted in localStorage.
+// Text files store UTF-8 strings; binary files store base64 with an
+// `encoding` flag. Reserved dirs /uploads and /tmp always exist.
+// ---------------------------------------------------------------------------
+const VFS_KEY = "inferram.vfs.v1";
+const RESERVED = ["/uploads", "/tmp"];
+const MAX_FILE = 4 * 1024 * 1024;
+const inUploads = p => p === "/uploads" || p.startsWith("/uploads/");
+
+function freshVfs() {
+  return { version: 1, nodes: {
+    "/": { type: "dir" }, "/uploads": { type: "dir" }, "/tmp": { type: "dir" } } };
+}
+function loadVfs() {
+  try {
+    const v = JSON.parse(localStorage.getItem(VFS_KEY));
+    if (v && v.version === 1 && v.nodes && v.nodes["/"]) return v;
+  } catch (e) { /* corrupt -> fresh */ }
+  return freshVfs();
+}
+function saveVfs() {
+  try { localStorage.setItem(VFS_KEY, JSON.stringify(vfs)); }
+  catch (e) { fileStatus("filesystem storage is full - remove files to free space", true); }
+}
+let vfs = loadVfs();
+
+function normPath(p) {
+  if (typeof p !== "string" || !p.startsWith("/")) throw new Error("path must start with '/'");
+  const parts = p.split("/").filter(s => s && s !== ".");
+  if (parts.some(s => s === "..")) throw new Error("path may not contain '..'");
+  return "/" + parts.join("/");
+}
+function isReserved(p) { return RESERVED.includes(p); }
+
+// Create all missing parent dirs of p (p itself untouched).
+function ensureParents(p) {
+  const parts = p.split("/").filter(Boolean);
+  let cur = "";
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur += "/" + parts[i];
+    const n = vfs.nodes[cur];
+    if (!n) vfs.nodes[cur] = { type: "dir" };
+    else if (n.type !== "dir") throw new Error("cannot create directory: " + cur + " is a file");
+  }
+}
+
+function fsWriteCore(p, content, encoding, allowUploads) {
+  p = normPath(p);
+  if (isReserved(p)) throw new Error("reserved path: " + p);
+  if (!allowUploads && inUploads(p))
+    throw new Error("/uploads is read-only for the agent; move files out with mv to make them part of the project tree");
+  const size = encoding === "base64" ? b64decode(content).length : new Blob([content]).size;
+  if (size > MAX_FILE) throw new Error("file exceeds the 4 MiB limit");
+  ensureParents(p);
+  vfs.nodes[p] = { type: "file", content, encoding: encoding || "utf8", size, mtime: Date.now() };
+  return "ok";
+}
+function fsWrite(p, content, encoding) { return fsWriteCore(p, content, encoding, false); }
+// Admin path: user actions (upload importer) may write into /uploads.
+function fsWriteAdmin(p, content, encoding) { return fsWriteCore(p, content, encoding, true); }
+
+function fsRead(p) {
+  p = normPath(p);
+  const n = vfs.nodes[p];
+  if (!n) throw new Error("no such file: " + p);
+  if (n.type !== "file") throw new Error("not a file: " + p);
+  if (n.encoding !== "utf8") throw new Error("binary file (" + n.size + " bytes)");
+  return n.content;
+}
+
+function fsLs(p) {
+  p = normPath(p);
+  const n = vfs.nodes[p];
+  if (!n) throw new Error("no such file or directory: " + p);
+  if (n.type === "file") return p + " (file, " + n.size + " bytes)";
+  const prefix = p === "/" ? "/" : p + "/";
+  const kids = Object.keys(vfs.nodes)
+    .filter(k => k !== p && k.startsWith(prefix) && !k.slice(prefix.length).includes("/"))
+    .sort();
+  if (kids.length === 0) return "(empty)";
+  return kids.map(k => vfs.nodes[k].type === "dir"
+    ? "d " + k.slice(prefix.length) + "/"
+    : "f " + k.slice(prefix.length) + " (" + vfs.nodes[k].size + " bytes)").join("\n");
+}
+
+function fsMv(src, dst) {
+  src = normPath(src); dst = normPath(dst);
+  if (!vfs.nodes[src]) throw new Error("no such file or directory: " + src);
+  if (isReserved(src) || isReserved(dst)) throw new Error("reserved path: " + src + " -> " + dst);
+  if (inUploads(dst)) throw new Error("cannot move into /uploads");
+  if (vfs.nodes[dst]) throw new Error("destination exists: " + dst);
+  if (dst === src || dst.startsWith(src + "/")) throw new Error("cannot move a directory into itself");
+  for (const k of Object.keys(vfs.nodes)) {
+    if (k === src || k.startsWith(src + "/")) {
+      vfs.nodes[dst + k.slice(src.length)] = vfs.nodes[k];
+      delete vfs.nodes[k];
+    }
+  }
+  return "ok";
+}
+
+function fsRm(p) {
+  p = normPath(p);
+  const n = vfs.nodes[p];
+  if (!n) throw new Error("no such file: " + p);
+  if (isReserved(p)) throw new Error("reserved path: cannot remove " + p);
+  if (n.type !== "file") throw new Error("not a file (rmdir removes empty directories): " + p);
+  delete vfs.nodes[p];
+  return "ok";
+}
+
+function fsRmdir(p) {
+  p = normPath(p);
+  const n = vfs.nodes[p];
+  if (!n) throw new Error("no such directory: " + p);
+  if (isReserved(p)) throw new Error("reserved path: cannot remove " + p);
+  if (n.type !== "dir") throw new Error("not a directory: " + p);
+  if (inUploads(p)) throw new Error("/uploads is user-owned; cannot remove directories inside it");
+  const prefix = p + "/";
+  if (Object.keys(vfs.nodes).some(k => k.startsWith(prefix)))
+    throw new Error("directory not empty: " + p);
+  delete vfs.nodes[p];
+  return "ok";
+}
+
+function fsEdit(p, oldText, newText) {
+  p = normPath(p);
+  const n = vfs.nodes[p];
+  if (!n) throw new Error("no such file: " + p);
+  if (n.type !== "file") throw new Error("not a file: " + p);
+  if (n.encoding !== "utf8") throw new Error("binary file (" + n.size + " bytes)");
+  if (inUploads(p)) throw new Error("/uploads is read-only for the agent");
+  if (typeof oldText !== "string" || typeof newText !== "string")
+    throw new Error("old_text and new_text must be strings");
+  const text = n.content;
+  const i = text.indexOf(oldText);
+  if (i === -1) throw new Error("old_text not found in " + p);
+  if (text.indexOf(oldText, i + 1) !== -1) throw new Error("old_text matches multiple locations in " + p);
+  n.content = text.slice(0, i) + newText + text.slice(i + oldText.length);
+  n.size = new Blob([n.content]).size;
+  n.mtime = Date.now();
+  return "ok";
+}
+
+function b64encode(buf) {
+  let s = ""; const C = 0x8000;
+  for (let i = 0; i < buf.length; i += C)
+    s += String.fromCharCode.apply(null, buf.subarray(i, i + C));
+  return btoa(s);
+}
+function b64decode(s) {
+  const bin = atob(s); const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions sent with every chat request.
+// ---------------------------------------------------------------------------
+const TOOLS = [
+  { type: "function", function: { name: "ls",
+    description: "List the direct children of a directory, one per line.",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  { type: "function", function: { name: "mkdir",
+    description: "Create a directory. Missing parents are created.",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  { type: "function", function: { name: "rmdir",
+    description: "Remove an EMPTY directory.",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  { type: "function", function: { name: "rm",
+    description: "Remove a file (not a directory).",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  { type: "function", function: { name: "mv",
+    description: "Move/rename a file or directory (with its contents). Fails if destination exists. Files in /uploads can be moved out to make them part of the project tree; you cannot move things into /uploads.",
+    parameters: { type: "object", properties: { source: { type: "string" }, destination: { type: "string" } }, required: ["source", "destination"] } } },
+  { type: "function", function: { name: "read",
+    description: "Read a text file's content. Binary files return an error.",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  { type: "function", function: { name: "write",
+    description: "Write (create/overwrite) a text file. Missing parent directories are created. /uploads is read-only for you; use /tmp for scratch.",
+    parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } } },
+  { type: "function", function: { name: "edit",
+    description: "Replace text in a file. old_text must occur exactly once.",
+    parameters: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } } },
+];
+
+function execTool(name, args) {
+  args = args || {};
+  switch (name) {
+    case "ls": return fsLs(args.path);
+    case "mkdir": return fsMkdir(args.path);
+    case "rmdir": return fsRmdir(args.path);
+    case "rm": return fsRm(args.path);
+    case "mv": return fsMv(args.source, args.destination);
+    case "read": return fsRead(args.path);
+    case "write": return fsWrite(args.path, args.content);
+    case "edit": return fsEdit(args.path, args.old_text, args.new_text);
+    default: throw new Error("unknown tool " + name);
+  }
+}
+function fsMkdir(p) {
+  p = normPath(p);
+  if (isReserved(p)) throw new Error("reserved path: " + p);
+  if (vfs.nodes[p]) throw new Error("already exists: " + p);
+  if (inUploads(p)) throw new Error("/uploads is read-only for the agent");
+  ensureParents(p);
+  vfs.nodes[p] = { type: "dir" };
+  return "ok";
+}
+
+// ---------------------------------------------------------------------------
+// Chat rendering
+// ---------------------------------------------------------------------------
 function addMsg(role, text) {
   const div = document.createElement("div");
   div.className = "msg " + role;
@@ -169,6 +409,16 @@ function errorBlock(el, msg) {
   el.appendChild(d);
 }
 
+// Dimmed transcript block showing one tool call and its (truncated) result.
+function renderToolCall(name, args, out) {
+  const d = document.createElement("div");
+  d.className = "tool";
+  const shown = out.length > 400 ? out.slice(0, 400) + "..." : out;
+  d.textContent = "tool " + name + " " + args + "\n-> " + shown;
+  transcript.appendChild(d);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
 function setBusy(busy) {
   generating = busy;
   sendBtn.disabled = busy;
@@ -176,17 +426,27 @@ function setBusy(busy) {
   promptEl.disabled = busy;
 }
 
-async function send() {
-  const text = promptEl.value.trim();
-  if (!text || generating) return;
-  promptEl.value = "";
-  addMsg("user", text);
-  history.push({ role: "user", content: text });
+// ---------------------------------------------------------------------------
+// Agent loop
+// ---------------------------------------------------------------------------
+const VFS_NOTE = "You manage a virtual filesystem via the ls/read/write/edit/mv/rm/"
+  + "mkdir/rmdir tools. /uploads holds files the user uploaded (you may move them out, "
+  + "but not write into it); /tmp is your scratch space. /uploads and /tmp are excluded "
+  + "from the user's download.";
 
+function buildMessages() {
   const messages = [];
-  if (systemEl.value.trim()) messages.push({ role: "system", content: systemEl.value.trim() });
+  const sys = systemEl.value.trim();
+  messages.push({ role: "system", content: sys ? sys + "\n\n" + VFS_NOTE : VFS_NOTE });
   for (const m of history) messages.push(m);
+  return messages;
+}
 
+// One streamed request. Returns {content, reasoning, finish, error, calls};
+// `calls` is only committed when the stream ends with finish_reason
+// "tool_calls" (truncated calls are discarded server-side and their argument
+// fragments may be unparseable JSON).
+async function streamRequest(bodyEl, messages) {
   const reqBody = {
     messages,
     stream: true,
@@ -195,81 +455,127 @@ async function send() {
     top_k: parseInt(document.getElementById("top-k").value, 10) || 0,
     max_tokens: parseInt(document.getElementById("max-tokens").value, 10) || 32768,
     chat_template_kwargs: { enable_thinking: thinkingEl.checked },
+    tools: TOOLS,
   };
-
-  const bodyEl = addMsg("assistant", "");
-  setBusy(true);
-  controller = new AbortController();
   const t0 = performance.now();
   let tokens = 0;
   let full = "";
   let reasoning = "";
   let finish = null;
   let error = null;
+  const calls = new Map(); // index -> {id, name, args}
 
+  const res = await fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(reqBody),
+    signal: controller.signal,
+  });
+  if (!res.ok || !res.body) {
+    const err = await res.text();
+    throw new Error("HTTP " + res.status + ": " + err);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 2);
+      if (!line.startsWith("data: ")) continue;
+      const data = line.slice(6);
+      if (data === "[DONE]") continue;
+      try {
+        const chunk = JSON.parse(data);
+        if (chunk.error) {
+          error = chunk.error.message || JSON.stringify(chunk.error);
+        }
+        const choice = chunk.choices?.[0];
+        if (choice?.finish_reason) finish = choice.finish_reason;
+        const tc = choice?.delta?.tool_calls;
+        if (Array.isArray(tc)) for (const c of tc) {
+          let slot = calls.get(c.index);
+          if (!slot) { slot = { id: "", name: "", args: "" }; calls.set(c.index, slot); }
+          if (c.id) slot.id = c.id;
+          if (c.function?.name) slot.name = c.function.name;
+          if (c.function?.arguments) slot.args += c.function.arguments;
+        }
+        const delta = choice?.delta?.content || "";
+        const think = choice?.delta?.reasoning_content || "";
+        if (delta || think) {
+          full += delta;
+          reasoning += think;
+          tokens++;
+          renderAssistant(bodyEl, full, reasoning, error);
+          const dt = (performance.now() - t0) / 1000;
+          perfEl.textContent = tokens + " tokens, " + (tokens / dt).toFixed(2) + " tok/s";
+        } else if (error) {
+          renderAssistant(bodyEl, full, reasoning, error);
+        }
+      } catch (e) { /* partial line, ignore */ }
+    }
+  }
+  const sorted = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
+  return {
+    content: full, reasoning, finish, error,
+    calls: finish === "tool_calls" ? sorted : [],
+  };
+}
+
+const MAX_TOOL_ROUNDS = 8;
+
+async function send() {
+  const text = promptEl.value.trim();
+  if (!text || generating) return;
+  promptEl.value = "";
+  addMsg("user", text);
+  history.push({ role: "user", content: text });
+  const messages = buildMessages();
+  const bodyEl = addMsg("assistant", "");
+  setBusy(true);
+  controller = new AbortController();
   try {
-    const res = await fetch("/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(reqBody),
-      signal: controller.signal,
-    });
-    if (!res.ok || !res.body) {
-      const err = await res.text();
-      bodyEl.textContent = "ERROR: " + err;
-      setBusy(false);
-      return;
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1) {
-        const line = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 2);
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6);
-        if (data === "[DONE]") continue;
-        try {
-          const chunk = JSON.parse(data);
-          if (chunk.error) {
-            error = chunk.error.message || JSON.stringify(chunk.error);
-          }
-          const choice = chunk.choices?.[0];
-          if (choice?.finish_reason) finish = choice.finish_reason;
-          const delta = choice?.delta?.content || "";
-          const think = choice?.delta?.reasoning_content || "";
-          if (delta || think) {
-            full += delta;
-            reasoning += think;
-            tokens++;
-            renderAssistant(bodyEl, full, reasoning, error);
-            const dt = (performance.now() - t0) / 1000;
-            perfEl.textContent = tokens + " tokens, " + (tokens / dt).toFixed(2) + " tok/s";
-          } else if (error) {
-            renderAssistant(bodyEl, full, reasoning, error);
-          }
-        } catch (e) { /* partial line, ignore */ }
+    for (let round = 0; ; round++) {
+      const r = await streamRequest(bodyEl, messages);
+      renderAssistant(bodyEl, r.content, r.reasoning, r.error);
+      if (r.finish !== "tool_calls" || r.calls.length === 0) {
+        const am = { role: "assistant", content: r.content };
+        if (r.reasoning) am.reasoning_content = r.reasoning;
+        messages.push(am);
+        break;
       }
+      if (round >= MAX_TOOL_ROUNDS) {
+        errorBlock(bodyEl, "tool round limit reached");
+        break; // keep what we have, no further requests
+      }
+      const am = { role: "assistant", content: r.content || null };
+      if (r.reasoning) am.reasoning_content = r.reasoning;
+      am.tool_calls = r.calls.map(c => ({ id: c.id, type: "function",
+        function: { name: c.name, arguments: c.args } }));
+      messages.push(am);
+      for (const c of r.calls) {
+        let out;
+        try { out = execTool(c.name, JSON.parse(c.args || "{}")); }
+        catch (e) { out = "error: " + e.message; }
+        renderToolCall(c.name, c.args, out);
+        messages.push({ role: "tool", tool_call_id: c.id, content: out });
+      }
+      saveVfs();
+      renderTree();
+      renderAssistant(bodyEl, "", "", null); // reset for the next round's turn
     }
-    if (full || reasoning) {
-      const msg = { role: "assistant", content: full };
-      if (reasoning) msg.reasoning_content = reasoning;
-      history.push(msg);
-    }
-    if (error) renderAssistant(bodyEl, full, reasoning, error);
-    const dt = (performance.now() - t0) / 1000;
-    perfEl.textContent = tokens + " tokens in " + dt.toFixed(1) + "s (" + (tokens / dt).toFixed(2)
-      + " tok/s)" + (finish ? ", finished: " + finish : "");
+    history = messages.filter(m => m.role !== "system"); // sync on success
   } catch (e) {
-    if (e.name !== "AbortError") bodyEl.textContent += "\nERROR: " + e.message;
+    if (e.name !== "AbortError") errorBlock(bodyEl, e.message);
+    // abort or mid-loop failure: history unchanged for this turn (as before)
   } finally {
     setBusy(false);
     controller = null;
+    renderTree();
   }
 }
 
@@ -283,6 +589,209 @@ promptEl.addEventListener("keydown", (e) => {
 stopBtn.addEventListener("click", () => {
   if (controller) controller.abort();
 });
+
+// ---------------------------------------------------------------------------
+// Sidebar: Files (upload / download / read-only tree)
+// ---------------------------------------------------------------------------
+const uploadBtn = document.getElementById("upload-btn");
+const uploadInput = document.getElementById("upload-input");
+const downloadBtn = document.getElementById("download-btn");
+const dropzone = document.getElementById("dropzone");
+
+function fileStatus(msg, isError) {
+  const el = document.getElementById("file-status");
+  el.textContent = msg || "";
+  el.classList.toggle("error", !!isError);
+}
+
+function uniqueUploadName(name) {
+  if (!vfs.nodes["/uploads/" + name]) return name;
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  for (let k = 2; ; k++) {
+    const cand = stem + " (" + k + ")" + ext;
+    if (!vfs.nodes["/uploads/" + cand]) return cand;
+  }
+}
+
+async function importFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+  let ok = 0;
+  const problems = [];
+  for (const f of files) {
+    if (f.size > MAX_FILE) { problems.push(f.name + ": exceeds 4 MiB"); continue; }
+    let buf;
+    try { buf = new Uint8Array(await f.arrayBuffer()); }
+    catch (e) { problems.push(f.name + ": " + e.message); continue; }
+    let text = null;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { /* binary */ }
+    let content, encoding;
+    if (text !== null && new TextEncoder().encode(text).length === buf.length) {
+      content = text; encoding = "utf8";
+    } else {
+      content = b64encode(buf); encoding = "base64";
+    }
+    try {
+      fsWriteAdmin("/uploads/" + uniqueUploadName(f.name || "file"), content, encoding);
+      ok++;
+    } catch (e) { problems.push(f.name + ": " + e.message); }
+  }
+  saveVfs();
+  renderTree();
+  fileStatus(ok + " file" + (ok === 1 ? "" : "s") + " uploaded"
+    + (problems.length ? "; " + problems.join("; ") : ""), problems.length > 0);
+}
+
+uploadBtn.addEventListener("click", () => uploadInput.click());
+uploadInput.addEventListener("change", async () => {
+  try { await importFiles(uploadInput.files); }
+  finally { uploadInput.value = ""; }
+});
+
+dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+dropzone.addEventListener("dragenter", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+dropzone.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dropzone.classList.remove("dragover");
+  await importFiles(e.dataTransfer?.files);
+});
+// A stray drop outside the dropzone must never navigate the page away.
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => e.preventDefault());
+
+// Read-only file tree of the whole VFS (incl. /uploads and /tmp).
+function renderTree() {
+  const el = document.getElementById("file-tree");
+  el.textContent = "";
+  const rows = [];
+  function walk(dir, depth) {
+    const prefix = dir === "/" ? "/" : dir + "/";
+    const kids = Object.keys(vfs.nodes)
+      .filter(k => k !== dir && k.startsWith(prefix) && !k.slice(prefix.length).includes("/"))
+      .sort((a, b) => {
+        const ta = vfs.nodes[a].type === "dir" ? 0 : 1;
+        const tb = vfs.nodes[b].type === "dir" ? 0 : 1;
+        return ta - tb || (a < b ? -1 : a > b ? 1 : 0);
+      });
+    for (const k of kids) {
+      rows.push({ p: k, depth });
+      if (vfs.nodes[k].type === "dir") walk(k, depth + 1);
+    }
+  }
+  walk("/", 0);
+  for (const { p, depth } of rows) {
+    const d = document.createElement("div");
+    d.style.paddingLeft = (depth * 14) + "px";
+    d.textContent = vfs.nodes[p].type === "dir" ? p + "/" : p;
+    el.appendChild(d);
+  }
+}
+
+// Fallback download: a hand-rolled STORE (uncompressed) zip. No data
+// descriptors, no zip64, no compression - the localStorage quota caps total
+// size anyway. UTF-8 name flag (bit 11) is set.
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c;
+  }
+  return t;
+})();
+function crc32(u8) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function zipStore(entries) { // entries: [{name, data: Uint8Array}]
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = ((Math.max(1980, now.getFullYear()) - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  for (const e of entries) {
+    const name = enc.encode(e.name), data = e.data, crc = crc32(data);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true);
+    lh.setUint16(6, 0x0800, true);            // UTF-8 names
+    lh.setUint16(8, 0, true);                 // method 0 = STORE
+    lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
+    lh.setUint32(14, crc, true);
+    lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+    lh.setUint16(26, name.length, true);
+    parts.push(new Uint8Array(lh.buffer), name, data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true);
+    ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
+    ch.setUint16(8, 0x0800, true);
+    ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true);
+    ch.setUint32(16, crc, true);
+    ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+    ch.setUint16(28, name.length, true);
+    ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + data.length;
+  }
+  const centralSize = central.reduce((s, c) => s + c.length, 0);
+  const eocd = new DataView(new ArrayBuffer(22));
+  eocd.setUint32(0, 0x06054b50, true);
+  eocd.setUint16(8, entries.length, true); eocd.setUint16(10, entries.length, true);
+  eocd.setUint32(12, centralSize, true); eocd.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(eocd.buffer)], { type: "application/zip" });
+}
+
+async function writeEntry(rootDir, e) {
+  const parts = e.name.split("/").filter(Boolean);
+  let dir = rootDir;
+  for (let i = 0; i < parts.length - 1; i++)
+    dir = await dir.getDirectoryHandle(parts[i], { create: true });
+  const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+  const w = await fh.createWritable();
+  await w.write(e.data);
+  await w.close();
+}
+
+async function downloadAll() {
+  const entries = [];
+  for (const [p, n] of Object.entries(vfs.nodes)) {
+    if (p === "/" || p === "/uploads" || p === "/tmp"
+        || p.startsWith("/uploads/") || p.startsWith("/tmp/")) continue;
+    if (n.type === "dir") entries.push({ name: p.slice(1) + "/", data: new Uint8Array(0) });
+    else entries.push({ name: p.slice(1),
+      data: n.encoding === "base64" ? b64decode(n.content) : new TextEncoder().encode(n.content) });
+  }
+  if (entries.length === 0) { fileStatus("nothing to download (project tree is empty)", true); return; }
+  try {
+    if (window.showDirectoryPicker) {
+      const dir = await window.showDirectoryPicker({ mode: "readwrite" });
+      for (const e of entries) {
+        if (e.name.endsWith("/")) continue; // dirs are created implicitly
+        await writeEntry(dir, e);
+      }
+      fileStatus(entries.length + " entries written to the chosen folder");
+    } else {
+      const url = URL.createObjectURL(zipStore(entries));
+      const a = Object.assign(document.createElement("a"), { href: url, download: "inferram-files.zip" });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      fileStatus(entries.length + " entries zipped for download");
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") fileStatus("download failed: " + e.message, true);
+  }
+}
+downloadBtn.addEventListener("click", () => downloadAll());
+
+// Test hook for DevTools/Playwright-driven verification (no model needed).
+window.vfsTools = { exec: execTool, vfs: () => vfs, zipStore };
+
+renderTree();
 
 // model name from the server, if reachable
 fetch("/v1/models").then(r => r.json()).then(j => {
