@@ -141,11 +141,21 @@ pub struct NvKernels {
     moe_publish_batch: Function,
     moe_wait_batch: Function,
     moe_make_tiles: Function,
+    moe_make_tiles32: Function,
+    moe_make_tiles4: Function,
     moe_gateup_grouped: Function,
     moe_down_grouped: Function,
     q8_gemm: Function,
     q8_gemm_tc: Function,
     q8_dequant_bf16: Function,
+    packed_dequant_bf16: Function,
+    quant_act_s8: Function,
+    s8_gemm_small: Function,
+    s8_gemm_small2: Function,
+    s8_gemm_reduce2: Function,
+    s8_gemv2: Function,
+    s8_gemv: Function,
+    s8_gemm_reduce: Function,
     f32_to_bf16: Function,
     quant_act_rows: Function,
     quant_act_tiles: Function,
@@ -338,11 +348,21 @@ impl NvKernels {
             moe_publish_batch: resolve("moe_publish_batch")?,
             moe_wait_batch: resolve("moe_wait_batch")?,
             moe_make_tiles: resolve("moe_make_tiles")?,
+            moe_make_tiles32: resolve("moe_make_tiles32")?,
+            moe_make_tiles4: resolve("moe_make_tiles4")?,
             moe_gateup_grouped: resolve("moe_gateup_grouped")?,
             moe_down_grouped: resolve("moe_down_grouped")?,
             q8_gemm: resolve("q8_gemm")?,
             q8_gemm_tc: resolve("q8_gemm_tc")?,
             q8_dequant_bf16: resolve("q8_dequant_bf16")?,
+            packed_dequant_bf16: resolve("packed_dequant_bf16")?,
+            quant_act_s8: resolve("quant_act_s8")?,
+            s8_gemm_small: resolve("s8_gemm_small")?,
+            s8_gemm_small2: resolve("s8_gemm_small2")?,
+            s8_gemm_reduce2: resolve("s8_gemm_reduce2")?,
+            s8_gemv2: resolve("s8_gemv2")?,
+            s8_gemv: resolve("s8_gemv")?,
+            s8_gemm_reduce: resolve("s8_gemm_reduce")?,
             f32_to_bf16: resolve("f32_to_bf16")?,
             quant_act_rows: resolve("quant_act_rows")?,
             quant_act_tiles: resolve("quant_act_tiles")?,
@@ -7120,6 +7140,503 @@ impl NvKernels {
         self.launch(gpu, &self.moe_down_q6k_tc, blocks, &mut params)
     }
 
+    /// Dequantize packed int8 dense weights into row-major BF16 pairs in a raw
+    /// scratch view (capacity in u32 elements).
+    #[allow(clippy::too_many_arguments)]
+    pub fn packed_dequant_bf16_raw(
+        &self,
+        gpu: &Gpu,
+        q: &DeviceBuffer<u8>,
+        ws: &DeviceBuffer<u16>,
+        out_ptr: cuda_core::sys::CUdeviceptr,
+        out_cap_u32: usize,
+        nb: u32,
+        rows: u32,
+        kpad: u32,
+        row_off: u32,
+    ) -> R<()> {
+        let (nbu, ru) = (nb as usize, rows as usize);
+        let need_u32 = ru * nbu * 16;
+        if nb == 0
+            || rows == 0
+            || !row_off.is_multiple_of(16)
+            || q.len() < (row_off as usize / 16 + ru.div_ceil(16)) * nbu * 512
+            || ws.len() < (ru + row_off as usize) * nbu
+            || out_cap_u32 < need_u32
+            || kpad < nb * 32
+        {
+            return Err(ModelError("packed_dequant_bf16_raw: bad shapes".into()));
+        }
+        let blocks = (ru.div_ceil(16) * nbu).div_ceil(8) as u32;
+        let mut p_q = q.cu_deviceptr();
+        let mut p_ql = q.len();
+        let mut p_ws = ws.cu_deviceptr();
+        let mut p_wsl = ws.len();
+        let mut p_o = out_ptr;
+        let mut p_ol = out_cap_u32;
+        let mut p_nb = nb;
+        let mut p_r = rows;
+        let mut p_kp = kpad;
+        let mut p_ro = row_off;
+        let mut params: [*mut c_void; 10] = [
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_ws as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wsl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_r as *mut u32).cast(),
+            (&mut p_kp as *mut u32).cast(),
+            (&mut p_ro as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.packed_dequant_bf16, blocks, &mut params)
+    }
+
+    /// Quantize `n_rows` activation rows into packed int8 words and block scales.
+    pub fn quant_act_s8(
+        &self,
+        gpu: &Gpu,
+        x: &DeviceBuffer<f32>,
+        q: &mut DeviceBuffer<u32>,
+        xs: &mut DeviceBuffer<f32>,
+        n_rows: u32,
+        nb: u32,
+    ) -> R<()> {
+        if n_rows == 0 || nb == 0 {
+            return Ok(());
+        }
+        let blocks_n = n_rows as usize * nb as usize;
+        if x.len() < blocks_n * 32 || q.len() < blocks_n * 8 || xs.len() < blocks_n {
+            return Err(ModelError("quant_act_s8: bad shapes".into()));
+        }
+        let blocks = blocks_n.div_ceil(8) as u32;
+        let mut p_x = x.cu_deviceptr();
+        let mut p_xl = x.len();
+        let mut p_q = q.cu_deviceptr();
+        let mut p_ql = q.len();
+        let mut p_xs = xs.cu_deviceptr();
+        let mut p_xsl = xs.len();
+        let mut p_nr = n_rows;
+        let mut p_nb = nb;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_x as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xl as *mut usize).cast(),
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_xs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xsl as *mut usize).cast(),
+            (&mut p_nr as *mut u32).cast(),
+            (&mut p_nb as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.quant_act_s8, blocks, &mut params)
+    }
+
+    /// Choose split-K segments for `s8_gemm_small` from the row block count.
+    pub fn s8_seg(rows: usize, nb: usize) -> u32 {
+        const TARGET: usize = 64;
+        let rblocks = rows.div_ceil(128).max(1);
+        let seg = TARGET.div_ceil(rblocks);
+        seg.clamp(1, 64).min(nb.max(1)) as u32
+    }
+
+    /// Single-token packed-int8 GEMV over the packed fragment layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn s8_gemv(
+        &self,
+        gpu: &Gpu,
+        q: &DeviceBuffer<u8>,
+        ws: &DeviceBuffer<u16>,
+        row_off: usize,
+        xq: &DeviceBuffer<u32>,
+        xs: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        nb: u32,
+        rows: u32,
+    ) -> R<()> {
+        let (ru, nbu) = (rows as usize, nb as usize);
+        if rows == 0 || nb == 0 || !row_off.is_multiple_of(16) {
+            return Err(ModelError("s8_gemv: bad shape".into()));
+        }
+        let qoff = (row_off / 16) * nbu * 512;
+        let wsoff = row_off * nbu;
+        if q.len() < qoff + ru.div_ceil(16) * nbu * 512
+            || ws.len() < wsoff + ru * nbu
+            || xq.len() < nbu * 8
+            || xs.len() < nbu
+            || out.len() < ru
+        {
+            return Err(ModelError("s8_gemv: bad buffer sizes".into()));
+        }
+        let blocks = ru.div_ceil(16) as u32;
+        let mut p_q = q.cu_deviceptr() + qoff as u64;
+        let mut p_ql = q.len() - qoff;
+        let mut p_ws = ws.cu_deviceptr() + (wsoff * 2) as u64;
+        let mut p_wsl = ws.len() - wsoff;
+        let mut p_xq = xq.cu_deviceptr();
+        let mut p_xql = xq.len();
+        let mut p_xs = xs.cu_deviceptr();
+        let mut p_xsl = xs.len();
+        let mut p_o = out.cu_deviceptr();
+        let mut p_ol = out.len();
+        let mut p_nb = nb;
+        let mut p_r = rows;
+        let mut params: [*mut c_void; 12] = [
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_ws as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wsl as *mut usize).cast(),
+            (&mut p_xq as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xql as *mut usize).cast(),
+            (&mut p_xs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xsl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_r as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.s8_gemv, blocks, &mut params)
+    }
+
+    /// Packed-int8 small-batch GEMM with adaptive split-K. `part` must hold
+    /// `s8_seg(rows, nb) * bt * rows` floats; unused when seg == 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn s8_gemm_small(
+        &self,
+        gpu: &Gpu,
+        q: &DeviceBuffer<u8>,
+        ws: &DeviceBuffer<u16>,
+        row_off: usize,
+        xq: &DeviceBuffer<u32>,
+        xs: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        part: &mut DeviceBuffer<f32>,
+        kpad: u32,
+        nb: u32,
+        rows: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (ru, bu, nbu) = (rows as usize, bt as usize, nb as usize);
+        let kpu = kpad as usize;
+        if rows == 0 || bt == 0 || nb == 0 || !kpad.is_multiple_of(64) {
+            return Err(ModelError("s8_gemm_small: bad shape".into()));
+        }
+        if !row_off.is_multiple_of(16)
+            || q.len() < (row_off / 16 + ru.div_ceil(16)) * nbu * 512
+            || ws.len() < (row_off + ru) * nbu
+            || xq.len() < bu * nbu * 8
+            || xs.len() < bu * nbu
+            || out.len() < bu * ru
+        {
+            return Err(ModelError("s8_gemm_small: bad buffer sizes".into()));
+        }
+        let seg = Self::s8_seg(ru, nbu);
+        let need_part = if seg > 1 {
+            seg as usize * bu * ru
+        } else {
+            bu * ru
+        };
+        if seg > 1 && part.len() < need_part {
+            return Err(ModelError("s8_gemm_small: partial buffer too small".into()));
+        }
+        let rblocks = ru.div_ceil(128);
+        let ntiles = bu.div_ceil(8);
+        let blocks = (rblocks * ntiles * seg as usize) as u32;
+        let qoff = (row_off / 16) * nbu * 512;
+        let wsoff = row_off * nbu;
+        if qoff >= q.len() || wsoff >= ws.len() {
+            return Err(ModelError("s8_gemm_small: bad row offset".into()));
+        }
+        let _ = kpu;
+        let (p_out, p_out_l) = if seg > 1 {
+            (part.cu_deviceptr(), part.len())
+        } else {
+            (out.cu_deviceptr(), out.len())
+        };
+        let mut p_q = q.cu_deviceptr() + qoff as u64;
+        let mut p_ql = q.len() - qoff;
+        let mut p_ws = ws.cu_deviceptr() + (wsoff * 2) as u64;
+        let mut p_wsl = ws.len() - wsoff;
+        let mut p_xq = xq.cu_deviceptr();
+        let mut p_xql = xq.len();
+        let mut p_xs = xs.cu_deviceptr();
+        let mut p_xsl = xs.len();
+        let mut p_o = p_out;
+        let mut p_ol = p_out_l;
+        let mut p_kp = kpad;
+        let mut p_nb = nb;
+        let mut p_r = rows;
+        let mut p_bt = bt;
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 15] = [
+            (&mut p_q as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ql as *mut usize).cast(),
+            (&mut p_ws as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_wsl as *mut usize).cast(),
+            (&mut p_xq as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xql as *mut usize).cast(),
+            (&mut p_xs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xsl as *mut usize).cast(),
+            (&mut p_o as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ol as *mut usize).cast(),
+            (&mut p_kp as *mut u32).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_r as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.s8_gemm_small, blocks, &mut params)?;
+        if seg > 1 {
+            let reduce_blocks = (ru * bu).div_ceil(BLOCK as usize) as u32;
+            let mut p_p = part.cu_deviceptr();
+            let mut p_pl = part.len();
+            let mut p_o2 = out.cu_deviceptr();
+            let mut p_o2l = out.len();
+            let mut p_r2 = rows;
+            let mut p_bt2 = bt;
+            let mut p_seg2 = seg;
+            let mut rparams: [*mut c_void; 7] = [
+                (&mut p_p as *mut cuda_core::sys::CUdeviceptr).cast(),
+                (&mut p_pl as *mut usize).cast(),
+                (&mut p_o2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+                (&mut p_o2l as *mut usize).cast(),
+                (&mut p_r2 as *mut u32).cast(),
+                (&mut p_bt2 as *mut u32).cast(),
+                (&mut p_seg2 as *mut u32).cast(),
+            ];
+            self.launch(gpu, &self.s8_gemm_reduce, reduce_blocks, &mut rparams)?;
+        }
+        Ok(())
+    }
+
+    /// Two-segment packed-int8 GEMM sharing one quantized activation. Each
+    /// segment may use the same packed matrix (contiguous slices) or a second
+    /// matrix with identical K/nb; partials are reduced deterministically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn s8_gemm_small2(
+        &self,
+        gpu: &Gpu,
+        q1: &DeviceBuffer<u8>,
+        ws1: &DeviceBuffer<u16>,
+        row_off1: usize,
+        q2: &DeviceBuffer<u8>,
+        ws2: &DeviceBuffer<u16>,
+        row_off2: usize,
+        xq: &DeviceBuffer<u32>,
+        xs: &DeviceBuffer<f32>,
+        out1: &mut DeviceBuffer<f32>,
+        rows1: u32,
+        out2: &mut DeviceBuffer<f32>,
+        rows2: u32,
+        part: &mut DeviceBuffer<f32>,
+        nb: u32,
+        bt: u32,
+    ) -> R<()> {
+        let (r1u, r2u, bu, nbu) = (rows1 as usize, rows2 as usize, bt as usize, nb as usize);
+        if rows1 == 0 || rows2 == 0 || bt == 0 || nb == 0 {
+            return Err(ModelError("s8_gemm_small2: bad shape".into()));
+        }
+        if !row_off1.is_multiple_of(16) || !row_off2.is_multiple_of(16) {
+            return Err(ModelError("s8_gemm_small2: bad row offset".into()));
+        }
+        let qoff1 = (row_off1 / 16) * nbu * 512;
+        let wsoff1 = row_off1 * nbu;
+        let qoff2 = (row_off2 / 16) * nbu * 512;
+        let wsoff2 = row_off2 * nbu;
+        if q1.len() < qoff1 + r1u.div_ceil(16) * nbu * 512
+            || ws1.len() < wsoff1 + r1u * nbu
+            || q2.len() < qoff2 + r2u.div_ceil(16) * nbu * 512
+            || ws2.len() < wsoff2 + r2u * nbu
+            || xq.len() < bu * nbu * 8
+            || xs.len() < bu * nbu
+            || out1.len() < bu * r1u
+            || out2.len() < bu * r2u
+        {
+            return Err(ModelError("s8_gemm_small2: bad buffer sizes".into()));
+        }
+        let rb1 = r1u.div_ceil(128);
+        let rb2 = r2u.div_ceil(128);
+        let total_rb = rb1 + rb2;
+        let seg = Self::s8_seg(total_rb * 128, nbu);
+        let rows_total = r1u + r2u;
+        if seg > 1 && part.len() < seg as usize * bu * rows_total {
+            return Err(ModelError(
+                "s8_gemm_small2: partial buffer too small".into(),
+            ));
+        }
+        let ntiles = bu.div_ceil(8);
+        let blocks = (total_rb * ntiles * seg as usize) as u32;
+        let part_out = seg > 1;
+        let mut p_q1 = q1.cu_deviceptr() + qoff1 as u64;
+        let mut p_q1l = q1.len() - qoff1;
+        let mut p_ws1 = ws1.cu_deviceptr() + (wsoff1 * 2) as u64;
+        let mut p_ws1l = ws1.len() - wsoff1;
+        let mut p_q2 = q2.cu_deviceptr() + qoff2 as u64;
+        let mut p_q2l = q2.len() - qoff2;
+        let mut p_ws2 = ws2.cu_deviceptr() + (wsoff2 * 2) as u64;
+        let mut p_ws2l = ws2.len() - wsoff2;
+        let mut p_xq = xq.cu_deviceptr();
+        let mut p_xql = xq.len();
+        let mut p_xs = xs.cu_deviceptr();
+        let mut p_xsl = xs.len();
+        let (mut p_o1, mut p_o1l, mut p_o2, mut p_o2l) = if part_out {
+            (
+                part.cu_deviceptr(),
+                part.len(),
+                part.cu_deviceptr(),
+                part.len(),
+            )
+        } else {
+            (
+                out1.cu_deviceptr(),
+                out1.len(),
+                out2.cu_deviceptr(),
+                out2.len(),
+            )
+        };
+        let mut p_nb = nb;
+        let mut p_r1 = rows1;
+        let mut p_r2 = rows2;
+        let mut p_bt = bt;
+        let mut p_seg = seg;
+        let mut params: [*mut c_void; 21] = [
+            (&mut p_q1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_q1l as *mut usize).cast(),
+            (&mut p_ws1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ws1l as *mut usize).cast(),
+            (&mut p_q2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_q2l as *mut usize).cast(),
+            (&mut p_ws2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ws2l as *mut usize).cast(),
+            (&mut p_xq as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xql as *mut usize).cast(),
+            (&mut p_xs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xsl as *mut usize).cast(),
+            (&mut p_o1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o1l as *mut usize).cast(),
+            (&mut p_o2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o2l as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_r1 as *mut u32).cast(),
+            (&mut p_r2 as *mut u32).cast(),
+            (&mut p_bt as *mut u32).cast(),
+            (&mut p_seg as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.s8_gemm_small2, blocks, &mut params)?;
+        if part_out {
+            let reduce_blocks = (rows_total * bu).div_ceil(BLOCK as usize) as u32;
+            let mut p_p = part.cu_deviceptr();
+            let mut p_pl = part.len();
+            let mut p_o1r = out1.cu_deviceptr();
+            let mut p_o1rl = out1.len();
+            let mut p_o2r = out2.cu_deviceptr();
+            let mut p_o2rl = out2.len();
+            let mut p_r1r = rows1;
+            let mut p_r2r = rows2;
+            let mut p_btr = bt;
+            let mut p_segr = seg;
+            let mut rparams: [*mut c_void; 10] = [
+                (&mut p_p as *mut cuda_core::sys::CUdeviceptr).cast(),
+                (&mut p_pl as *mut usize).cast(),
+                (&mut p_o1r as *mut cuda_core::sys::CUdeviceptr).cast(),
+                (&mut p_o1rl as *mut usize).cast(),
+                (&mut p_o2r as *mut cuda_core::sys::CUdeviceptr).cast(),
+                (&mut p_o2rl as *mut usize).cast(),
+                (&mut p_r1r as *mut u32).cast(),
+                (&mut p_r2r as *mut u32).cast(),
+                (&mut p_btr as *mut u32).cast(),
+                (&mut p_segr as *mut u32).cast(),
+            ];
+            self.launch(gpu, &self.s8_gemm_reduce2, reduce_blocks, &mut rparams)?;
+        }
+        Ok(())
+    }
+
+    /// Two-segment single-token GEMV with shared quantized activation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn s8_gemv2(
+        &self,
+        gpu: &Gpu,
+        q1: &DeviceBuffer<u8>,
+        ws1: &DeviceBuffer<u16>,
+        row_off1: usize,
+        q2: &DeviceBuffer<u8>,
+        ws2: &DeviceBuffer<u16>,
+        row_off2: usize,
+        xq: &DeviceBuffer<u32>,
+        xs: &DeviceBuffer<f32>,
+        out1: &mut DeviceBuffer<f32>,
+        rows1: u32,
+        out2: &mut DeviceBuffer<f32>,
+        rows2: u32,
+        nb: u32,
+    ) -> R<()> {
+        let (r1u, r2u, nbu) = (rows1 as usize, rows2 as usize, nb as usize);
+        if rows1 == 0 || rows2 == 0 || nb == 0 {
+            return Err(ModelError("s8_gemv2: bad shape".into()));
+        }
+        if !row_off1.is_multiple_of(16) || !row_off2.is_multiple_of(16) {
+            return Err(ModelError("s8_gemv2: bad row offset".into()));
+        }
+        let qoff1 = (row_off1 / 16) * nbu * 512;
+        let wsoff1 = row_off1 * nbu;
+        let qoff2 = (row_off2 / 16) * nbu * 512;
+        let wsoff2 = row_off2 * nbu;
+        if q1.len() < qoff1 + r1u.div_ceil(16) * nbu * 512
+            || ws1.len() < wsoff1 + r1u * nbu
+            || q2.len() < qoff2 + r2u.div_ceil(16) * nbu * 512
+            || ws2.len() < wsoff2 + r2u * nbu
+            || xq.len() < nbu * 8
+            || xs.len() < nbu
+            || out1.len() < r1u
+            || out2.len() < r2u
+        {
+            return Err(ModelError("s8_gemv2: bad buffer sizes".into()));
+        }
+        let blocks = (r1u.div_ceil(16) + r2u.div_ceil(16)) as u32;
+        let mut p_q1 = q1.cu_deviceptr() + qoff1 as u64;
+        let mut p_q1l = q1.len() - qoff1;
+        let mut p_ws1 = ws1.cu_deviceptr() + (wsoff1 * 2) as u64;
+        let mut p_ws1l = ws1.len() - wsoff1;
+        let mut p_q2 = q2.cu_deviceptr() + qoff2 as u64;
+        let mut p_q2l = q2.len() - qoff2;
+        let mut p_ws2 = ws2.cu_deviceptr() + (wsoff2 * 2) as u64;
+        let mut p_ws2l = ws2.len() - wsoff2;
+        let mut p_xq = xq.cu_deviceptr();
+        let mut p_xql = xq.len();
+        let mut p_xs = xs.cu_deviceptr();
+        let mut p_xsl = xs.len();
+        let mut p_o1 = out1.cu_deviceptr();
+        let mut p_o1l = out1.len();
+        let mut p_o2 = out2.cu_deviceptr();
+        let mut p_o2l = out2.len();
+        let mut p_nb = nb;
+        let mut p_r1 = rows1;
+        let mut p_r2 = rows2;
+        let mut params: [*mut c_void; 19] = [
+            (&mut p_q1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_q1l as *mut usize).cast(),
+            (&mut p_ws1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ws1l as *mut usize).cast(),
+            (&mut p_q2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_q2l as *mut usize).cast(),
+            (&mut p_ws2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ws2l as *mut usize).cast(),
+            (&mut p_xq as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xql as *mut usize).cast(),
+            (&mut p_xs as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_xsl as *mut usize).cast(),
+            (&mut p_o1 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o1l as *mut usize).cast(),
+            (&mut p_o2 as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_o2l as *mut usize).cast(),
+            (&mut p_nb as *mut u32).cast(),
+            (&mut p_r1 as *mut u32).cast(),
+            (&mut p_r2 as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.s8_gemv2, blocks, &mut params)
+    }
+
     /// Quantize contiguous f32 rows to packed int8 words/scales/sums.
     #[allow(clippy::too_many_arguments)]
     pub fn quant_act_rows(
@@ -7346,6 +7863,84 @@ impl NvKernels {
     }
 
     /// Build fixed-width MoE tiles on device from expert-sorted `order`.
+    #[allow(clippy::too_many_arguments)]
+    /// Small verify-window width-32 tile builder (single-block sort + clear).
+    pub fn moe_make_tiles32(
+        &self,
+        gpu: &Gpu,
+        sel: &DeviceBuffer<u32>,
+        tiles: &mut DeviceBuffer<u32>,
+        meta: &mut DeviceBuffer<u32>,
+        n_entries: u32,
+        max_tiles: u32,
+    ) -> R<()> {
+        if n_entries == 0 || n_entries > 72 || max_tiles == 0 {
+            return Err(ModelError("moe_make_tiles32: bad shape".into()));
+        }
+        if sel.len() < n_entries as usize
+            || tiles.len() < max_tiles as usize * 32
+            || meta.is_empty()
+        {
+            return Err(ModelError("moe_make_tiles32: bad shapes".into()));
+        }
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sell = sel.len();
+        let mut p_t = tiles.cu_deviceptr();
+        let mut p_tl = tiles.len();
+        let mut p_m = meta.cu_deviceptr();
+        let mut p_ml = meta.len();
+        let mut p_n = n_entries;
+        let mut p_mt = max_tiles;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sell as *mut usize).cast(),
+            (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tl as *mut usize).cast(),
+            (&mut p_m as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ml as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_mt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_make_tiles32, 1, &mut params)
+    }
+
+    pub fn moe_make_tiles4(
+        &self,
+        gpu: &Gpu,
+        sel: &DeviceBuffer<u32>,
+        tiles: &mut DeviceBuffer<u32>,
+        meta: &mut DeviceBuffer<u32>,
+        n_entries: u32,
+        max_tiles: u32,
+    ) -> R<()> {
+        if n_entries == 0 || n_entries > 72 || max_tiles == 0 {
+            return Err(ModelError("moe_make_tiles4: bad shape".into()));
+        }
+        if sel.len() < n_entries as usize || tiles.len() < max_tiles as usize * 4 || meta.is_empty()
+        {
+            return Err(ModelError("moe_make_tiles4: bad shapes".into()));
+        }
+        let mut p_sel = sel.cu_deviceptr();
+        let mut p_sell = sel.len();
+        let mut p_t = tiles.cu_deviceptr();
+        let mut p_tl = tiles.len();
+        let mut p_m = meta.cu_deviceptr();
+        let mut p_ml = meta.len();
+        let mut p_n = n_entries;
+        let mut p_mt = max_tiles;
+        let mut params: [*mut c_void; 8] = [
+            (&mut p_sel as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_sell as *mut usize).cast(),
+            (&mut p_t as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_tl as *mut usize).cast(),
+            (&mut p_m as *mut cuda_core::sys::CUdeviceptr).cast(),
+            (&mut p_ml as *mut usize).cast(),
+            (&mut p_n as *mut u32).cast(),
+            (&mut p_mt as *mut u32).cast(),
+        ];
+        self.launch(gpu, &self.moe_make_tiles4, 1, &mut params)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn moe_make_tiles_width(
         &self,

@@ -361,6 +361,17 @@ const EXPERT_TENSORS: [(&str, usize); 3] = [
     ("ffn_down_exps.weight", 2),
 ];
 
+/// Packed int8 dense projection: row-major signed bytes padded to a multiple of
+/// 64 columns, plus one f16 scale per 32-column block per row.
+pub struct PackedDense {
+    pub rows: usize,
+    pub k: usize,
+    pub k_pad: usize,
+    pub nb: usize,
+    pub q: DeviceBuffer<u8>,
+    pub ws: DeviceBuffer<u16>,
+}
+
 pub struct NvWeights {
     pub arch: Arch,
     pub gpu: Arc<Gpu>,
@@ -376,6 +387,8 @@ pub struct NvWeights {
     engram: Option<GgufFile>,
     /// resident (non-expert) tensors, raw quantized bytes
     resident: HashMap<String, DeviceBuffer<u8>>,
+    /// packed int8 dense projections (phase 3); replaces their Q8_0 resident copy
+    packed: HashMap<String, PackedDense>,
     /// F32 tensors (norms, router) as f32 buffers, plus the dequantized +
     /// transposed conv weights ([kern][ch] layout the kernels expect)
     resident_f32: HashMap<String, DeviceBuffer<f32>>,
@@ -518,6 +531,7 @@ impl NvWeights {
         }
 
         let mut resident = HashMap::new();
+        let mut packed = HashMap::new();
         let mut resident_f32 = HashMap::new();
         let mut resident_bytes = 0usize;
         let mut expert_geom = Vec::with_capacity(arch.n_layer);
@@ -580,6 +594,7 @@ impl NvWeights {
                             &gpu,
                             info,
                             &mut resident,
+                            &mut packed,
                             &mut resident_f32,
                         )?;
                     }
@@ -597,8 +612,14 @@ impl NvWeights {
             "output_hc_up.weight",
         ] {
             if let Some(info) = trunk.tensor(name) {
-                resident_bytes +=
-                    Self::upload_resident(&trunk, &gpu, info, &mut resident, &mut resident_f32)?;
+                resident_bytes += Self::upload_resident(
+                    &trunk,
+                    &gpu,
+                    info,
+                    &mut resident,
+                    &mut packed,
+                    &mut resident_f32,
+                )?;
             }
         }
 
@@ -643,6 +664,7 @@ impl NvWeights {
                         &gpu,
                         info,
                         &mut resident,
+                        &mut packed,
                         &mut resident_f32,
                     )?;
                     continue;
@@ -657,13 +679,12 @@ impl NvWeights {
                     let (emb, hid) = mtp::split_eh_proj_q8_0(data, info.dtype, arch.n_embd)?;
                     let emb_name = format!("{b}nextn.fc_embedding.weight");
                     let hid_name = format!("{b}nextn.fc_hidden.weight");
-                    let emb_buf = DeviceBuffer::from_host(&gpu.stream, emb.as_slice())
-                        .map_err(|e| ModelError(format!("upload {emb_name}: {e:?}")))?;
-                    let hid_buf = DeviceBuffer::from_host(&gpu.stream, hid.as_slice())
-                        .map_err(|e| ModelError(format!("upload {hid_name}: {e:?}")))?;
-                    resident_bytes += emb.len() + hid.len();
-                    resident.insert(emb_name, emb_buf);
-                    resident.insert(hid_name, hid_buf);
+                    let emb_p = Self::pack_q8_0(&gpu, &emb, arch.n_embd, arch.n_embd)?;
+                    let hid_p = Self::pack_q8_0(&gpu, &hid, arch.n_embd, arch.n_embd)?;
+                    resident_bytes += emb_p.q.len() + emb_p.ws.len() * 2;
+                    resident_bytes += hid_p.q.len() + hid_p.ws.len() * 2;
+                    packed.insert(emb_name, emb_p);
+                    packed.insert(hid_name, hid_p);
                     continue;
                 }
                 if requant.contains(&suffix) {
@@ -682,14 +703,19 @@ impl NvWeights {
                         .tensor_data_range(info, 0, byte_size as u64)
                         .map_err(|e| ModelError(e.to_string()))?;
                     let q8 = mtp::requant_tensor_q8_0(data, info.dtype, rows, cols)?;
-                    let buf = DeviceBuffer::from_host(&gpu.stream, q8.as_slice())
-                        .map_err(|e| ModelError(format!("upload {}: {e:?}", info.name)))?;
-                    resident_bytes += q8.len();
-                    resident.insert(info.name.clone(), buf);
+                    let pk = Self::pack_q8_0(&gpu, &q8, cols, rows)?;
+                    resident_bytes += pk.q.len() + pk.ws.len() * 2;
+                    packed.insert(info.name.clone(), pk);
                     continue;
                 }
-                resident_bytes +=
-                    Self::upload_resident(&trunk, &gpu, info, &mut resident, &mut resident_f32)?;
+                resident_bytes += Self::upload_resident(
+                    &trunk,
+                    &gpu,
+                    info,
+                    &mut resident,
+                    &mut packed,
+                    &mut resident_f32,
+                )?;
             }
             let gate_name = format!("{b}ffn_gate_exps.weight");
             let up_name = format!("{b}ffn_up_exps.weight");
@@ -844,6 +870,7 @@ impl NvWeights {
             trunk,
             engram,
             resident,
+            packed,
             resident_f32,
             resident_bytes,
             expert_geom,
@@ -1423,10 +1450,7 @@ impl NvWeights {
         let scratch_target = if want <= n_used + 8 {
             want
         } else {
-            (want / 4)
-                .clamp(16, 40)
-                .max(n_used)
-                .min(want - (n_used + 8))
+            (want / 8).clamp(8, 16).max(n_used).min(want - (n_used + 8))
         };
         let prot_target = want - scratch_target;
         // Protected ids: the top-ranked profile experts of each layer. A
@@ -2432,6 +2456,12 @@ impl NvWeights {
             .ok_or_else(|| ModelError(format!("tensor {name} not resident")))
     }
 
+    pub fn packed(&self, name: &str) -> R<&PackedDense> {
+        self.packed
+            .get(name)
+            .ok_or_else(|| ModelError(format!("tensor {name} not packed")))
+    }
+
     /// Gather + dequantize PLE embedding rows (Q8_0, 128 elements = 4 blocks
     /// of 34 bytes = 136 bytes per row) from the CPU-mmap engram table into
     /// `emb` (ple_n_heads * 128 floats).
@@ -2474,6 +2504,7 @@ impl NvWeights {
         gpu: &Gpu,
         info: &crate::gguf::TensorInfo,
         resident: &mut HashMap<String, DeviceBuffer<u8>>,
+        packed: &mut HashMap<String, PackedDense>,
         resident_f32: &mut HashMap<String, DeviceBuffer<f32>>,
     ) -> R<usize> {
         let byte_size = info
@@ -2511,11 +2542,76 @@ impl NvWeights {
             let buf = DeviceBuffer::from_host(&gpu.stream, v)
                 .map_err(|e| ModelError(format!("upload {}: {e:?}", info.name)))?;
             resident_f32.insert(info.name.clone(), buf);
+        } else if info.dtype == 8 && info.name != "output.weight" && info.dims.len() == 2 {
+            let cols = info.dims[0] as usize;
+            let rows = info.dims[1] as usize;
+            let pk = Self::pack_q8_0(gpu, data, cols, rows)?;
+            let nbytes = pk.q.len() + pk.ws.len() * 2;
+            packed.insert(info.name.clone(), pk);
+            return Ok(nbytes);
         } else {
             let buf = DeviceBuffer::from_host(&gpu.stream, data)
                 .map_err(|e| ModelError(format!("upload {}: {e:?}", info.name)))?;
             resident.insert(info.name.clone(), buf);
         }
         Ok(byte_size)
+    }
+
+    /// Convert Q8_0 raw bytes (rows x cols, row-major) into packed int8 + f16
+    /// scales. The int8 payload is copied verbatim; scales move to a dense
+    /// row-major u16 array; rows are padded to a multiple of 64 columns.
+    fn pack_q8_0(gpu: &Gpu, data: &[u8], cols: usize, rows: usize) -> R<PackedDense> {
+        if cols == 0 || rows == 0 || !cols.is_multiple_of(32) {
+            return Err(ModelError(format!(
+                "pack_q8_0: bad shape rows={rows} cols={cols}"
+            )));
+        }
+        let nb = cols / 32;
+        let need = rows * nb * 34;
+        if data.len() < need {
+            return Err(ModelError(format!(
+                "pack_q8_0: need {need} bytes, have {}",
+                data.len()
+            )));
+        }
+        let k_pad = cols.next_multiple_of(64);
+        let row_groups = rows.div_ceil(16);
+        // MMA-fragment layout: per (16-row tile, K32 block) 32 lanes x 16 bytes
+        // in tc_load_a order [r0 low word, r1 low word, r0 high word, r1 high word].
+        let mut q = vec![0u8; row_groups * nb * 512];
+        let mut ws = vec![0u16; rows * nb];
+        for r in 0..rows {
+            let rsrc = r * nb * 34;
+            let tile = r / 16;
+            let local = r % 16;
+            let group = local % 8;
+            let high_row = if local >= 8 { 1usize } else { 0 };
+            for b in 0..nb {
+                let o = rsrc + b * 34;
+                ws[r * nb + b] = u16::from_le_bytes([data[o], data[o + 1]]);
+                let raw = &data[o + 2..o + 34];
+                for tig in 0..4 {
+                    let lane = group * 4 + tig;
+                    let base = ((tile * nb + b) * 32 + lane) * 16;
+                    let lo = high_row * 4;
+                    q[base + lo..base + lo + 4].copy_from_slice(&raw[tig * 4..tig * 4 + 4]);
+                    let hi = (2 + high_row) * 4;
+                    q[base + hi..base + hi + 4]
+                        .copy_from_slice(&raw[16 + tig * 4..16 + tig * 4 + 4]);
+                }
+            }
+        }
+        let q_buf = DeviceBuffer::from_host(&gpu.stream, &q)
+            .map_err(|e| ModelError(format!("packed q upload: {e:?}")))?;
+        let ws_buf = DeviceBuffer::from_host(&gpu.stream, &ws)
+            .map_err(|e| ModelError(format!("packed scale upload: {e:?}")))?;
+        Ok(PackedDense {
+            rows,
+            k: cols,
+            k_pad,
+            nb,
+            q: q_buf,
+            ws: ws_buf,
+        })
     }
 }

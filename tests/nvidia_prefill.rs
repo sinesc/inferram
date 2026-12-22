@@ -101,17 +101,61 @@ fn prefill_batch_matches_per_token_decode() {
         prompt.extend_from_slice(&base);
     }
 
-    // Reference: per-token path (`forward` with a single token at a time)
+    // one more decode step after the prompt, to check the session state is at
+    // the same position (KV/GDN/indexer/PLE all advanced by the prompt length)
+    let next_tok = 2688u32;
+
+    // Strict batching/state invariant: force the single-token path back onto
+    // the same split-K MMA kernel as small-batch prefill and require bit-equal
+    // logits for both the prompt and the following decode step.
+    struct GemvOff;
+    impl Drop for GemvOff {
+        fn drop(&mut self) {
+            std::env::remove_var("INFERRAM_S8_GEMV");
+        }
+    }
+    let _gemv_off = GemvOff;
+    std::env::set_var("INFERRAM_S8_GEMV", "0");
+    let mut s_ref = nv.new_session(512).expect("ref session");
+    let mut want_strict = Vec::new();
+    for &tok in &prompt {
+        want_strict = nv.forward(&mut *s_ref, &[tok]).expect("ref fwd");
+    }
+    let want_next_strict = nv.forward(&mut *s_ref, &[next_tok]).expect("ref decode");
+    for bs in [16usize, 7] {
+        nv.set_prefill_batch(bs);
+        let mut s = nv.new_session(512).expect("session");
+        let got = nv.forward(&mut *s, &prompt).expect("batched fwd");
+        let (maxd, eq) = compare(&got, &want_strict);
+        eprintln!(
+            "batch={bs} (MMA reference): prompt logits max|d|={maxd:.3e}, bit-equal {eq}/{}",
+            got.len()
+        );
+        assert_eq!(eq, got.len(), "batch={bs} scalar prefill not bit-equal");
+        let got_next = nv
+            .forward(&mut *s, &[next_tok])
+            .expect("decode after batch");
+        let (maxd_n, eq_n) = compare(&got_next, &want_next_strict);
+        eprintln!(
+            "batch={bs} (MMA reference): decode-after-prefill max|d|={maxd_n:.3e}, bit-equal {eq_n}/{}",
+            got_next.len()
+        );
+        assert_eq!(
+            eq_n,
+            got_next.len(),
+            "batch={bs} scalar state not bit-equal"
+        );
+    }
+    drop(_gemv_off);
+
+    // Production default path: per-token decode uses the warp-split dp4a GEMV
+    // for large projections, so compare against the tolerant criterion.
     let mut s_ref = nv.new_session(512).expect("ref session");
     let mut want = Vec::new();
     for &tok in &prompt {
         want = nv.forward(&mut *s_ref, &[tok]).expect("ref fwd");
     }
-    // one more decode step after the prompt, to check the session state is at
-    // the same position (KV/GDN/indexer/PLE all advanced by the prompt length)
-    let next_tok = 2688u32;
     let want_next = nv.forward(&mut *s_ref, &[next_tok]).expect("ref decode");
-
     for bs in [16usize, 7, 64] {
         nv.set_prefill_batch(bs);
         let mut s = nv.new_session(512).expect("session");
@@ -119,22 +163,20 @@ fn prefill_batch_matches_per_token_decode() {
         if bs < 32 {
             let (maxd, eq) = compare(&got, &want);
             eprintln!(
-                "batch={bs}: prompt logits max|d|={maxd:.3e}, bit-equal {eq}/{}",
-                got.len()
+                "batch={bs}: prompt logits max|d|={maxd:.3e}, rms_rel={:.3e}, argmax {} vs {}, bit-equal {eq}/{}",
+                rms_rel(&got, &want), argmax(&got), argmax(&want), got.len()
             );
-            assert_eq!(eq, got.len(), "batch={bs} scalar prefill not bit-equal");
+            // Per-token decode uses the packed-int8 GEMV (Phase 3.2) while
+            // the batched small path uses the MMA GEMM; activation int8
+            // rounding can amplify their tiny accumulation-order differences.
+            assert_tc_close(&got, &want, &format!("batch={bs} prompt"));
             let got_next = nv
                 .forward(&mut *s, &[next_tok])
                 .expect("decode after batch");
-            let (maxd_n, eq_n) = compare(&got_next, &want_next);
-            eprintln!(
-                "batch={bs}: decode-after-prefill max|d|={maxd_n:.3e}, bit-equal {eq_n}/{}",
-                got_next.len()
-            );
-            assert_eq!(
-                eq_n,
-                got_next.len(),
-                "batch={bs} scalar state not bit-equal"
+            assert_tc_close(
+                &got_next,
+                &want_next,
+                &format!("batch={bs} decode-after-prefill"),
             );
         } else {
             // bt >= 32 and large rows take the BF16 tensor-core GEMM path.

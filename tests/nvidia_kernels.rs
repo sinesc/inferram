@@ -5604,3 +5604,443 @@ fn attend_batch_host_tc_launches() {
     );
     eprintln!("PASS attend_batch_host_tc_launches");
 }
+
+#[test]
+fn s8_gemm_small_matches_f32_reference() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    // Exact power-of-two f16 weight scale so dequantized weights are exact.
+    let ws_bits: u16 = 0x2400; // 2^-6
+    let scale = 2f32.powi(-6);
+    for &(rows, k, bt) in &[(64usize, 2048usize, 1usize), (512, 2048, 4), (1024, 512, 9)] {
+        let nb = k / 32;
+        let kpad = k;
+        let mut raw = vec![0u8; rows * kpad];
+        let mut ws = vec![ws_bits; rows * nb];
+        for r in 0..rows {
+            for b in 0..nb {
+                for j in 0..32 {
+                    let v = ((r * 131 + b * 17 + j * 7) % 251) as i32 - 125;
+                    raw[r * kpad + b * 32 + j] = (v as i8) as u8;
+                }
+                ws[r * nb + b] = ws_bits;
+            }
+        }
+        let row_groups = rows.div_ceil(16);
+        let mut q = vec![0u8; row_groups * nb * 512];
+        for r in 0..rows {
+            let tile = r / 16;
+            let local = r % 16;
+            let group = local % 8;
+            let high_row = if local >= 8 { 1usize } else { 0 };
+            for b in 0..nb {
+                let src = &raw[r * kpad + b * 32..r * kpad + b * 32 + 32];
+                for tig in 0..4 {
+                    let lane = group * 4 + tig;
+                    let base = ((tile * nb + b) * 32 + lane) * 16;
+                    q[base + high_row * 4..base + high_row * 4 + 4]
+                        .copy_from_slice(&src[tig * 4..tig * 4 + 4]);
+                    let hi = (2 + high_row) * 4;
+                    q[base + hi..base + hi + 4]
+                        .copy_from_slice(&src[16 + tig * 4..16 + tig * 4 + 4]);
+                }
+            }
+        }
+        let mut x = vec![0.0f32; bt * k];
+        for t in 0..bt {
+            for i in 0..k {
+                let v = ((t * 97 + i * 53 + 11) % 1000) as f32 / 500.0 - 1.0;
+                x[t * k + i] = v;
+            }
+        }
+        // CPU reference using dequantized weights and original f32 activations
+        // (quantization error is well under 1% for smooth data).
+        let mut reference = vec![0.0f32; bt * rows];
+        for t in 0..bt {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for i in 0..k {
+                    let w = (raw[r * kpad + i] as i8 as f32) * scale;
+                    acc += w * x[t * k + i];
+                }
+                reference[t * rows + r] = acc;
+            }
+        }
+        let q_d = DeviceBuffer::from_host(&gpu.stream, &q).expect("h2d q");
+        let ws_d = DeviceBuffer::from_host(&gpu.stream, &ws).expect("h2d ws");
+        let x_d = DeviceBuffer::from_host(&gpu.stream, &x).expect("h2d x");
+        let mut xq = DeviceBuffer::<u32>::zeroed(&gpu.stream, bt * nb * 8).expect("xq");
+        let mut xs = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * nb).expect("xs");
+        kernels
+            .quant_act_s8(&gpu, &x_d, &mut xq, &mut xs, bt as u32, nb as u32)
+            .expect("quant");
+        let mut out = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * rows).expect("out");
+        let seg = NvKernels::s8_seg(rows, nb) as usize;
+        let mut part = DeviceBuffer::<f32>::zeroed(&gpu.stream, seg * bt * rows).expect("part");
+        kernels
+            .s8_gemm_small(
+                &gpu,
+                &q_d,
+                &ws_d,
+                0,
+                &xq,
+                &xs,
+                &mut out,
+                &mut part,
+                kpad as u32,
+                nb as u32,
+                rows as u32,
+                bt as u32,
+            )
+            .expect("s8 gemm");
+        let got = out.to_host_vec(&gpu.stream).expect("d2h");
+        let err = norm_rel_err(&reference, &got);
+        let xq_h = xq.to_host_vec(&gpu.stream).expect("xq d2h");
+        let xs_h = xs.to_host_vec(&gpu.stream).expect("xs d2h");
+        let mut ref_q = vec![0.0f32; bt * rows];
+        for t in 0..bt {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for i in 0..k {
+                    let kb = i / 32;
+                    let j = i % 32;
+                    let word = xq_h[(t * nb + kb) * 8 + j / 4];
+                    let xb = ((word >> (8 * (j % 4))) & 0xff) as u8 as i8 as f32;
+                    let w = (raw[r * kpad + i] as i8 as f32) * scale;
+                    acc += w * xb * xs_h[t * nb + kb];
+                }
+                ref_q[t * rows + r] = acc;
+            }
+        }
+        let err_q = norm_rel_err(&ref_q, &got);
+        eprintln!("s8_gemm_small rows={rows} k={k} bt={bt} seg={seg} norm_rel={err:.4e} quant_ref_err={err_q:.4e}");
+        assert!(
+            err_q < 2e-3,
+            "s8_gemm_small diverges from quantized reference: {err_q}"
+        );
+        assert!(
+            err < 0.05,
+            "s8_gemm_small quantization error too large: {err}"
+        );
+    }
+    eprintln!("PASS s8_gemm_small_matches_f32_reference");
+}
+
+#[test]
+fn packed_dequant_bf16_matches_reference() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let ws_bits: u16 = 0x2400; // 2^-6
+    let scale = 2f32.powi(-6);
+    let rows_all = 260usize;
+    let k = 256usize;
+    let nb = k / 32;
+    let kpad = k;
+    let mut raw = vec![0u8; rows_all * kpad];
+    let mut ws = vec![ws_bits; rows_all * nb];
+    for r in 0..rows_all {
+        for b in 0..nb {
+            for j in 0..32 {
+                let v = ((r * 131 + b * 17 + j * 7) % 251) as i32 - 125;
+                raw[r * kpad + b * 32 + j] = (v as i8) as u8;
+            }
+            ws[r * nb + b] = ws_bits;
+        }
+    }
+    let row_groups = rows_all.div_ceil(16);
+    let mut q = vec![0u8; row_groups * nb * 512];
+    for r in 0..rows_all {
+        let tile = r / 16;
+        let local = r % 16;
+        let group = local % 8;
+        let high_row = if local >= 8 { 1usize } else { 0 };
+        for b in 0..nb {
+            let src = &raw[r * kpad + b * 32..r * kpad + b * 32 + 32];
+            for tig in 0..4 {
+                let lane = group * 4 + tig;
+                let base = ((tile * nb + b) * 32 + lane) * 16;
+                q[base + high_row * 4..base + high_row * 4 + 4]
+                    .copy_from_slice(&src[tig * 4..tig * 4 + 4]);
+                let hi = (2 + high_row) * 4;
+                q[base + hi..base + hi + 4].copy_from_slice(&src[16 + tig * 4..16 + tig * 4 + 4]);
+            }
+        }
+    }
+    let q_d = DeviceBuffer::from_host(&gpu.stream, &q).expect("h2d q");
+    let ws_d = DeviceBuffer::from_host(&gpu.stream, &ws).expect("h2d ws");
+    for &(row_off, rows) in &[(0usize, 256usize), (256, 4)] {
+        let out = DeviceBuffer::<u32>::zeroed(&gpu.stream, rows * nb * 16).expect("out");
+        kernels
+            .packed_dequant_bf16_raw(
+                &gpu,
+                &q_d,
+                &ws_d,
+                out.cu_deviceptr(),
+                out.len(),
+                nb as u32,
+                rows as u32,
+                kpad as u32,
+                row_off as u32,
+            )
+            .expect("dequant");
+        let got = out.to_host_vec(&gpu.stream).expect("d2h");
+        let mut bad = 0usize;
+        for lr in 0..rows {
+            let r = row_off + lr;
+            for b in 0..nb {
+                for pair in 0..16 {
+                    let c0 = b * 32 + pair * 2;
+                    let a = (raw[r * kpad + c0] as i8 as f32) * scale;
+                    let bv = (raw[r * kpad + c0 + 1] as i8 as f32) * scale;
+                    let expect =
+                        ((a.to_bits() >> 16) & 0xffff) | (((bv.to_bits() >> 16) & 0xffff) << 16);
+                    let idx = lr * nb * 16 + b * 16 + pair;
+                    if got[idx] != expect {
+                        if bad < 5 {
+                            eprintln!("mismatch row_off={row_off} lr={lr} b={b} pair={pair}: got {:08x} expect {:08x}", got[idx], expect);
+                        }
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("packed_dequant row_off={row_off} rows={rows} bad={bad}");
+        assert_eq!(bad, 0);
+    }
+}
+
+#[test]
+fn s8_gemv_matches_small_gemm() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    for &(k, row_off, rows, rows_all) in &[
+        (2048usize, 0usize, 4usize, 4usize),
+        (2048, 0, 260, 260),
+        (2048, 0, 512, 512),
+        (2048, 0, 4096, 4096),
+        (2048, 256, 4, 260),
+        (2048, 16, 256, 272),
+        (2048, 2048, 1024, 3072),
+        (512, 0, 2048, 2048),
+        (512, 256, 1792, 2048),
+        (1024, 0, 1024, 1024),
+        (8192, 0, 1024, 1024),
+    ] {
+        let nb = k / 32;
+        let row_groups = rows_all.div_ceil(16);
+        let mut q = vec![0u8; row_groups * nb * 512];
+        for (i, v) in q.iter_mut().enumerate() {
+            *v = ((i * 37 + 11) % 251) as u8;
+        }
+        let mut ws = vec![0u16; rows_all * nb];
+        for r in 0..rows_all {
+            for b in 0..nb {
+                ws[r * nb + b] = 0x2400 | ((((r + b) % 8) as u16) << 7);
+            }
+        }
+        let x: Vec<f32> = (0..k)
+            .map(|i| ((i * 53 + 7) % 1000) as f32 / 500.0 - 1.0)
+            .collect();
+        let q_d = DeviceBuffer::from_host(&gpu.stream, &q).expect("q");
+        let ws_d = DeviceBuffer::from_host(&gpu.stream, &ws).expect("ws");
+        let x_d = DeviceBuffer::from_host(&gpu.stream, &x).expect("x");
+        let mut xq = DeviceBuffer::<u32>::zeroed(&gpu.stream, nb * 8).expect("xq");
+        let mut xs = DeviceBuffer::<f32>::zeroed(&gpu.stream, nb).expect("xs");
+        kernels
+            .quant_act_s8(&gpu, &x_d, &mut xq, &mut xs, 1, nb as u32)
+            .expect("quant");
+        let mut out_gemv = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows).expect("out");
+        kernels
+            .s8_gemv(
+                &gpu,
+                &q_d,
+                &ws_d,
+                row_off,
+                &xq,
+                &xs,
+                &mut out_gemv,
+                nb as u32,
+                rows as u32,
+            )
+            .expect("gemv");
+        let mut out_small = DeviceBuffer::<f32>::zeroed(&gpu.stream, rows).expect("out");
+        let mut part = DeviceBuffer::<f32>::zeroed(&gpu.stream, 524288).expect("part");
+        kernels
+            .s8_gemm_small(
+                &gpu,
+                &q_d,
+                &ws_d,
+                row_off,
+                &xq,
+                &xs,
+                &mut out_small,
+                &mut part,
+                k as u32,
+                nb as u32,
+                rows as u32,
+                1,
+            )
+            .expect("small");
+        let a = out_gemv.to_host_vec(&gpu.stream).expect("a");
+        let b = out_small.to_host_vec(&gpu.stream).expect("b");
+        let mut maxd = 0.0f32;
+        for i in 0..rows {
+            maxd = maxd.max((a[i] - b[i]).abs());
+            assert!(
+                (a[i] - b[i]).abs() <= 1e-3 * b[i].abs().max(1.0),
+                "k={k} row_off={row_off} rows={rows} i={i} {} vs {}",
+                a[i],
+                b[i]
+            );
+        }
+        eprintln!("s8_gemv k={k} row_off={row_off} rows={rows} maxdiff={maxd:.3e}");
+    }
+}
+
+#[test]
+fn fused_s8_gemm2_matches_separate() {
+    if skip_msg() {
+        return;
+    }
+    use inferram::backend::nvidia::cuda::DeviceBuffer;
+    use inferram::backend::nvidia::device::Gpu;
+    use inferram::backend::nvidia::kernels::NvKernels;
+
+    let _serial = gpu_test_lock();
+    let gpu = Gpu::new(0, 512).expect("gpu");
+    let kernels = NvKernels::load(&gpu).expect("load kernels");
+    let k = 2048usize;
+    let nb = k / 32;
+    let fill_q = |row_groups: usize, seed: usize| -> Vec<u8> {
+        (0..row_groups * nb * 512)
+            .map(|i| ((i * 37 + seed * 11) % 251) as u8)
+            .collect()
+    };
+    let fill_ws = |rows: usize, seed: usize| -> Vec<u16> {
+        (0..rows * nb)
+            .map(|i| 0x2400 | ((((i + seed) % 8) as u16) << 7))
+            .collect()
+    };
+    // (rows1, rows2, same_matrix, bt)
+    for &(r1, r2, same, bt) in &[
+        (8192usize, 4096usize, true, 1usize),
+        (8192, 4096, true, 4),
+        (256, 4, true, 1),
+        (512, 512, false, 1),
+        (2048, 1024, false, 1),
+    ] {
+        let total = r1 + r2;
+        let q1v = fill_q(r1.div_ceil(16), 3);
+        let ws1v = fill_ws(r1, 5);
+        let (q1d, ws1d) = (
+            DeviceBuffer::from_host(&gpu.stream, &q1v).expect("q1"),
+            DeviceBuffer::from_host(&gpu.stream, &ws1v).expect("ws1"),
+        );
+        let (q2d, ws2d) = if same {
+            let rgrp = total.div_ceil(16);
+            let qv = fill_q(rgrp, 3);
+            let wsv = fill_ws(total, 5);
+            (
+                DeviceBuffer::from_host(&gpu.stream, &qv).expect("q2"),
+                DeviceBuffer::from_host(&gpu.stream, &wsv).expect("ws2"),
+            )
+        } else {
+            let qv = fill_q(r2.div_ceil(16), 17);
+            let wsv = fill_ws(r2, 23);
+            (
+                DeviceBuffer::from_host(&gpu.stream, &qv).expect("q2"),
+                DeviceBuffer::from_host(&gpu.stream, &wsv).expect("ws2"),
+            )
+        };
+        let x: Vec<f32> = (0..bt * k)
+            .map(|i| ((i * 53 + 7) % 1000) as f32 / 500.0 - 1.0)
+            .collect();
+        let x_d = DeviceBuffer::from_host(&gpu.stream, &x).expect("x");
+        let mut xq = DeviceBuffer::<u32>::zeroed(&gpu.stream, bt * nb * 8).expect("xq");
+        let mut xs = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * nb).expect("xs");
+        kernels
+            .quant_act_s8(&gpu, &x_d, &mut xq, &mut xs, bt as u32, nb as u32)
+            .expect("quant");
+        let mut out1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * r1).expect("out1");
+        let mut out2 = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * r2).expect("out2");
+        let mut part = DeviceBuffer::<f32>::zeroed(&gpu.stream, 524288).expect("part");
+        let (ro1, ro2) = if same { (0usize, r1) } else { (0usize, 0usize) };
+        if bt == 1 && r1 >= 1024 && r2 >= 1024 {
+            kernels
+                .s8_gemv2(
+                    &gpu, &q1d, &ws1d, ro1, &q2d, &ws2d, ro2, &xq, &xs, &mut out1, r1 as u32,
+                    &mut out2, r2 as u32, nb as u32,
+                )
+                .expect("gemv2");
+        } else {
+            kernels
+                .s8_gemm_small2(
+                    &gpu, &q1d, &ws1d, ro1, &q2d, &ws2d, ro2, &xq, &xs, &mut out1, r1 as u32,
+                    &mut out2, r2 as u32, &mut part, nb as u32, bt as u32,
+                )
+                .expect("small2");
+        }
+        let mut ref1 = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * r1).expect("ref1");
+        let mut ref2 = DeviceBuffer::<f32>::zeroed(&gpu.stream, bt * r2).expect("ref2");
+        kernels
+            .s8_gemm_small(
+                &gpu, &q1d, &ws1d, ro1, &xq, &xs, &mut ref1, &mut part, k as u32, nb as u32,
+                r1 as u32, bt as u32,
+            )
+            .expect("ref1");
+        kernels
+            .s8_gemm_small(
+                &gpu, &q2d, &ws2d, ro2, &xq, &xs, &mut ref2, &mut part, k as u32, nb as u32,
+                r2 as u32, bt as u32,
+            )
+            .expect("ref2");
+        let a = out1.to_host_vec(&gpu.stream).expect("a1");
+        let b = ref1.to_host_vec(&gpu.stream).expect("b1");
+        let c = out2.to_host_vec(&gpu.stream).expect("a2");
+        let d = ref2.to_host_vec(&gpu.stream).expect("b2");
+        let mut maxd = 0.0f32;
+        for i in 0..a.len() {
+            maxd = maxd.max((a[i] - b[i]).abs());
+            assert!(
+                (a[i] - b[i]).abs() <= 1e-3 * b[i].abs().max(1.0),
+                "seg1 r1={r1} r2={r2} same={same} bt={bt} i={i} {} vs {}",
+                a[i],
+                b[i]
+            );
+        }
+        for i in 0..c.len() {
+            maxd = maxd.max((c[i] - d[i]).abs());
+            assert!(
+                (c[i] - d[i]).abs() <= 1e-3 * d[i].abs().max(1.0),
+                "seg2 r1={r1} r2={r2} same={same} bt={bt} i={i} {} vs {}",
+                c[i],
+                d[i]
+            );
+        }
+        eprintln!("fused_s8_gemm2 r1={r1} r2={r2} same={same} bt={bt} maxdiff={maxd:.3e}");
+    }
+}

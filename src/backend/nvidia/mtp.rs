@@ -584,6 +584,24 @@ pub fn capture_prompt(
     Ok(())
 }
 
+macro_rules! packed_gemv_mtp {
+    ($gpu:expr, $k:expr, $s:ident, $w:expr, $row_off:expr, $rows:expr, $x:expr, $out:expr) => {
+        forward::packed_gemm_tokens(
+            $gpu,
+            $k,
+            $w,
+            $row_off,
+            $rows,
+            1,
+            $x,
+            $out,
+            &mut $s.s8_xq,
+            &mut $s.s8_xs,
+            &mut $s.s8_part,
+        )?
+    };
+}
+
 fn set_cell_state(gpu: &Gpu, ms: &MtpState, tok: u32, pos: usize) -> R<()> {
     let stream = &gpu.stream;
     uploader::write_u32(stream, ms.state.cu_deviceptr() + (DS_TOK * 4) as u64, tok)?;
@@ -636,13 +654,8 @@ pub fn mtp_cell(
         n as u32,
         eps,
     )?;
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}nextn.fc_embedding.weight"))?,
-        &ms.en,
-        &mut ms.e2,
-        (n / 32) as u32,
-    )?;
+    let fc_emb = w.packed(&format!("{b}nextn.fc_embedding.weight"))?;
+    packed_gemv_mtp!(gpu, k, s, fc_emb, 0, n, &ms.en, &mut ms.e2);
 
     // flat RMS over all HC streams, then fc_hidden per stream
     k.rms_norm(
@@ -653,46 +666,58 @@ pub fn mtp_cell(
         hc_dim as u32,
         eps,
     )?;
-    let fc_hid = w.resident(&format!("{b}nextn.fc_hidden.weight"))?;
-    for c in 0..hc {
-        let off = (c * n * 4) as u64;
-        k.q8_gemv_raw(
-            gpu,
-            fc_hid.cu_deviceptr() as usize,
-            fc_hid.len(),
-            (ms.hn.cu_deviceptr() + off) as usize,
-            n,
-            (ms.h2.cu_deviceptr() + off) as usize,
-            n,
-            (n / 32) as u32,
-        )?;
-    }
+    let fc_hid = w.packed(&format!("{b}nextn.fc_hidden.weight"))?;
+    forward::packed_gemm_tokens(
+        gpu,
+        k,
+        fc_hid,
+        0,
+        n,
+        hc as u32,
+        &ms.hn,
+        &mut ms.h2,
+        &mut s.s8_xq,
+        &mut s.s8_xs,
+        &mut s.s8_part,
+    )?;
     k.mtp_add_bcast(gpu, &ms.h2, &ms.e2, &mut s.res, n as u32, hc as u32)?;
 
     // attention hyper-connection + attention
     forward::hc_mix(gpu, k, w, s, MTP_BLOCK, "attn")?;
     let nb = (n / 32) as u32;
-    k.q8_gemv(
+    let wq = w.packed(&format!("{b}attn_q.weight"))?;
+    packed_gemv_mtp!(
         gpu,
-        w.resident(&format!("{b}attn_q.weight"))?,
+        k,
+        s,
+        wq,
+        0,
+        2 * a.head_dim * a.n_head,
         &s.mixed,
-        &mut s.qg,
-        nb,
-    )?;
-    k.q8_gemv(
+        &mut s.qg
+    );
+    let wk = w.packed(&format!("{b}attn_k.weight"))?;
+    packed_gemv_mtp!(
         gpu,
-        w.resident(&format!("{b}attn_k.weight"))?,
+        k,
+        s,
+        wk,
+        0,
+        a.head_dim * a.n_head_kv,
         &s.mixed,
-        &mut s.kk,
-        nb,
-    )?;
-    k.q8_gemv(
+        &mut s.kk
+    );
+    let wv = w.packed(&format!("{b}attn_v.weight"))?;
+    packed_gemv_mtp!(
         gpu,
-        w.resident(&format!("{b}attn_v.weight"))?,
+        k,
+        s,
+        wv,
+        0,
+        a.head_dim * a.n_head_kv,
         &s.mixed,
-        &mut s.vv_a,
-        nb,
-    )?;
+        &mut s.vv_a
+    );
     k.qk_prep(
         gpu,
         &mut s.qg,
@@ -738,13 +763,8 @@ pub fn mtp_cell(
         MTP_WINDOW_MASK as u32,
         first_cell,
     )?;
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}attn_output.weight"))?,
-        &s.attn_gated,
-        &mut s.block_out,
-        (a.head_dim * a.n_head / 32) as u32,
-    )?;
+    let wo = w.packed(&format!("{b}attn_output.weight"))?;
+    packed_gemv_mtp!(gpu, k, s, wo, 0, a.n_embd, &s.attn_gated, &mut s.block_out);
     forward::hc_combine(gpu, k, w, s)?;
 
     // FFN hyper-connection + MoE (all 256 experts resident)
@@ -766,21 +786,13 @@ pub fn mtp_cell(
         a.n_expert_used as u32,
         1,
     )?;
-    k.q8_gemv_gateup_silu(
-        gpu,
-        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
-        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
-        &s.mixed,
-        &mut s.g_sh,
-        nb,
-    )?;
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
-        &s.g_sh,
-        &mut s.sh,
-        (a.n_ff_shexp / 32) as u32,
-    )?;
+    let wg = w.packed(&format!("{b}ffn_gate_shexp.weight"))?;
+    packed_gemv_mtp!(gpu, k, s, wg, 0, a.n_ff_shexp, &s.mixed, &mut s.g_sh);
+    let wu = w.packed(&format!("{b}ffn_up_shexp.weight"))?;
+    packed_gemv_mtp!(gpu, k, s, wu, 0, a.n_ff_shexp, &s.mixed, &mut s.sh);
+    k.silu_mul(gpu, &mut s.g_sh, &s.sh)?;
+    let wd = w.packed(&format!("{b}ffn_down_shexp.weight"))?;
+    packed_gemv_mtp!(gpu, k, s, wd, 0, a.n_embd, &s.g_sh, &mut s.sh);
     k.vec_dot(
         gpu,
         &s.mixed,
@@ -843,19 +855,18 @@ pub fn mtp_cell(
         hc as u32,
         eps,
     )?;
-    let dn = w.resident(&format!("{b}nextn.hc_head_down.weight"))?;
-    k.q8_gemv(gpu, dn, &s.xn, &mut s.lo, (hc_dim / 32) as u32)?;
+    let dn = w.packed(&format!("{b}nextn.hc_head_down.weight"))?;
+    packed_gemv_mtp!(gpu, k, s, dn, 0, a.hc_low_rank, &s.xn, &mut s.lo);
     k.silu_scaled(gpu, &mut s.lo, inv_hc)?;
-    let up = w.resident(&format!("{b}nextn.hc_head_up.weight"))?;
-    k.q8_gemv_up_mix(
+    let up = w.packed(&format!("{b}nextn.hc_head_up.weight"))?;
+    packed_gemv_mtp!(gpu, k, s, up, 0, hc_dim, &s.lo, &mut s.gate);
+    k.hc_mix_mean(
         gpu,
-        up,
-        &s.lo,
         &s.xn,
+        &s.gate,
         &mut s.mixed,
         n as u32,
         hc as u32,
-        (a.hc_low_rank / 32) as u32,
         inv_hc,
     )?;
     k.q8_gemv(

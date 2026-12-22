@@ -242,6 +242,12 @@ pub struct Scratch {
     pub(crate) res: DeviceBuffer<f32>,
     pub(crate) xn: DeviceBuffer<f32>,
     pub(crate) mixed: DeviceBuffer<f32>,
+    /// HC up projection gate buffer (packed dense decode path)
+    pub(crate) gate: DeviceBuffer<f32>,
+    /// Packed int8 single/small-batch dense GEMM scratch.
+    pub(crate) s8_xq: DeviceBuffer<u32>,
+    pub(crate) s8_xs: DeviceBuffer<f32>,
+    pub(crate) s8_part: DeviceBuffer<f32>,
     pub(crate) lo: DeviceBuffer<f32>,
     pub(crate) inject: DeviceBuffer<f32>,
     pub(crate) block_out: DeviceBuffer<f32>,
@@ -344,6 +350,10 @@ impl Scratch {
             res: alloc_f(gpu, a.hc_dim)?,
             xn: alloc_f(gpu, a.hc_dim)?,
             mixed: alloc_f(gpu, a.n_embd)?,
+            gate: alloc_f(gpu, a.hc_dim)?,
+            s8_xq: alloc_u32(gpu, (a.hc_dim / 32) * 8)?,
+            s8_xs: alloc_f(gpu, a.hc_dim / 32)?,
+            s8_part: alloc_f(gpu, 65536)?,
             lo: alloc_f(gpu, a.hc_low_rank)?,
             inject: alloc_f(gpu, a.hc_count)?,
             block_out: alloc_f(gpu, a.n_embd)?,
@@ -1078,6 +1088,181 @@ impl Drop for Forward<'_> {
 
 // ---- step helpers ----------------------------------------------------------------
 
+/// Packed int8 GEMM for a small token batch (`bt` rows of `x`, contiguous
+/// `[bt][w.k]`) into `out` (`[bt][rows]`), starting at weight row `row_off`.
+/// Quantizes the activation into the scratch buffers on every call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn packed_gemm_tokens(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w: &crate::backend::nvidia::weights::PackedDense,
+    row_off: usize,
+    rows: usize,
+    bt: u32,
+    x: &DeviceBuffer<f32>,
+    out: &mut DeviceBuffer<f32>,
+    xq: &mut DeviceBuffer<u32>,
+    xs: &mut DeviceBuffer<f32>,
+    part: &mut DeviceBuffer<f32>,
+) -> R<()> {
+    let btu = bt as usize;
+    if row_off + rows > w.rows
+        || x.len() < btu * w.k
+        || out.len() < btu * rows
+        || xq.len() < btu * w.nb * 8
+        || xs.len() < btu * w.nb
+    {
+        return Err(ModelError("packed_gemm_tokens: bad shapes".into()));
+    }
+    k.quant_act_s8(gpu, x, xq, xs, bt, w.nb as u32)?;
+    // Small-row projections run better with the split-K TC kernel (the
+    // warp-split GEMV has too few blocks to hide HBM latency there).
+    // INFERRAM_S8_GEMV=0 is a debug/test switch to force the bit-exact MMA
+    // path for both single-token and batched dense projections.
+    let gemv_enabled = std::env::var_os("INFERRAM_S8_GEMV").is_none_or(|v| v != "0");
+    if gemv_enabled && bt == 1 && rows >= 1024 {
+        return k.s8_gemv(
+            gpu,
+            &w.q,
+            &w.ws,
+            row_off,
+            xq,
+            xs,
+            out,
+            w.nb as u32,
+            rows as u32,
+        );
+    }
+    k.s8_gemm_small(
+        gpu,
+        &w.q,
+        &w.ws,
+        row_off,
+        xq,
+        xs,
+        out,
+        part,
+        w.k_pad as u32,
+        w.nb as u32,
+        rows as u32,
+        bt,
+    )
+}
+
+fn packed_fast_enabled() -> bool {
+    std::env::var_os("INFERRAM_S8_GEMV").is_none_or(|v| v != "0")
+}
+
+/// Dispatch a two-segment packed GEMM from an already quantized activation.
+/// Large-row segments use the warp-split GEMV; other shapes use the
+/// split-K MMA kernel with shared partial reduction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn packed_gemm2_core(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w1: &crate::backend::nvidia::weights::PackedDense,
+    row_off1: usize,
+    rows1: usize,
+    w2: &crate::backend::nvidia::weights::PackedDense,
+    row_off2: usize,
+    rows2: usize,
+    xq: &DeviceBuffer<u32>,
+    xs: &DeviceBuffer<f32>,
+    out1: &mut DeviceBuffer<f32>,
+    out2: &mut DeviceBuffer<f32>,
+    part: &mut DeviceBuffer<f32>,
+    bt: u32,
+) -> R<()> {
+    if w1.nb != w2.nb || w1.k != w2.k {
+        return Err(ModelError("packed_gemm2_core: mismatched K".into()));
+    }
+    if row_off1 + rows1 > w1.rows || row_off2 + rows2 > w2.rows {
+        return Err(ModelError("packed_gemm2_core: bad weight slice".into()));
+    }
+    if bt == 1 && rows1 >= 1024 && rows2 >= 1024 {
+        k.s8_gemv2(
+            gpu,
+            &w1.q,
+            &w1.ws,
+            row_off1,
+            &w2.q,
+            &w2.ws,
+            row_off2,
+            xq,
+            xs,
+            out1,
+            rows1 as u32,
+            out2,
+            rows2 as u32,
+            w1.nb as u32,
+        )
+    } else {
+        k.s8_gemm_small2(
+            gpu,
+            &w1.q,
+            &w1.ws,
+            row_off1,
+            &w2.q,
+            &w2.ws,
+            row_off2,
+            xq,
+            xs,
+            out1,
+            rows1 as u32,
+            out2,
+            rows2 as u32,
+            part,
+            w1.nb as u32,
+            bt,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn packed_gemm2_tokens(
+    gpu: &Gpu,
+    k: &NvKernels,
+    w1: &crate::backend::nvidia::weights::PackedDense,
+    row_off1: usize,
+    rows1: usize,
+    w2: &crate::backend::nvidia::weights::PackedDense,
+    row_off2: usize,
+    rows2: usize,
+    bt: u32,
+    x: &DeviceBuffer<f32>,
+    xq: &mut DeviceBuffer<u32>,
+    xs: &mut DeviceBuffer<f32>,
+    out1: &mut DeviceBuffer<f32>,
+    out2: &mut DeviceBuffer<f32>,
+    part: &mut DeviceBuffer<f32>,
+) -> R<()> {
+    if w1.nb != w2.nb || w1.k != w2.k || x.len() < bt as usize * w1.k {
+        return Err(ModelError("packed_gemm2_tokens: bad shapes".into()));
+    }
+    k.quant_act_s8(gpu, x, xq, xs, bt, w1.nb as u32)?;
+    packed_gemm2_core(
+        gpu, k, w1, row_off1, rows1, w2, row_off2, rows2, xq, xs, out1, out2, part, bt,
+    )
+}
+
+macro_rules! packed_gemv_s {
+    ($gpu:expr, $k:expr, $s:ident, $w:expr, $row_off:expr, $rows:expr, $x:expr, $out:expr) => {
+        packed_gemm_tokens(
+            $gpu,
+            $k,
+            $w,
+            $row_off,
+            $rows,
+            1,
+            $x,
+            $out,
+            &mut $s.s8_xq,
+            &mut $s.s8_xs,
+            &mut $s.s8_part,
+        )?
+    };
+}
+
 /// HC mix for one side ("attn"/"ffn"): writes `scratch.xn`, `scratch.mixed`,
 /// `scratch.inject`.
 pub(crate) fn hc_mix(
@@ -1103,34 +1288,52 @@ pub(crate) fn hc_mix(
         eps,
     )?;
 
-    // down + silu + inject: the Q8_0 [hc_dim, hc_low_rank+hc_count]
-    // down_inject columns are 260 contiguous rows (256 low-rank + 4 inject);
-    // one fused launch keeps both reductions in their original block layout.
-    let dn = w.resident(&format!("{b}down_inject.weight"))?;
-    k.q8_gemv_dual_ptr(
-        gpu,
-        dn.cu_deviceptr(),
-        dn.len(),
-        &s.xn,
-        &mut s.lo,
-        &mut s.inject,
-        (a.hc_dim / 32) as u32,
-        true,
-        inv_hc,
-    )?;
+    // down + inject (rows 0..hc_low_rank and hc_low_rank..+hc_count of the
+    // same packed matrix) fold silu(v*inv_hc) into the low-rank output.
+    let dn = w.packed(&format!("{b}down_inject.weight"))?;
+    if packed_fast_enabled() {
+        packed_gemm2_tokens(
+            gpu,
+            k,
+            dn,
+            0,
+            a.hc_low_rank,
+            dn,
+            a.hc_low_rank,
+            a.hc_count,
+            1,
+            &s.xn,
+            &mut s.s8_xq,
+            &mut s.s8_xs,
+            &mut s.lo,
+            &mut s.inject,
+            &mut s.s8_part,
+        )?;
+    } else {
+        packed_gemv_s!(gpu, k, s, dn, 0, a.hc_low_rank, &s.xn, &mut s.lo);
+        packed_gemv_s!(
+            gpu,
+            k,
+            s,
+            dn,
+            a.hc_low_rank,
+            a.hc_count,
+            &s.xn,
+            &mut s.inject
+        );
+    }
+    k.silu_scaled(gpu, &mut s.lo, inv_hc)?;
 
-    // up + hc_mix_mean: compute each embedding element's gate channels and mix
-    // in one warp, without materialising the hc_dim gate buffer.
-    let up = w.resident(&format!("{b}up.weight"))?;
-    k.q8_gemv_up_mix(
+    // up projection + mix
+    let up = w.packed(&format!("{b}up.weight"))?;
+    packed_gemv_s!(gpu, k, s, up, 0, a.hc_dim, &s.lo, &mut s.gate);
+    k.hc_mix_mean(
         gpu,
-        up,
-        &s.lo,
         &s.xn,
+        &s.gate,
         &mut s.mixed,
         a.n_embd as u32,
         a.hc_count as u32,
-        (a.hc_low_rank / 32) as u32,
         inv_hc,
     )?;
     Ok(())
@@ -1152,19 +1355,18 @@ pub(crate) fn hc_mix_final(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scra
         a.hc_count as u32,
         eps,
     )?;
-    let dn = w.resident("output_hc_down.weight")?;
-    k.q8_gemv(gpu, dn, &s.xn, &mut s.lo, (a.hc_dim / 32) as u32)?;
+    let dn = w.packed("output_hc_down.weight")?;
+    packed_gemv_s!(gpu, k, s, dn, 0, a.hc_low_rank, &s.xn, &mut s.lo);
     k.silu_scaled(gpu, &mut s.lo, inv_hc)?;
-    let up = w.resident("output_hc_up.weight")?;
-    k.q8_gemv_up_mix(
+    let up = w.packed("output_hc_up.weight")?;
+    packed_gemv_s!(gpu, k, s, up, 0, a.hc_dim, &s.lo, &mut s.gate);
+    k.hc_mix_mean(
         gpu,
-        up,
-        &s.lo,
         &s.xn,
+        &s.gate,
         &mut s.mixed,
         a.n_embd as u32,
         a.hc_count as u32,
-        (a.hc_low_rank / 32) as u32,
         inv_hc,
     )?;
     Ok(())
@@ -1245,32 +1447,76 @@ fn gdn_step(
     let b = format!("blk.{il}.");
     let nb = (a.n_embd / 32) as u32;
 
-    // qkv + z from the merged attn_qkv_gate (contiguous rows), and beta/alpha
-    // from the merged ssm_beta_alpha: two fused launches per layer.
-    let mixed = &s.mixed;
-    let qkvg = w.resident(&format!("{b}attn_qkv_gate.weight"))?;
-    k.q8_gemv_dual_seg1_ptr(
-        gpu,
-        qkvg.cu_deviceptr(),
-        qkvg.len(),
-        mixed,
-        &mut s.qkv,
-        &mut s.z,
-        nb,
-    )?;
-
-    let ba = w.resident(&format!("{b}ssm_beta_alpha.weight"))?;
-    k.q8_gemv_dual_ptr(
-        gpu,
-        ba.cu_deviceptr(),
-        ba.len(),
-        mixed,
-        &mut s.beta_raw,
-        &mut s.alpha_raw,
-        nb,
-        false,
-        0.0,
-    )?;
+    // qkv + z from the merged attn_qkv_gate, beta/alpha from ssm_beta_alpha
+    let qkvg = w.packed(&format!("{b}attn_qkv_gate.weight"))?;
+    let ba = w.packed(&format!("{b}ssm_beta_alpha.weight"))?;
+    if packed_fast_enabled() {
+        k.quant_act_s8(gpu, &s.mixed, &mut s.s8_xq, &mut s.s8_xs, 1, nb)?;
+        packed_gemm2_core(
+            gpu,
+            k,
+            qkvg,
+            0,
+            a.ssm_conv_channels,
+            qkvg,
+            a.ssm_conv_channels,
+            a.ssm_inner,
+            &s.s8_xq,
+            &s.s8_xs,
+            &mut s.qkv,
+            &mut s.z,
+            &mut s.s8_part,
+            1,
+        )?;
+        packed_gemm2_core(
+            gpu,
+            k,
+            ba,
+            0,
+            a.ssm_v_heads,
+            ba,
+            a.ssm_v_heads,
+            a.ssm_v_heads,
+            &s.s8_xq,
+            &s.s8_xs,
+            &mut s.beta_raw,
+            &mut s.alpha_raw,
+            &mut s.s8_part,
+            1,
+        )?;
+    } else {
+        packed_gemv_s!(
+            gpu,
+            k,
+            s,
+            qkvg,
+            0,
+            a.ssm_conv_channels,
+            &s.mixed,
+            &mut s.qkv
+        );
+        packed_gemv_s!(
+            gpu,
+            k,
+            s,
+            qkvg,
+            a.ssm_conv_channels,
+            a.ssm_inner,
+            &s.mixed,
+            &mut s.z
+        );
+        packed_gemv_s!(gpu, k, s, ba, 0, a.ssm_v_heads, &s.mixed, &mut s.beta_raw);
+        packed_gemv_s!(
+            gpu,
+            k,
+            s,
+            ba,
+            a.ssm_v_heads,
+            a.ssm_v_heads,
+            &s.mixed,
+            &mut s.alpha_raw
+        );
+    }
     k.gdn_beta_g(
         gpu,
         &s.beta_raw,
@@ -1353,13 +1599,8 @@ fn gdn_step(
     k.sigmoid_mul(gpu, &mut s.g_gn, &s.z)?;
 
     // output projection
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}ssm_out.weight"))?,
-        &s.g_gn,
-        &mut s.block_out,
-        (a.ssm_inner / 32) as u32,
-    )?;
+    let wo = w.packed(&format!("{b}ssm_out.weight"))?;
+    packed_gemv_s!(gpu, k, s, wo, 0, a.n_embd, &s.g_gn, &mut s.block_out);
     Ok(())
 }
 
@@ -1644,28 +1885,40 @@ fn attn_pre(
     }
 
     // projections
-    let mixed = &s.mixed;
-    k.q8_gemv(
+    let wq = w.packed(&format!("{b}attn_q.weight"))?;
+    packed_gemv_s!(
         gpu,
-        w.resident(&format!("{b}attn_q.weight"))?,
-        mixed,
-        &mut s.qg,
-        nb,
-    )?;
-    k.q8_gemv(
+        k,
+        s,
+        wq,
+        0,
+        2 * a.head_dim * a.n_head,
+        &s.mixed,
+        &mut s.qg
+    );
+    let wk = w.packed(&format!("{b}attn_k.weight"))?;
+    packed_gemv_s!(
         gpu,
-        w.resident(&format!("{b}attn_k.weight"))?,
-        mixed,
-        &mut s.kk,
-        nb,
-    )?;
-    k.q8_gemv(
+        k,
+        s,
+        wk,
+        0,
+        a.head_dim * a.n_head_kv,
+        &s.mixed,
+        &mut s.kk
+    );
+    let wv = w.packed(&format!("{b}attn_v.weight"))?;
+    packed_gemv_s!(
         gpu,
-        w.resident(&format!("{b}attn_v.weight"))?,
-        mixed,
-        &mut s.vv_a,
-        nb,
-    )?;
+        k,
+        s,
+        wv,
+        0,
+        a.head_dim * a.n_head_kv,
+        &s.mixed,
+        &mut s.vv_a
+    );
+    let _ = nb;
 
     // q/k norm + rope
     k.qk_prep(
@@ -1936,13 +2189,8 @@ fn attn_post(
     }
 
     // output projection
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}attn_output.weight"))?,
-        &s.attn_gated,
-        &mut s.block_out,
-        (a.head_dim * a.n_head / 32) as u32,
-    )?;
+    let wo = w.packed(&format!("{b}attn_output.weight"))?;
+    packed_gemv_s!(gpu, k, s, wo, 0, a.n_embd, &s.attn_gated, &mut s.block_out);
     hc_combine(gpu, k, w, s)?;
     hc_mix(gpu, k, w, s, il, "ffn")?;
     moe_step(gpu, k, w, s, il)?;
@@ -2000,21 +2248,34 @@ fn moe_step(gpu: &Gpu, k: &NvKernels, w: &NvWeights, s: &mut Scratch, il: usize)
     // shgate)). They do not depend on the routed selection, so they sit between
     // the router and the wait: the device does useful work while the host is
     // still fetching the misses the router just logged.
-    k.q8_gemv_gateup_silu(
-        gpu,
-        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
-        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
-        &s.mixed,
-        &mut s.g_sh,
-        (a.n_embd / 32) as u32,
-    )?;
-    k.q8_gemv(
-        gpu,
-        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
-        &s.g_sh,
-        &mut s.sh,
-        (a.n_ff_shexp / 32) as u32,
-    )?;
+    let wg = w.packed(&format!("{b}ffn_gate_shexp.weight"))?;
+    let wu = w.packed(&format!("{b}ffn_up_shexp.weight"))?;
+    if packed_fast_enabled() {
+        packed_gemm2_tokens(
+            gpu,
+            k,
+            wg,
+            0,
+            a.n_ff_shexp,
+            wu,
+            0,
+            a.n_ff_shexp,
+            1,
+            &s.mixed,
+            &mut s.s8_xq,
+            &mut s.s8_xs,
+            &mut s.g_sh,
+            &mut s.sh,
+            &mut s.s8_part,
+        )?;
+    } else {
+        packed_gemv_s!(gpu, k, s, wg, 0, a.n_ff_shexp, &s.mixed, &mut s.g_sh);
+        packed_gemv_s!(gpu, k, s, wu, 0, a.n_ff_shexp, &s.mixed, &mut s.sh);
+    }
+    // g_sh = silu(gate) * up (kernel is in-place on the first argument)
+    k.silu_mul(gpu, &mut s.g_sh, &s.sh)?;
+    let wd = w.packed(&format!("{b}ffn_down_shexp.weight"))?;
+    packed_gemv_s!(gpu, k, s, wd, 0, a.n_embd, &s.g_sh, &mut s.sh);
     k.vec_dot(
         gpu,
         &s.mixed,

@@ -26,6 +26,7 @@ which GPU the `nvidia` backend uses, e.g. `CUDA_VISIBLE_DEVICES=1`.
 | `INFERRAM_PREFILL_PROFILE=1` | Log per-chunk prefill phase timings (`ple`, `gdn`, `attn`, `moe`, ...) and select-regime QSA/attention splits (adds stream syncs; profiling aid). |
 | `INFERRAM_MOE_CPU_DEBUG=1` | Log MoE CPU-share counts and timings. |
 | `INFERRAM_CUBLAS=0` | Disable the dynamically loaded cuBLAS prompt GEMMs (BF16 dense projections and F32 router) and use the custom kernels (A/B and fallback aid). |
+| `INFERRAM_S8_GEMV=0` | Force single-token packed dense projections back onto the split-K int8 MMA kernel (bit-exact with small-batch prefill; verification/test aid). Default uses the faster warp-split dp4a GEMV for projections with >= 1024 rows. |
 | `INFERRAM_SEED=<N>` | Default RNG seed for `serve` (reproducibility hook; default `0`). A per-request `seed` field still overrides it. There is deliberately no `--seed` CLI flag. |
 | `INFERRAM_NVIDIA_NOWAIT=1` | Skip the MoE wait budget in the expert cache (debug). |
 | `INFERRAM_ARENA_HEADROOM_MIB=<N>` | Host-RAM headroom kept free by the expert host arena preflight (default 4096). Lower it to force the arena onto a roomy machine for A/B measurements; the user-facing knob is `--expert-host-arena`. |

@@ -197,6 +197,10 @@ fn compute_cpu_expert(
 /// Smaller batches start compute sooner and overlap more of the link transfer;
 /// larger batches reduce launch count. 8 measured best (see plan Results).
 const MOE_PREFILL_SUBWAVE: usize = 4;
+/// Max tokens using the packed int8 small-batch dense path.
+const S8_SMALL_BT: usize = 32;
+/// Split-K partial capacity per token (f32 floats) for s8_gemm_small.
+const S8_PART_PER_TOKEN: usize = 16384;
 
 fn alloc_f(gpu: &Gpu, n: usize) -> R<DeviceBuffer<f32>> {
     if n == 0 {
@@ -228,136 +232,7 @@ fn alloc_pinned_u32(
         .map_err(|e| ModelError(format!("prefill pinned alloc: {e:?}")))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn q8_gemm_deq(
-    gpu: &Gpu,
-    k: &NvKernels,
-    w_ptr: cuda_core::sys::CUdeviceptr,
-    w_len: usize,
-    scratch: &mut DeviceBuffer<f32>,
-    x: &DeviceBuffer<f32>,
-    out: &mut DeviceBuffer<f32>,
-    nb: u32,
-    rows: u32,
-    bt: u32,
-) -> R<()> {
-    let ru = rows as usize;
-    let nbu = nb as usize;
-    let btu = bt as usize;
-    let need_u32 = ru * nbu * 16;
-    // Dense prompt GEMMs: dequantize the Q8_0 weights and activations to BF16
-    // in the existing f32 scratch, then run cuBLAS (~85-90 TFLOPS vs ~25-30
-    // for the custom BF16 tile kernel). Keep bt < 32 on the exact scalar path.
-    let act_u32 = btu * nbu * 16;
-    if let Some(cb) = gpu.cublas() {
-        if btu >= 32
-            && x.len() >= btu * nbu * 32
-            && out.len() >= btu * ru
-            && need_u32 + act_u32 <= scratch.len()
-        {
-            k.q8_dequant_bf16_raw(
-                gpu,
-                w_ptr,
-                w_len,
-                nb,
-                rows,
-                scratch.cu_deviceptr(),
-                need_u32,
-            )?;
-            let act_ptr = scratch.cu_deviceptr() + (need_u32 * 4) as u64;
-            k.f32_to_bf16_raw(gpu, x, act_ptr, act_u32, act_u32 as u32)?;
-            return cb.gemm_bf16(
-                btu,
-                ru,
-                nbu * 32,
-                scratch.cu_deviceptr(),
-                act_ptr,
-                out.cu_deviceptr(),
-            );
-        }
-    }
-    if btu <= 4 {
-        return k.q8_gemv_multi2_ptr(gpu, w_ptr as usize, w_len, x, out, nb, rows, bt);
-    }
-    if btu <= 8 {
-        return k.q8_gemv_multi_ptr(gpu, w_ptr as usize, w_len, x, out, nb, rows, bt);
-    }
-    let tc_blocks = btu.div_ceil(64) * ru.div_ceil(64);
-    let direct_tc = ru >= 1024 && btu >= 32 && tc_blocks >= 64;
-    if !direct_tc && btu >= 32 && ru >= 64 && tc_blocks >= 16 && need_u32 <= scratch.len() {
-        k.q8_dequant_bf16_raw(
-            gpu,
-            w_ptr,
-            w_len,
-            nb,
-            rows,
-            scratch.cu_deviceptr(),
-            scratch.len(),
-        )?;
-        k.bf16_gemm_tc_ptr(
-            gpu,
-            scratch.cu_deviceptr(),
-            need_u32 * 4,
-            x,
-            out,
-            nb * 32,
-            rows,
-            bt,
-        )
-    } else {
-        k.q8_gemm_ptr(gpu, w_ptr, w_len, x, out, nb, rows, bt)
-    }
-}
-
-/// Dense Q8 GEMM with the activation already converted to BF16 in a separate
-/// buffer (`x_bf16_ptr`). When the cuBLAS fast path is available, only the
-/// weights need dequantizing: the duplicate f32->bf16 pass for the same input
-/// (e.g. HC down + inject) is skipped. Falls back to the regular path.
-#[allow(clippy::too_many_arguments)]
-fn q8_gemm_deq_cached(
-    gpu: &Gpu,
-    k: &NvKernels,
-    w_ptr: cuda_core::sys::CUdeviceptr,
-    w_len: usize,
-    scratch: &mut DeviceBuffer<f32>,
-    x_bf16_ptr: cuda_core::sys::CUdeviceptr,
-    x: &DeviceBuffer<f32>,
-    out: &mut DeviceBuffer<f32>,
-    nb: u32,
-    rows: u32,
-    bt: u32,
-) -> R<()> {
-    let ru = rows as usize;
-    let nbu = nb as usize;
-    let btu = bt as usize;
-    let need_u32 = ru * nbu * 16;
-    if let Some(cb) = gpu.cublas() {
-        if btu >= 32
-            && x.len() >= btu * nbu * 32
-            && out.len() >= btu * ru
-            && need_u32 <= scratch.len()
-        {
-            k.q8_dequant_bf16_raw(
-                gpu,
-                w_ptr,
-                w_len,
-                nb,
-                rows,
-                scratch.cu_deviceptr(),
-                need_u32,
-            )?;
-            return cb.gemm_bf16(
-                btu,
-                ru,
-                nbu * 32,
-                scratch.cu_deviceptr(),
-                x_bf16_ptr,
-                out.cu_deviceptr(),
-            );
-        }
-    }
-    q8_gemm_deq(gpu, k, w_ptr, w_len, scratch, x, out, nb, rows, bt)
-}
+use crate::backend::nvidia::weights::PackedDense;
 
 /// Convert `x` to BF16 into the reusable activation cache when enabled and the
 /// buffer bounds allow it. Returns true when `x_bf16` holds the converted input.
@@ -382,50 +257,136 @@ fn prepare_bf16_act(
     Ok(true)
 }
 
+/// Dense Q8-derived GEMM from a packed int8 weight matrix.
+///
+/// Small batches (bt < 32: verify windows, decode tails and short prompts) run
+/// `s8_gemm_small` on int8 tensor cores after quantizing the activation into
+/// `s8_xq`/`s8_xs`. Larger prompt chunks dequantize the packed weights to BF16
+/// in `scratch` and use cuBLAS (or the BF16 tensor-core fallback) with an
+/// optional pre-converted activation cache.
 #[allow(clippy::too_many_arguments)]
-fn q8_gemm_deq_maybe_cached(
+fn dense_gemm(
     gpu: &Gpu,
     k: &NvKernels,
-    w_ptr: cuda_core::sys::CUdeviceptr,
-    w_len: usize,
-    scratch: &mut DeviceBuffer<f32>,
+    w: &PackedDense,
+    row_off: usize,
+    rows: usize,
+    w_scratch: &mut DeviceBuffer<u32>,
+    act_scratch: &mut DeviceBuffer<f32>,
+    s8_xq: &mut DeviceBuffer<u32>,
+    s8_xs: &mut DeviceBuffer<f32>,
+    s8_part: &mut DeviceBuffer<f32>,
     x: &DeviceBuffer<f32>,
-    cached_bf16: Option<cuda_core::sys::CUdeviceptr>,
+    x_bf16: Option<cuda_core::sys::CUdeviceptr>,
     out: &mut DeviceBuffer<f32>,
-    nb: u32,
-    rows: u32,
     bt: u32,
 ) -> R<()> {
-    match cached_bf16 {
-        Some(ptr) => q8_gemm_deq_cached(gpu, k, w_ptr, w_len, scratch, ptr, x, out, nb, rows, bt),
-        None => q8_gemm_deq(gpu, k, w_ptr, w_len, scratch, x, out, nb, rows, bt),
+    let btu = bt as usize;
+    let nbu = w.nb;
+    let ru = rows;
+    if row_off + rows > w.rows || w.k != nbu * 32 {
+        return Err(ModelError("dense_gemm: bad weight slice".into()));
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn q8_gemm_deq_w(
-    gpu: &Gpu,
-    k: &NvKernels,
-    w: &DeviceBuffer<u8>,
-    scratch: &mut DeviceBuffer<f32>,
-    x: &DeviceBuffer<f32>,
-    out: &mut DeviceBuffer<f32>,
-    nb: u32,
-    rows: u32,
-    bt: u32,
-) -> R<()> {
-    q8_gemm_deq(
+    if btu < S8_SMALL_BT {
+        if x.len() < btu * w.k
+            || out.len() < btu * ru
+            || s8_xq.len() < btu * nbu * 8
+            || s8_xs.len() < btu * nbu
+        {
+            return Err(ModelError("dense_gemm: bad small shapes".into()));
+        }
+        k.quant_act_s8(gpu, x, s8_xq, s8_xs, bt, nbu as u32)?;
+        return k.s8_gemm_small(
+            gpu,
+            &w.q,
+            &w.ws,
+            row_off,
+            s8_xq,
+            s8_xs,
+            out,
+            s8_part,
+            w.k_pad as u32,
+            nbu as u32,
+            rows as u32,
+            bt,
+        );
+    }
+    let need_u32 = ru * nbu * 16;
+    if need_u32 > w_scratch.len() {
+        return Err(ModelError(format!(
+            "dense_gemm: weight scratch {} u32 < needed {need_u32}",
+            w_scratch.len()
+        )));
+    }
+    k.packed_dequant_bf16_raw(
         gpu,
-        k,
-        w.cu_deviceptr(),
-        w.len(),
-        scratch,
+        &w.q,
+        &w.ws,
+        w_scratch.cu_deviceptr(),
+        w_scratch.len(),
+        nbu as u32,
+        rows as u32,
+        w.k_pad as u32,
+        row_off as u32,
+    )?;
+    if let Some(cb) = gpu.cublas() {
+        if let Some(xp) = x_bf16 {
+            return cb.gemm_bf16(
+                btu,
+                ru,
+                nbu * 32,
+                w_scratch.cu_deviceptr(),
+                xp,
+                out.cu_deviceptr(),
+            );
+        }
+        let act_u32 = btu * nbu * 16;
+        if x.len() >= btu * w.k && act_u32 <= act_scratch.len() {
+            let act_ptr = act_scratch.cu_deviceptr();
+            k.f32_to_bf16_raw(gpu, x, act_ptr, act_u32, act_u32 as u32)?;
+            return cb.gemm_bf16(
+                btu,
+                ru,
+                nbu * 32,
+                w_scratch.cu_deviceptr(),
+                act_ptr,
+                out.cu_deviceptr(),
+            );
+        }
+    }
+    k.bf16_gemm_tc_ptr(
+        gpu,
+        w_scratch.cu_deviceptr(),
+        need_u32 * 4,
         x,
         out,
-        nb,
-        rows,
+        nbu as u32 * 32,
+        rows as u32,
         bt,
     )
+}
+
+/// Call `dense_gemm` with the standard PrefillScratch scratch fields. All
+/// borrows are disjoint struct fields of `ps`.
+macro_rules! dense_gemm_ps {
+    ($gpu:expr, $k:expr, $ps:ident, $w:expr, $row_off:expr, $rows:expr, $x:expr, $xbf:expr, $out:expr, $bt:expr) => {
+        dense_gemm(
+            $gpu,
+            $k,
+            $w,
+            $row_off,
+            $rows,
+            &mut $ps.w_bf16,
+            &mut $ps.contribs,
+            &mut $ps.s8_xq,
+            &mut $ps.s8_xs,
+            &mut $ps.s8_part,
+            $x,
+            $xbf,
+            $out,
+            $bt,
+        )?
+    };
 }
 
 fn wait_event(ev: &CudaEvent) -> R<()> {
@@ -457,6 +418,22 @@ fn width_max(a: &Arch) -> usize {
 
 /// VRAM bytes the batched scratch for `bt` tokens will take (for the session
 /// preflight check).
+/// Largest packed-dense BF16 weight scratch (u32 pairs) needed by any single
+/// dense projection at prompt batch sizes.
+fn dense_weight_bf16_u32(a: &Arch) -> usize {
+    let qkv_rows = 2 * a.ssm_state * a.ssm_k_heads + a.ssm_inner;
+    let cands = [
+        qkv_rows * a.n_embd / 2,
+        (2 * a.head_dim * a.n_head) * a.n_embd / 2,
+        a.n_embd * (a.head_dim * a.n_head) / 2,
+        a.hc_low_rank * a.hc_dim / 2,
+        a.hc_low_rank * a.hc_dim / 2,
+        a.n_embd * a.ssm_inner / 2,
+        a.n_embd * a.n_ff_shexp / 2,
+    ];
+    cands.into_iter().max().unwrap_or(1).max(1)
+}
+
 pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
     let f = |n: usize| n * 4;
     let per_tok = a.n_embd                          // x
@@ -506,7 +483,9 @@ pub fn batch_scratch_bytes(a: &Arch, bt: usize, cap: usize) -> usize {
         + qsa_cap + bt * idx_dim                    // batched QSA scores + partial tails
         + MAX_DENSE_CELLS * 2                       // cells + cells_pinned
         + ratio_max * idx_dim                       // idx_keys_ext prefix rows
-        + (qsa_cap + a.ple_embd) / 2; // rough pinned staging
+        + (qsa_cap + a.ple_embd) / 2 // rough pinned staging
+        + S8_SMALL_BT * (a.hc_dim / 32 * 8 + a.hc_dim / 32 + S8_PART_PER_TOKEN)
+        + dense_weight_bf16_u32(a);
     let tw_alloc = moe_device_tile_width(bt, a.n_expert, a.n_expert_used);
     let planner_elems = moe_max_tiles_bound(bt * a.n_expert_used, a.n_expert, tw_alloc) * tw_alloc;
     let host_tile_elems = bt.min(MOE_CPU_SHARE_MAX_BT) * a.n_expert_used * MOE_PREFILL_TILE_TC;
@@ -530,6 +509,12 @@ pub struct PrefillScratch {
     mixed: DeviceBuffer<f32>,
     /// BF16 activation cache for dense prompt GEMMs (reused on the stream).
     act_bf16: DeviceBuffer<u32>,
+    /// Packed int8 small-batch dense GEMM scratch (up to S8_SMALL_BT tokens).
+    s8_xq: DeviceBuffer<u32>,
+    s8_xs: DeviceBuffer<f32>,
+    s8_part: DeviceBuffer<f32>,
+    /// BF16 dequantized dense weight scratch for prompt cuBLAS GEMMs.
+    w_bf16: DeviceBuffer<u32>,
     lo: DeviceBuffer<f32>,
     gate: DeviceBuffer<f32>,
     inject: DeviceBuffer<f32>,
@@ -661,6 +646,10 @@ impl PrefillScratch {
             xn: alloc_f(gpu, bt * a.hc_dim)?,
             mixed: alloc_f(gpu, bt * a.n_embd)?,
             act_bf16: alloc_u32(gpu, bt * (a.hc_dim / 2 + a.hc_low_rank / 2))?,
+            s8_xq: alloc_u32(gpu, S8_SMALL_BT * (a.hc_dim / 32) * 8)?,
+            s8_xs: alloc_f(gpu, S8_SMALL_BT * (a.hc_dim / 32))?,
+            s8_part: alloc_f(gpu, S8_SMALL_BT * S8_PART_PER_TOKEN)?,
+            w_bf16: alloc_u32(gpu, dense_weight_bf16_u32(a))?,
             lo: alloc_f(gpu, bt * a.hc_low_rank)?,
             gate: alloc_f(gpu, bt * a.hc_dim)?,
             inject: alloc_f(gpu, bt * a.hc_count)?,
@@ -1293,7 +1282,6 @@ fn verify_attn_pre(
 ) -> R<()> {
     let a = &w.arch;
     let b = format!("blk.{il}.");
-    let nb = (a.n_embd / 32) as u32;
     let bt_u = bt as u32;
     let n_cached_last = pos0 + bt;
     let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
@@ -1352,48 +1340,45 @@ fn verify_attn_pre(
     } else {
         None
     };
-    let wq = w.resident(&format!("{b}attn_q.weight"))?;
-    q8_gemm_deq_maybe_cached(
+    let wq = w.packed(&format!("{b}attn_q.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        wq.cu_deviceptr(),
-        wq.len(),
-        &mut ps.contribs,
+        ps,
+        wq,
+        0,
+        2 * a.head_dim * a.n_head,
         &ps.mixed,
         mixed_cached,
         &mut ps.qg,
-        nb,
-        (2 * a.head_dim * a.n_head) as u32,
-        bt_u,
-    )?;
-    let wk = w.resident(&format!("{b}attn_k.weight"))?;
-    q8_gemm_deq_maybe_cached(
+        bt_u
+    );
+    let wk = w.packed(&format!("{b}attn_k.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        wk.cu_deviceptr(),
-        wk.len(),
-        &mut ps.contribs,
+        ps,
+        wk,
+        0,
+        a.head_dim * a.n_head_kv,
         &ps.mixed,
         mixed_cached,
         &mut ps.kk,
-        nb,
-        (a.head_dim * a.n_head_kv) as u32,
-        bt_u,
-    )?;
-    let wv = w.resident(&format!("{b}attn_v.weight"))?;
-    q8_gemm_deq_maybe_cached(
+        bt_u
+    );
+    let wv = w.packed(&format!("{b}attn_v.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        wv.cu_deviceptr(),
-        wv.len(),
-        &mut ps.contribs,
+        ps,
+        wv,
+        0,
+        a.head_dim * a.n_head_kv,
         &ps.mixed,
         mixed_cached,
         &mut ps.vv_a,
-        nb,
-        (a.head_dim * a.n_head_kv) as u32,
-        bt_u,
-    )?;
+        bt_u
+    );
     k.qk_prep_batch(
         gpu,
         &mut ps.qg,
@@ -1602,17 +1587,19 @@ fn verify_attn_post(
         a.gqa_group as u32,
         bt as u32,
     )?;
-    q8_gemm_deq_w(
+    let wo = w.packed(&format!("{b}attn_output.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}attn_output.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wo,
+        0,
+        a.n_embd,
         &ps.attn_gated,
+        None,
         &mut ps.block_out,
-        (a.head_dim * a.n_head / 32) as u32,
-        a.n_embd as u32,
-        bt as u32,
-    )?;
+        bt as u32
+    );
     Ok(())
 }
 
@@ -2225,8 +2212,7 @@ fn hc_mix_batch_inner(
             bt_u,
         )?;
     }
-    let col_bytes = a.hc_dim / 32 * 34;
-    let dn = w.resident(&format!("{b}down_inject.weight"))?;
+    let dn = w.packed(&format!("{b}down_inject.weight"))?;
     // Convert xn once and reuse it for both HC down and inject projections;
     // the low-rank activation gets its own slice after silu_scaled.
     let xn_bf16_len = bt * (a.hc_dim / 2);
@@ -2245,65 +2231,44 @@ fn hc_mix_batch_inner(
             xn_bf16_len as u32,
         )?;
     }
-    if cache_bf16 {
-        q8_gemm_deq_cached(
-            gpu,
-            k,
-            dn.cu_deviceptr(),
-            a.hc_low_rank * col_bytes,
-            &mut ps.contribs,
-            ps.act_bf16.cu_deviceptr(),
-            &ps.xn,
-            &mut ps.lo,
-            (a.hc_dim / 32) as u32,
-            a.hc_low_rank as u32,
-            bt_u,
-        )?;
+    let xn_cached = if cache_bf16 {
+        Some(ps.act_bf16.cu_deviceptr())
     } else {
-        q8_gemm_deq(
-            gpu,
-            k,
-            dn.cu_deviceptr(),
-            a.hc_low_rank * col_bytes,
-            &mut ps.contribs,
-            &ps.xn,
-            &mut ps.lo,
-            (a.hc_dim / 32) as u32,
-            a.hc_low_rank as u32,
-            bt_u,
-        )?;
-    }
+        None
+    };
+    dense_gemm_ps!(
+        gpu,
+        k,
+        ps,
+        dn,
+        0,
+        a.hc_low_rank,
+        &ps.xn,
+        xn_cached,
+        &mut ps.lo,
+        bt_u
+    );
     k.silu_scaled_rows(gpu, &mut ps.lo, inv_hc, a.hc_low_rank as u32, bt_u)?;
-    let up = w.resident(&format!("{b}up.weight"))?;
-    if cache_bf16 {
+    let up = w.packed(&format!("{b}up.weight"))?;
+    let lo_cached = if cache_bf16 {
         let lo_bf16_ptr = ps.act_bf16.cu_deviceptr() + (xn_bf16_len * 4) as u64;
         k.f32_to_bf16_raw(gpu, &ps.lo, lo_bf16_ptr, lo_bf16_len, lo_bf16_len as u32)?;
-        q8_gemm_deq_cached(
-            gpu,
-            k,
-            up.cu_deviceptr(),
-            up.len(),
-            &mut ps.contribs,
-            lo_bf16_ptr,
-            &ps.lo,
-            &mut ps.gate,
-            (a.hc_low_rank / 32) as u32,
-            a.hc_dim as u32,
-            bt_u,
-        )?;
+        Some(lo_bf16_ptr)
     } else {
-        q8_gemm_deq_w(
-            gpu,
-            k,
-            up,
-            &mut ps.contribs,
-            &ps.lo,
-            &mut ps.gate,
-            (a.hc_low_rank / 32) as u32,
-            a.hc_dim as u32,
-            bt_u,
-        )?;
-    }
+        None
+    };
+    dense_gemm_ps!(
+        gpu,
+        k,
+        ps,
+        up,
+        0,
+        a.hc_dim,
+        &ps.lo,
+        lo_cached,
+        &mut ps.gate,
+        bt_u
+    );
     k.hc_mix_mean_batch(
         gpu,
         &ps.xn,
@@ -2314,34 +2279,18 @@ fn hc_mix_batch_inner(
         inv_hc,
         bt_u,
     )?;
-    if cache_bf16 {
-        q8_gemm_deq_cached(
-            gpu,
-            k,
-            dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
-            a.hc_count * col_bytes,
-            &mut ps.contribs,
-            ps.act_bf16.cu_deviceptr(),
-            &ps.xn,
-            &mut ps.inject,
-            (a.hc_dim / 32) as u32,
-            a.hc_count as u32,
-            bt_u,
-        )?;
-    } else {
-        q8_gemm_deq(
-            gpu,
-            k,
-            dn.cu_deviceptr() + (a.hc_low_rank as u64) * col_bytes as u64,
-            a.hc_count * col_bytes,
-            &mut ps.contribs,
-            &ps.xn,
-            &mut ps.inject,
-            (a.hc_dim / 32) as u32,
-            a.hc_count as u32,
-            bt_u,
-        )?;
-    }
+    dense_gemm_ps!(
+        gpu,
+        k,
+        ps,
+        dn,
+        a.hc_low_rank,
+        a.hc_count,
+        &ps.xn,
+        xn_cached,
+        &mut ps.inject,
+        bt_u
+    );
     Ok(())
 }
 
@@ -2385,57 +2334,52 @@ fn gdn_step_batch(
     let a = &w.arch;
     let eps = a.rms_eps;
     let b = format!("blk.{il}.");
-    let col_bytes = a.n_embd / 32 * 34;
-    let nb = (a.n_embd / 32) as u32;
     let bt_u = bt as u32;
     let qkv_cols = 2 * a.ssm_state * a.ssm_k_heads + a.ssm_inner;
-    let qkvg = w.resident(&format!("{b}attn_qkv_gate.weight"))?;
+    let qkvg = w.packed(&format!("{b}attn_qkv_gate.weight"))?;
     let cache_mixed = prepare_bf16_act(gpu, k, ps, &ps.mixed, bt * a.n_embd, bt >= 32)?;
     let mixed_cached = if cache_mixed {
         Some(ps.act_bf16.cu_deviceptr())
     } else {
         None
     };
-    q8_gemm_deq_maybe_cached(
+    dense_gemm_ps!(
         gpu,
         k,
-        qkvg.cu_deviceptr(),
-        qkv_cols * col_bytes,
-        &mut ps.contribs,
+        ps,
+        qkvg,
+        0,
+        qkv_cols,
         &ps.mixed,
         mixed_cached,
         &mut ps.qkv,
-        nb,
-        qkv_cols as u32,
-        bt_u,
-    )?;
-    q8_gemm_deq_maybe_cached(
+        bt_u
+    );
+    dense_gemm_ps!(
         gpu,
         k,
-        qkvg.cu_deviceptr() + (qkv_cols as u64) * col_bytes as u64,
-        a.ssm_inner * col_bytes,
-        &mut ps.contribs,
+        ps,
+        qkvg,
+        qkv_cols,
+        a.ssm_inner,
         &ps.mixed,
         mixed_cached,
         &mut ps.z,
-        nb,
-        a.ssm_inner as u32,
-        bt_u,
-    )?;
-    let ba = w.resident(&format!("{b}ssm_beta_alpha.weight"))?;
-    q8_gemm_deq_maybe_cached(
+        bt_u
+    );
+    let ba = w.packed(&format!("{b}ssm_beta_alpha.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        ba.cu_deviceptr(),
-        2 * a.ssm_v_heads * col_bytes,
-        &mut ps.contribs,
+        ps,
+        ba,
+        0,
+        2 * a.ssm_v_heads,
         &ps.mixed,
         mixed_cached,
         &mut ps.ba_raw,
-        nb,
-        (2 * a.ssm_v_heads) as u32,
-        bt_u,
-    )?;
+        bt_u
+    );
     if let Some(cap) = capture {
         let qoff = ((ssm_slot * cap.max_t) * cap.conv_channels * 4) as u64;
         unsafe {
@@ -2558,17 +2502,19 @@ fn gdn_step_batch(
         bt_u * vh as u32,
     )?;
     k.sigmoid_mul_rows(gpu, &mut ps.g_gn, &ps.z, a.ssm_inner as u32, bt_u)?;
-    q8_gemm_deq_w(
+    let wo = w.packed(&format!("{b}ssm_out.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}ssm_out.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wo,
+        0,
+        a.n_embd,
         &ps.g_gn,
+        None,
         &mut ps.block_out,
-        (a.ssm_inner / 32) as u32,
-        a.n_embd as u32,
-        bt_u,
-    )?;
+        bt_u
+    );
     Ok(())
 }
 
@@ -2774,7 +2720,6 @@ fn attn_step_batch(
 ) -> R<()> {
     let a = &w.arch;
     let b = format!("blk.{il}.");
-    let nb = (a.n_embd / 32) as u32;
     let bt_u = bt as u32;
     let n_cached_last = pos0 + bt;
     let ratio = a.compress_ratios.get(il).copied().unwrap_or(0);
@@ -2862,39 +2807,45 @@ fn attn_step_batch(
     }
 
     // projections + q/k prep + KV append
-    q8_gemm_deq_w(
+    let wq = w.packed(&format!("{b}attn_q.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}attn_q.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wq,
+        0,
+        2 * a.head_dim * a.n_head,
         &ps.mixed,
+        None,
         &mut ps.qg,
-        nb,
-        (2 * a.head_dim * a.n_head) as u32,
-        bt_u,
-    )?;
-    q8_gemm_deq_w(
+        bt_u
+    );
+    let wk = w.packed(&format!("{b}attn_k.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}attn_k.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wk,
+        0,
+        a.head_dim * a.n_head_kv,
         &ps.mixed,
+        None,
         &mut ps.kk,
-        nb,
-        (a.head_dim * a.n_head_kv) as u32,
-        bt_u,
-    )?;
-    q8_gemm_deq_w(
+        bt_u
+    );
+    let wv = w.packed(&format!("{b}attn_v.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}attn_v.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wv,
+        0,
+        a.head_dim * a.n_head_kv,
         &ps.mixed,
+        None,
         &mut ps.vv_a,
-        nb,
-        (a.head_dim * a.n_head_kv) as u32,
-        bt_u,
-    )?;
+        bt_u
+    );
     k.qk_prep_batch(
         gpu,
         &mut ps.qg,
@@ -3392,17 +3343,19 @@ fn attn_step_batch(
             }
         }
     }
-    q8_gemm_deq_w(
+    let wo = w.packed(&format!("{b}attn_output.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}attn_output.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wo,
+        0,
+        a.n_embd,
         &ps.attn_gated,
+        None,
         &mut ps.block_out,
-        (a.head_dim * a.n_head / 32) as u32,
-        a.n_embd as u32,
-        bt_u,
-    )?;
+        bt_u
+    );
     if prof && il == 3 && select_any {
         eprintln!("attn L{il} bt={bt} pos0={pos0}: qsa={tqsa:.1} (score={ts_score:.1} d2h={ts_d2h:.1} host={ts_host:.1}) attn={tattn:.1}");
     }
@@ -3667,15 +3620,30 @@ fn moe_step_batch_async(
     let n_used = a.n_expert_used as u32;
     let bt_u = bt as u32;
     let router_w = w.resident_f32(&format!("{b}ffn_gate_inp.weight"))?;
-    k.f32_gemm(
-        gpu,
-        router_w,
-        &ps.mixed,
-        &mut ps.logits_r,
-        a.n_embd as u32,
-        n_expert,
-        bt_u,
-    )?;
+    let router_gemm = if let Some(cb) = gpu.cublas() {
+        cb.gemm_f32(
+            bt,
+            n_expert as usize,
+            a.n_embd,
+            router_w.cu_deviceptr(),
+            ps.mixed.cu_deviceptr(),
+            ps.logits_r.cu_deviceptr(),
+        )?;
+        true
+    } else {
+        false
+    };
+    if !router_gemm {
+        k.f32_gemm(
+            gpu,
+            router_w,
+            &ps.mixed,
+            &mut ps.logits_r,
+            a.n_embd as u32,
+            n_expert,
+            bt_u,
+        )?;
+    }
     k.softmax_rows(gpu, &mut ps.logits_r, n_expert, bt_u)?;
     k.moe_router_topk_batch_pub(
         gpu,
@@ -3699,40 +3667,35 @@ fn moe_step_batch_async(
     )?;
 
     // shared expert (same batched kernels as the grouped path)
-    q8_gemm_deq_w(
+    let wg = w.packed(&format!("{b}ffn_gate_shexp.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wg,
+        0,
+        a.n_ff_shexp,
         &ps.mixed,
+        None,
         &mut ps.g_sh,
-        (a.n_embd / 32) as u32,
-        a.n_ff_shexp as u32,
-        bt_u,
-    )?;
-    q8_gemm_deq_w(
+        bt_u
+    );
+    let wu = w.packed(&format!("{b}ffn_up_shexp.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        w.resident(&format!("{b}ffn_up_shexp.weight"))?,
-        &mut ps.contribs,
+        ps,
+        wu,
+        0,
+        a.n_ff_shexp,
         &ps.mixed,
+        None,
         &mut ps.u_sh,
-        (a.n_embd / 32) as u32,
-        a.n_ff_shexp as u32,
-        bt_u,
-    )?;
+        bt_u
+    );
     k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
-    q8_gemm_deq_w(
-        gpu,
-        k,
-        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
-        &mut ps.contribs,
-        &ps.g_sh,
-        &mut ps.sh,
-        (a.n_ff_shexp / 32) as u32,
-        a.n_embd as u32,
-        bt_u,
-    )?;
+    let wd = w.packed(&format!("{b}ffn_down_shexp.weight"))?;
+    dense_gemm_ps!(gpu, k, ps, wd, 0, a.n_embd, &ps.g_sh, None, &mut ps.sh, bt_u);
     k.vec_dot_batch(
         gpu,
         &ps.mixed,
@@ -3742,8 +3705,16 @@ fn moe_step_batch_async(
         bt_u,
     )?;
 
-    let max_tiles = (bt * a.n_expert_used) as u32;
-    k.moe_make_tiles(gpu, &ps.sel, &mut ps.tiles, max_tiles, max_tiles)?;
+    let n_entries = (bt * a.n_expert_used) as u32;
+    let max_tiles = n_entries;
+    k.moe_make_tiles4(
+        gpu,
+        &ps.sel,
+        &mut ps.tiles,
+        &mut ps.moe_meta,
+        n_entries,
+        max_tiles,
+    )?;
 
     if w.wait_bypass() != 0 {
         // debug bypass: continue without waiting for doorbells
@@ -3770,34 +3741,77 @@ fn moe_step_batch_async(
 
     let (gd, _, dd) = w.expert_dtypes(il as u32)?;
     let table = w.slot_table();
-    let gu_stride = max_tiles.clamp(1, 16);
-    let dn_stride = max_tiles.clamp(1, 8);
-    k.moe_gateup_grouped(
-        gpu,
-        table,
-        &ps.sel,
-        il as u32,
-        n_expert,
-        &ps.mixed,
-        &mut ps.act,
-        &ps.tiles,
-        max_tiles,
-        gu_stride,
-        gd,
-    )?;
-    k.moe_down_grouped(
-        gpu,
-        table,
-        &ps.sel,
-        il as u32,
-        n_expert,
-        &ps.act,
-        &mut ps.contribs,
-        &ps.tiles,
-        max_tiles,
-        dn_stride,
-        dd,
-    )?;
+    match gd {
+        23 => k.moe_gateup_silu_iq4xs_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.mixed,
+            &mut ps.act,
+            &ps.tiles,
+            max_tiles,
+            bt_u,
+            0,
+        )?,
+        12 => k.moe_gateup_silu_q4k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.mixed,
+            &mut ps.act,
+            &ps.tiles,
+            max_tiles,
+            bt_u,
+            0,
+        )?,
+        13 => k.moe_gateup_silu_q5k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.mixed,
+            &mut ps.act,
+            &ps.tiles,
+            max_tiles,
+            bt_u,
+            0,
+        )?,
+        d => return Err(ModelError(format!("unsupported expert gate dtype {d}"))),
+    }
+    match dd {
+        13 => k.moe_down_q5k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.act,
+            &mut ps.contribs,
+            &ps.tiles,
+            max_tiles,
+            bt_u,
+            0,
+        )?,
+        14 => k.moe_down_q6k_batch(
+            gpu,
+            table,
+            &ps.sel,
+            il as u32,
+            n_expert,
+            &ps.act,
+            &mut ps.contribs,
+            &ps.tiles,
+            max_tiles,
+            bt_u,
+            0,
+        )?,
+        d => return Err(ModelError(format!("unsupported expert down dtype {d}"))),
+    }
     k.weighted_add_batch(
         gpu,
         &mut ps.block_out,
@@ -3948,46 +3962,35 @@ fn moe_step_batch_dev(
     } else {
         None
     };
-    let wg = w.resident(&format!("{b}ffn_gate_shexp.weight"))?;
-    q8_gemm_deq_maybe_cached(
+    let wg = w.packed(&format!("{b}ffn_gate_shexp.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        wg.cu_deviceptr(),
-        wg.len(),
-        &mut ps.contribs,
+        ps,
+        wg,
+        0,
+        a.n_ff_shexp,
         &ps.mixed,
         mixed_cached,
         &mut ps.g_sh,
-        (a.n_embd / 32) as u32,
-        a.n_ff_shexp as u32,
-        bt_u,
-    )?;
-    let wu = w.resident(&format!("{b}ffn_up_shexp.weight"))?;
-    q8_gemm_deq_maybe_cached(
+        bt_u
+    );
+    let wu = w.packed(&format!("{b}ffn_up_shexp.weight"))?;
+    dense_gemm_ps!(
         gpu,
         k,
-        wu.cu_deviceptr(),
-        wu.len(),
-        &mut ps.contribs,
+        ps,
+        wu,
+        0,
+        a.n_ff_shexp,
         &ps.mixed,
         mixed_cached,
         &mut ps.u_sh,
-        (a.n_embd / 32) as u32,
-        a.n_ff_shexp as u32,
-        bt_u,
-    )?;
+        bt_u
+    );
     k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
-    q8_gemm_deq_w(
-        gpu,
-        k,
-        w.resident(&format!("{b}ffn_down_shexp.weight"))?,
-        &mut ps.contribs,
-        &ps.g_sh,
-        &mut ps.sh,
-        (a.n_ff_shexp / 32) as u32,
-        a.n_embd as u32,
-        bt_u,
-    )?;
+    let wd = w.packed(&format!("{b}ffn_down_shexp.weight"))?;
+    dense_gemm_ps!(gpu, k, ps, wd, 0, a.n_embd, &ps.g_sh, None, &mut ps.sh, bt_u);
     k.vec_dot_batch(
         gpu,
         &ps.mixed,
@@ -4220,40 +4223,35 @@ fn moe_step_batch(
             .map_err(|e| ModelError(format!("router event record: {e:?}")))?;
 
         // shared expert (overlaps the D2H)
-        q8_gemm_deq_w(
+        let wg = w.packed(&format!("{b}ffn_gate_shexp.weight"))?;
+        dense_gemm_ps!(
             gpu,
             k,
-            w.resident(&format!("{b}ffn_gate_shexp.weight"))?,
-            &mut ps.contribs,
+            ps,
+            wg,
+            0,
+            a.n_ff_shexp,
             &ps.mixed,
+            None,
             &mut ps.g_sh,
-            (a.n_embd / 32) as u32,
-            a.n_ff_shexp as u32,
-            bt_u,
-        )?;
-        q8_gemm_deq_w(
+            bt_u
+        );
+        let wu = w.packed(&format!("{b}ffn_up_shexp.weight"))?;
+        dense_gemm_ps!(
             gpu,
             k,
-            w.resident(&format!("{b}ffn_up_shexp.weight"))?,
-            &mut ps.contribs,
+            ps,
+            wu,
+            0,
+            a.n_ff_shexp,
             &ps.mixed,
+            None,
             &mut ps.u_sh,
-            (a.n_embd / 32) as u32,
-            a.n_ff_shexp as u32,
-            bt_u,
-        )?;
+            bt_u
+        );
         k.silu_mul_rows(gpu, &mut ps.g_sh, &ps.u_sh, a.n_ff_shexp as u32, bt_u)?;
-        q8_gemm_deq_w(
-            gpu,
-            k,
-            w.resident(&format!("{b}ffn_down_shexp.weight"))?,
-            &mut ps.contribs,
-            &ps.g_sh,
-            &mut ps.sh,
-            (a.n_ff_shexp / 32) as u32,
-            a.n_embd as u32,
-            bt_u,
-        )?;
+        let wd = w.packed(&format!("{b}ffn_down_shexp.weight"))?;
+        dense_gemm_ps!(gpu, k, ps, wd, 0, a.n_embd, &ps.g_sh, None, &mut ps.sh, bt_u);
         k.vec_dot_batch(
             gpu,
             &ps.mixed,

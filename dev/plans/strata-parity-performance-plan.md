@@ -639,6 +639,46 @@ Exit gates (GPU0, greedy/spec3, 4K and 32K prompts):
   contexts.
 - Quality gates pass; `compute-sanitizer` clean on new kernels.
 
+### 3.5 Implementation status (shipped checkpoint)
+
+- **3.1 done:** `PackedDense` stores Q8_0 dense tensors (all 2-D Q8_0 except
+  `output.weight`) in an MMA-fragment layout plus f16 scales; prefill dequantizes
+  to BF16 (`packed_dequant_bf16`) for cuBLAS and `quant_act_s8` quantizes
+  activations. The loader no longer keeps a duplicate Q8_0 resident copy.
+- **3.2 done for small-batch TC GEMM and single-token GEMV:** `s8_gemm_small` +
+  `s8_gemm_reduce` handle `bt < 32`; `s8_gemv` is a warp-split dp4a GEMV for
+  `bt == 1` used on projections with `rows >= 1024` (small rows keep the split-K
+  MMA kernel for memory-level parallelism). `INFERRAM_S8_GEMV=0` forces the
+  bit-exact MMA path for tests/A-B.
+- **Decode fusions (partial):** two-segment kernels `s8_gemm_small2`,
+  `s8_gemm_reduce2`, and `s8_gemv2` share one quantized activation and fuse HC
+  down+inject, GDN qkv+z and beta/alpha, and shared-expert gate+up. Fused paths
+  are enabled by default when `bt == 1`; `INFERRAM_S8_GEMV=0` keeps the old
+  separate calls for strict bit equality. Attention q/k/v and fused output
+  epilogues are still separate.
+- **3.3 implementation note:** verify async MoE uses the device-side
+  `moe_make_tiles4` builder and the width-4 grouped batch kernels (not TC32).
+  For 4-row windows TC32 under-parallelizes (8 active tiles x 8 blocks); the
+  width-4 grouped path is faster and needs no `quant_act_rows` staging. TC32
+  remains the prefill device-planned path. Shared-expert gate/up now share one
+  quantization on decode; verify still runs it serially.
+- **3.4 not started:** small-batch TC attention, PLE side-stream overlap,
+  multi-stream graph fork/join, and reduced commit copy remain open.
+- **Quality:** `s8_gemm_small2/gemv2` match separate kernels within ~1.5e-5;
+  compute-sanitizer memcheck reports 0 errors on the new kernels
+  (`s8_gemm_small`, `s8_gemv`, `packed_dequant_bf16`, fused two-segment). The
+  prefill test keeps a strict bit-equal pass with `INFERRAM_S8_GEMV=0` and a
+  tolerant production-path pass because int8 activation requantization amplifies
+  tiny accumulation-order differences.
+- **Measured (GPU0 power-limited ~54 W, so absolute rates are depressed):**
+  short-prompt plain decode improved from ~101 tok/s (fused/GEMV off) to
+  ~114-121 tok/s; short-prompt verify window ~16.5-17.3 ms, draft ~2.1 ms,
+  commit ~1.7-2.2 ms; 4K prefill unchanged within ~1% (`sum ~943 ms`). Exit
+  gates (verify <= 12 ms, decode >= 180 tok/s) are not yet met.
+- **Tooling warning:** do not run `nsys`/CUPTI on GPU0 with driver 595.99.02;
+  it triggered a GSP Xid 120 firmware crash (`CUPTI worker th`) and reset-needed
+  state. Use in-process timers instead.
+
 ## Phase 4 - Long-context QSA/KV and whole-window graphs
 
 Goal: 477K prefill >= 3.5k tok/s (stretch 4.5k), 477K decode >= 120 tok/s
