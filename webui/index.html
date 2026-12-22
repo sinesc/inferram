@@ -535,7 +535,7 @@ async function send() {
   addMsg("user", text);
   history.push({ role: "user", content: text });
   const messages = buildMessages();
-  const bodyEl = addMsg("assistant", "");
+  let bodyEl = addMsg("assistant", "");
   setBusy(true);
   controller = new AbortController();
   try {
@@ -566,7 +566,11 @@ async function send() {
       }
       saveVfs();
       renderTree();
-      renderAssistant(bodyEl, "", "", null); // reset for the next round's turn
+      // Fresh assistant block per round so tool-call blocks stay in
+      // chronological order; drop the block entirely if this round rendered
+      // nothing visible (pure tool-call turn).
+      if (!r.content && !r.reasoning && !r.error) bodyEl.parentElement.remove();
+      bodyEl = addMsg("assistant", "");
     }
     history = messages.filter(m => m.role !== "system"); // sync on success
   } catch (e) {
@@ -685,7 +689,10 @@ function renderTree() {
   for (const { p, depth } of rows) {
     const d = document.createElement("div");
     d.style.paddingLeft = (depth * 14) + "px";
-    d.textContent = vfs.nodes[p].type === "dir" ? p + "/" : p;
+    // Basename only (indentation gives the structure); full path as tooltip.
+    const name = p.slice(p.lastIndexOf("/") + 1);
+    d.textContent = vfs.nodes[p].type === "dir" ? name + "/" : name;
+    d.title = p;
     el.appendChild(d);
   }
 }
