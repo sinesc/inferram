@@ -141,7 +141,7 @@
 <div id="clear-overlay">
   <div id="clear-dialog" role="dialog" aria-modal="true" aria-labelledby="clear-dialog-title">
     <h3 id="clear-dialog-title">Clear all files?</h3>
-    <p>This permanently deletes every file in the virtual filesystem, including /uploads and /tmp. Chat history is kept. This cannot be undone.</p>
+    <p>This permanently deletes every file in the virtual filesystem, including uploads/ and tmp/. Chat history is kept. This cannot be undone.</p>
     <div class="row">
       <button id="clear-cancel" class="ghost" type="button">Cancel</button>
       <button id="clear-confirm" class="danger" type="button">Clear files</button>
@@ -172,12 +172,16 @@ let generating = false;
 // ---------------------------------------------------------------------------
 // VFS core: a flat path -> node map persisted in localStorage.
 // Text files store UTF-8 strings; binary files store base64 with an
-// `encoding` flag. Reserved dirs /uploads and /tmp always exist.
+// `encoding` flag. Reserved dirs uploads/ and tmp/ always exist.
+// Tool-facing paths are project-relative (no leading '/'); '' is the root.
+// Internally nodes are keyed by absolute paths ('/x', '/uploads/x'), and
+// error/listing messages echo paths in the relative tool form via rel().
 // ---------------------------------------------------------------------------
 const VFS_KEY = "inferram.vfs.v1";
 const RESERVED = ["/uploads", "/tmp"];
 const MAX_FILE = 4 * 1024 * 1024;
 const inUploads = p => p === "/uploads" || p.startsWith("/uploads/");
+const rel = k => k.slice(1); // internal key -> tool-facing relative path
 
 function freshVfs() {
   return { version: 1, nodes: {
@@ -197,10 +201,12 @@ function saveVfs() {
 let vfs = loadVfs();
 
 function normPath(p) {
-  if (typeof p !== "string" || !p.startsWith("/")) throw new Error("path must start with '/'");
+  if (typeof p !== "string") throw new Error("path must be a string");
+  if (p.startsWith("/"))
+    throw new Error("paths are project-relative and must not start with '/'; got '" + p + "'");
   const parts = p.split("/").filter(s => s && s !== ".");
   if (parts.some(s => s === "..")) throw new Error("path may not contain '..'");
-  return "/" + parts.join("/");
+  return "/" + parts.join("/"); // '' normalizes to the root '/'
 }
 function isReserved(p) { return RESERVED.includes(p); }
 
@@ -218,9 +224,9 @@ function ensureParents(p) {
 
 function fsWriteCore(p, content, encoding, allowUploads) {
   p = normPath(p);
-  if (isReserved(p)) throw new Error("reserved path: " + p);
+  if (isReserved(p)) throw new Error("reserved path: " + rel(p));
   if (!allowUploads && inUploads(p))
-    throw new Error("/uploads is read-only for the agent; move files out with mv to make them part of the project tree");
+    throw new Error("uploads/ is read-only for the agent; move files out with mv to make them part of the project tree");
   const size = encoding === "base64" ? b64decode(content).length : new Blob([content]).size;
   if (size > MAX_FILE) throw new Error("file exceeds the 4 MiB limit");
   ensureParents(p);
@@ -234,8 +240,8 @@ function fsWriteAdmin(p, content, encoding) { return fsWriteCore(p, content, enc
 function fsRead(p) {
   p = normPath(p);
   const n = vfs.nodes[p];
-  if (!n) throw new Error("no such file: " + p);
-  if (n.type !== "file") throw new Error("not a file: " + p);
+  if (!n) throw new Error("no such file: " + rel(p));
+  if (n.type !== "file") throw new Error("not a file: " + rel(p));
   if (n.encoding !== "utf8") throw new Error("binary file (" + n.size + " bytes)");
   return n.content;
 }
@@ -243,8 +249,8 @@ function fsRead(p) {
 function fsLs(p) {
   p = normPath(p);
   const n = vfs.nodes[p];
-  if (!n) throw new Error("no such file or directory: " + p);
-  if (n.type === "file") return p + " (file, " + n.size + " bytes)";
+  if (!n) throw new Error("no such file or directory: " + rel(p));
+  if (n.type === "file") return rel(p) + " (file, " + n.size + " bytes)";
   const prefix = p === "/" ? "/" : p + "/";
   const kids = Object.keys(vfs.nodes)
     .filter(k => k !== p && k.startsWith(prefix) && !k.slice(prefix.length).includes("/"))
@@ -258,9 +264,9 @@ function fsLs(p) {
 function fsMv(src, dst) {
   src = normPath(src); dst = normPath(dst);
   if (!vfs.nodes[src]) throw new Error("no such file or directory: " + src);
-  if (isReserved(src) || isReserved(dst)) throw new Error("reserved path: " + src + " -> " + dst);
-  if (inUploads(dst)) throw new Error("cannot move into /uploads");
-  if (vfs.nodes[dst]) throw new Error("destination exists: " + dst);
+  if (isReserved(src) || isReserved(dst)) throw new Error("reserved path: " + rel(src) + " -> " + rel(dst));
+  if (inUploads(dst)) throw new Error("cannot move into uploads/");
+  if (vfs.nodes[dst]) throw new Error("destination exists: " + rel(dst));
   if (dst === src || dst.startsWith(src + "/")) throw new Error("cannot move a directory into itself");
   for (const k of Object.keys(vfs.nodes)) {
     if (k === src || k.startsWith(src + "/")) {
@@ -274,9 +280,9 @@ function fsMv(src, dst) {
 function fsRm(p) {
   p = normPath(p);
   const n = vfs.nodes[p];
-  if (!n) throw new Error("no such file: " + p);
-  if (isReserved(p)) throw new Error("reserved path: cannot remove " + p);
-  if (n.type !== "file") throw new Error("not a file (rmdir removes empty directories): " + p);
+  if (!n) throw new Error("no such file: " + rel(p));
+  if (isReserved(p)) throw new Error("reserved path: cannot remove " + rel(p));
+  if (n.type !== "file") throw new Error("not a file (rmdir removes empty directories): " + rel(p));
   delete vfs.nodes[p];
   return "ok";
 }
@@ -284,13 +290,13 @@ function fsRm(p) {
 function fsRmdir(p) {
   p = normPath(p);
   const n = vfs.nodes[p];
-  if (!n) throw new Error("no such directory: " + p);
-  if (isReserved(p)) throw new Error("reserved path: cannot remove " + p);
-  if (n.type !== "dir") throw new Error("not a directory: " + p);
-  if (inUploads(p)) throw new Error("/uploads is user-owned; cannot remove directories inside it");
+  if (!n) throw new Error("no such directory: " + rel(p));
+  if (isReserved(p)) throw new Error("reserved path: cannot remove " + rel(p));
+  if (n.type !== "dir") throw new Error("not a directory: " + rel(p));
+  if (inUploads(p)) throw new Error("uploads/ is user-owned; cannot remove directories inside it");
   const prefix = p + "/";
   if (Object.keys(vfs.nodes).some(k => k.startsWith(prefix)))
-    throw new Error("directory not empty: " + p);
+    throw new Error("directory not empty: " + rel(p));
   delete vfs.nodes[p];
   return "ok";
 }
@@ -298,10 +304,10 @@ function fsRmdir(p) {
 function fsEdit(p, oldText, newText) {
   p = normPath(p);
   const n = vfs.nodes[p];
-  if (!n) throw new Error("no such file: " + p);
-  if (n.type !== "file") throw new Error("not a file: " + p);
+  if (!n) throw new Error("no such file: " + rel(p));
+  if (n.type !== "file") throw new Error("not a file: " + rel(p));
   if (n.encoding !== "utf8") throw new Error("binary file (" + n.size + " bytes)");
-  if (inUploads(p)) throw new Error("/uploads is read-only for the agent");
+  if (inUploads(p)) throw new Error("uploads/ is read-only for the agent");
   if (typeof oldText !== "string" || typeof newText !== "string")
     throw new Error("old_text and new_text must be strings");
   const text = n.content;
@@ -329,37 +335,41 @@ function b64decode(s) {
 // ---------------------------------------------------------------------------
 // Tool definitions sent with every chat request.
 // ---------------------------------------------------------------------------
+// Shared path-argument docs: the relative rule must be right next to the
+// parameter, otherwise agents trained on absolute-path shells keep adding '/'.
+const PATH_ARG = { type: "string", description:
+  "project-relative path, never starting with '/' (e.g. notes/todo.txt); '' is the project root" };
 const TOOLS = [
   { type: "function", function: { name: "ls",
-    description: "List the direct children of a directory, one per line.",
-    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+    description: "List the direct children of a directory, one per line. Omit path (or use \"\") for the project root.",
+    parameters: { type: "object", properties: { path: PATH_ARG } } } },
   { type: "function", function: { name: "mkdir",
     description: "Create a directory. Missing parents are created.",
-    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+    parameters: { type: "object", properties: { path: PATH_ARG }, required: ["path"] } } },
   { type: "function", function: { name: "rmdir",
     description: "Remove an EMPTY directory.",
-    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+    parameters: { type: "object", properties: { path: PATH_ARG }, required: ["path"] } } },
   { type: "function", function: { name: "rm",
     description: "Remove a file (not a directory).",
-    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+    parameters: { type: "object", properties: { path: PATH_ARG }, required: ["path"] } } },
   { type: "function", function: { name: "mv",
-    description: "Move/rename a file or directory (with its contents). Fails if destination exists. Files in /uploads can be moved out to make them part of the project tree; you cannot move things into /uploads.",
-    parameters: { type: "object", properties: { source: { type: "string" }, destination: { type: "string" } }, required: ["source", "destination"] } } },
+    description: "Move/rename a file or directory (with its contents). Fails if destination exists. Files in uploads/ can be moved out to make them part of the project tree; you cannot move things into uploads/.",
+    parameters: { type: "object", properties: { source: PATH_ARG, destination: PATH_ARG }, required: ["source", "destination"] } } },
   { type: "function", function: { name: "read",
     description: "Read a text file's content. Binary files return an error.",
-    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+    parameters: { type: "object", properties: { path: PATH_ARG }, required: ["path"] } } },
   { type: "function", function: { name: "write",
-    description: "Write (create/overwrite) a text file. Missing parent directories are created. /uploads is read-only for you; use /tmp for scratch.",
-    parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } } },
+    description: "Write (create/overwrite) a text file. Missing parent directories are created. uploads/ is read-only for you; use tmp/ for scratch.",
+    parameters: { type: "object", properties: { path: PATH_ARG, content: { type: "string" } }, required: ["path", "content"] } } },
   { type: "function", function: { name: "edit",
     description: "Replace text in a file. old_text must occur exactly once.",
-    parameters: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } } },
+    parameters: { type: "object", properties: { path: PATH_ARG, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } } },
 ];
 
 function execTool(name, args) {
   args = args || {};
   switch (name) {
-    case "ls": return fsLs(args.path);
+    case "ls": return fsLs(args.path ?? "");
     case "mkdir": return fsMkdir(args.path);
     case "rmdir": return fsRmdir(args.path);
     case "rm": return fsRm(args.path);
@@ -372,9 +382,9 @@ function execTool(name, args) {
 }
 function fsMkdir(p) {
   p = normPath(p);
-  if (isReserved(p)) throw new Error("reserved path: " + p);
-  if (vfs.nodes[p]) throw new Error("already exists: " + p);
-  if (inUploads(p)) throw new Error("/uploads is read-only for the agent");
+  if (isReserved(p)) throw new Error("reserved path: " + rel(p));
+  if (vfs.nodes[p]) throw new Error("already exists: " + rel(p));
+  if (inUploads(p)) throw new Error("uploads/ is read-only for the agent");
   ensureParents(p);
   vfs.nodes[p] = { type: "dir" };
   return "ok";
@@ -475,15 +485,17 @@ function setBusy(busy) {
 // ---------------------------------------------------------------------------
 // Agent loop
 // ---------------------------------------------------------------------------
-const VFS_NOTE = "You manage a virtual filesystem via the ls/read/write/edit/mv/rm/"
-  + "mkdir/rmdir tools. /uploads holds files the user uploaded (you may move them out, "
-  + "but not write into it); /tmp is your scratch space. /uploads and /tmp are excluded "
-  + "from the user's download.";
+const VFS_PROMPT = "You work in a virtual project filesystem via the ls/read/write/"
+  + "edit/mv/rm/mkdir/rmdir tools. Paths are project-relative and must NOT start "
+  + "with '/' (e.g. notes/todo.txt); '' is the project root. uploads/ holds files "
+  + "the user uploaded (read-only for you, move them out with mv); tmp/ is your "
+  + "scratch space. uploads/ and tmp/ are excluded from the user's download.";
 
 function buildMessages() {
   const messages = [];
   const sys = systemEl.value.trim();
-  messages.push({ role: "system", content: sys ? sys + "\n\n" + VFS_NOTE : VFS_NOTE });
+  // Minimal VFS briefing first, then the user's own system prompt.
+  messages.push({ role: "system", content: sys ? VFS_PROMPT + "\n\n" + sys : VFS_PROMPT });
   for (const m of history) messages.push(m);
   return messages;
 }
